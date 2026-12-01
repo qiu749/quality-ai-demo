@@ -1,0 +1,1258 @@
+"""会话、定时任务与风险事件的独立库表，不写 MOM。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from app.db.predictions import connect
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    scenario TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT,
+    job_id TEXT,
+    analysis_id INTEGER,
+    status TEXT,
+    error TEXT,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_msg_conv ON conversation_messages(conversation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    scenario TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    start_time TEXT,
+    end_time TEXT,
+    window_spec TEXT,
+    frequency TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    conversation_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_run_at TEXT,
+    last_run_status TEXT,
+    run_time TEXT,
+    weekdays TEXT,
+    interval_hours INTEGER,
+    timezone TEXT,
+    notify_policy TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sched_enabled ON scheduled_tasks(enabled, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_task_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    job_id TEXT,
+    analysis_id INTEGER,
+    error TEXT,
+    summary TEXT,
+    trigger TEXT,
+    window_start TEXT,
+    window_end TEXT,
+    duration_ms INTEGER,
+    conversation_id TEXT,
+    risk_result TEXT,
+    new_risk_count INTEGER,
+    worsened_count INTEGER,
+    report_json TEXT,
+    logs_json TEXT,
+    FOREIGN KEY(task_id) REFERENCES scheduled_tasks(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_run_task ON scheduled_task_runs(task_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS risk_events (
+    id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    scenario TEXT,
+    title TEXT,
+    object TEXT,
+    kind TEXT,
+    severity TEXT,
+    status TEXT NOT NULL,
+    evidence TEXT,
+    evidence_source TEXT,
+    check_item TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    occurrence_count INTEGER NOT NULL DEFAULT 1,
+    analysis_id INTEGER,
+    conversation_id TEXT,
+    details_json TEXT,
+    schedule_task_id TEXT,
+    schedule_run_id TEXT,
+    last_relation TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_risk_status ON risk_events(status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_risk_fp ON risk_events(fingerprint);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_TASK_MIGRATIONS = [
+    ("run_time", "TEXT"),
+    ("weekdays", "TEXT"),
+    ("interval_hours", "INTEGER"),
+    ("timezone", "TEXT"),
+    ("notify_policy", "TEXT"),
+]
+_RUN_MIGRATIONS = [
+    ("trigger", "TEXT"),
+    ("window_start", "TEXT"),
+    ("window_end", "TEXT"),
+    ("duration_ms", "INTEGER"),
+    ("conversation_id", "TEXT"),
+    ("risk_result", "TEXT"),
+    ("new_risk_count", "INTEGER"),
+    ("worsened_count", "INTEGER"),
+    ("report_json", "TEXT"),
+    ("logs_json", "TEXT"),
+]
+_RISK_MIGRATIONS = [
+    ("schedule_task_id", "TEXT"),
+    ("schedule_run_id", "TEXT"),
+    ("last_relation", "TEXT"),
+]
+_CONV_MIGRATIONS = [
+    ("client_request_id", "TEXT"),
+]
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _add_missing_columns(conn: sqlite3.Connection, table: str, columns: list[tuple[str, str]]) -> None:
+    existing = _table_columns(conn, table)
+    for name, decl in columns:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    _add_missing_columns(conn, "scheduled_tasks", _TASK_MIGRATIONS)
+    _add_missing_columns(conn, "scheduled_task_runs", _RUN_MIGRATIONS)
+    _add_missing_columns(conn, "risk_events", _RISK_MIGRATIONS)
+    _add_missing_columns(conn, "conversations", _CONV_MIGRATIONS)
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_client_req ON conversations(client_request_id)")
+
+
+def _ensure(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    _migrate(conn)
+
+
+def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return dict(row)
+
+
+# ---------- conversations ----------
+
+def create_conversation(*, title: str = "新的分析", scenario: str = "led", thread_id: str | None = None, client_request_id: str | None = None) -> dict[str, Any]:
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        if client_request_id:
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE client_request_id = ?",
+                (client_request_id,),
+            ).fetchone()
+            if row:
+                return dict(row)
+        item = {
+            "id": uuid.uuid4().hex,
+            "thread_id": thread_id or uuid.uuid4().hex,
+            "title": (title or "新的分析").strip() or "新的分析",
+            "scenario": scenario or "led",
+            "created_at": now,
+            "updated_at": now,
+            "client_request_id": client_request_id,
+        }
+        try:
+            conn.execute(
+                "INSERT INTO conversations(id, thread_id, title, scenario, created_at, updated_at, client_request_id) VALUES (?,?,?,?,?,?,?)",
+                (item["id"], item["thread_id"], item["title"], item["scenario"], item["created_at"], item["updated_at"], client_request_id),
+            )
+            conn.commit()
+            return item
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            if client_request_id:
+                row = conn.execute(
+                    "SELECT * FROM conversations WHERE client_request_id = ?",
+                    (client_request_id,),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            raise
+    finally:
+        conn.close()
+
+
+def get_conversation(conversation_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        data = _row(row)
+        if not data:
+            return None
+        data["messages"] = list_messages(conversation_id, conn=conn)
+        return data
+    finally:
+        conn.close()
+
+
+def get_conversation_by_thread(thread_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        return _row(conn.execute("SELECT * FROM conversations WHERE thread_id = ?", (thread_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+def list_conversations(limit: int = 50) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            """SELECT c.*,
+                      (SELECT text FROM conversation_messages WHERE conversation_id = c.id AND role = 'user' ORDER BY created_at DESC LIMIT 1) AS last_user_text,
+                      (SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = c.id) AS message_count
+               FROM conversations c
+               ORDER BY c.updated_at DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def rename_conversation(conversation_id: str, title: str) -> dict[str, Any] | None:
+    title = (title or "").strip()
+    if not title:
+        return get_conversation(conversation_id)
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+            (title, _now(), conversation_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        return _row(row)
+    finally:
+        conn.close()
+
+
+def touch_conversation(conversation_id: str, *, title: str | None = None, scenario: str | None = None) -> None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if not row:
+            return
+        new_title = title if title else row["title"]
+        new_scene = scenario if scenario else row["scenario"]
+        conn.execute(
+            "UPDATE conversations SET title = ?, scenario = ?, updated_at = ? WHERE id = ?",
+            (new_title, new_scene, _now(), conversation_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_conversation(conversation_id: str) -> bool:
+    conn = connect()
+    try:
+        _ensure(conn)
+        cur = conn.execute("DELETE FROM conversation_messages WHERE conversation_id = ?", (conversation_id,))
+        cur2 = conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        conn.commit()
+        return cur2.rowcount > 0 or cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_messages(conversation_id: str, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    own = conn is None
+    if own:
+        conn = connect()
+        _ensure(conn)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+            (conversation_id,),
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            if item.get("result_json"):
+                try:
+                    item["result"] = json.loads(item["result_json"])
+                except json.JSONDecodeError:
+                    item["result"] = None
+            else:
+                item["result"] = None
+            item.pop("result_json", None)
+            items.append(item)
+        return items
+    finally:
+        if own and conn is not None:
+            conn.close()
+
+
+def add_message(
+    conversation_id: str,
+    *,
+    role: str,
+    text: str = "",
+    job_id: str | None = None,
+    analysis_id: int | None = None,
+    status: str | None = None,
+    error: str | None = None,
+    result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    now = _now()
+    item = {
+        "id": uuid.uuid4().hex,
+        "conversation_id": conversation_id,
+        "role": role,
+        "text": text or "",
+        "job_id": job_id,
+        "analysis_id": analysis_id,
+        "status": status,
+        "error": error,
+        "created_at": now,
+    }
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """INSERT INTO conversation_messages(id, conversation_id, role, text, job_id, analysis_id, status, error, result_json, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item["id"],
+                conversation_id,
+                role,
+                item["text"],
+                job_id,
+                analysis_id,
+                status,
+                error,
+                json.dumps(result, ensure_ascii=False, default=str) if result is not None else None,
+                now,
+            ),
+        )
+        conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+        conn.commit()
+        item["result"] = result
+        return item
+    finally:
+        conn.close()
+
+
+def update_message(message_id: str, **fields: Any) -> None:
+    allowed = {"text", "job_id", "analysis_id", "status", "error", "result"}
+    values = {k: v for k, v in fields.items() if k in allowed}
+    if not values:
+        return
+    if "result" in values:
+        result = values.pop("result")
+        values["result_json"] = json.dumps(result, ensure_ascii=False, default=str) if result is not None else None
+    conn = connect()
+    try:
+        _ensure(conn)
+        sets = ", ".join(f"{k} = ?" for k in values)
+        conn.execute(f"UPDATE conversation_messages SET {sets} WHERE id = ?", [*values.values(), message_id])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- scheduled tasks ----------
+
+def _task_defaults(payload: dict[str, Any]) -> dict[str, Any]:
+    import json
+
+    weekdays = payload.get("weekdays")
+    if isinstance(weekdays, (list, tuple)):
+        weekdays = json.dumps(list(weekdays), ensure_ascii=False)
+    interval = payload.get("interval_hours")
+    try:
+        interval = int(interval) if interval is not None else None
+    except (TypeError, ValueError):
+        interval = None
+    return {
+        "name": (payload.get("name") or "质量巡检").strip() or "质量巡检",
+        "scenario": payload.get("scenario") or "led",
+        "instruction": (payload.get("instruction") or payload.get("task") or "识别潜在质量风险").strip(),
+        "start_time": payload.get("start_time"),
+        "end_time": payload.get("end_time"),
+        "window_spec": payload.get("window_spec") or payload.get("window") or "7d",
+        "frequency": payload.get("frequency") or "daily",
+        "enabled": 1 if payload.get("enabled", True) else 0,
+        "conversation_id": payload.get("conversation_id"),
+        "run_time": payload.get("run_time") or "08:00",
+        "weekdays": weekdays,
+        "interval_hours": interval,
+        "timezone": payload.get("timezone") or "Asia/Shanghai",
+        "notify_policy": payload.get("notify_policy") or "new_or_worsened",
+    }
+
+
+def create_scheduled_task(payload: dict[str, Any]) -> dict[str, Any]:
+    now = _now()
+    item = {
+        "id": uuid.uuid4().hex,
+        **_task_defaults(payload),
+        "created_at": now,
+        "updated_at": now,
+        "last_run_at": None,
+        "last_run_status": None,
+    }
+    conn = connect()
+    try:
+        _ensure(conn)
+        cols = (
+            "id", "name", "scenario", "instruction", "start_time", "end_time", "window_spec",
+            "frequency", "enabled", "conversation_id", "created_at", "updated_at", "last_run_at",
+            "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy",
+        )
+        placeholders = ",".join("?" * len(cols))
+        conn.execute(
+            f"INSERT INTO scheduled_tasks({', '.join(cols)}) VALUES ({placeholders})",
+            tuple(item.get(k) for k in cols),
+        )
+        conn.commit()
+        return get_scheduled_task(item["id"]) or item
+    finally:
+        conn.close()
+
+
+def get_scheduled_task(task_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        return _row(conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+def list_scheduled_tasks() -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute("SELECT * FROM scheduled_tasks ORDER BY updated_at DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_scheduled_task(task_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    import json
+
+    allowed = {
+        "name", "scenario", "instruction", "start_time", "end_time",
+        "window_spec", "frequency", "enabled", "conversation_id",
+        "last_run_at", "last_run_status",
+        "run_time", "weekdays", "interval_hours", "timezone", "notify_policy",
+    }
+    values: dict[str, Any] = {}
+    for key in allowed:
+        if key in payload:
+            values[key] = payload[key]
+    if "enabled" in values:
+        values["enabled"] = 1 if values["enabled"] else 0
+    if "weekdays" in values and isinstance(values["weekdays"], (list, tuple)):
+        values["weekdays"] = json.dumps(list(values["weekdays"]), ensure_ascii=False)
+    if not values:
+        return get_scheduled_task(task_id)
+    values["updated_at"] = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        sets = ", ".join(f"{k} = ?" for k in values)
+        conn.execute(f"UPDATE scheduled_tasks SET {sets} WHERE id = ?", [*values.values(), task_id])
+        conn.commit()
+        return _row(conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+def delete_scheduled_task(task_id: str) -> bool:
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute("DELETE FROM scheduled_task_runs WHERE task_id = ?", (task_id,))
+        cur = conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (task_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def add_task_run(
+    task_id: str,
+    *,
+    status: str = "running",
+    job_id: str | None = None,
+    trigger: str = "schedule",
+    window_start: str | None = None,
+    window_end: str | None = None,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    now = _now()
+    item = {
+        "id": uuid.uuid4().hex,
+        "task_id": task_id,
+        "started_at": now,
+        "finished_at": None,
+        "status": status,
+        "job_id": job_id,
+        "analysis_id": None,
+        "error": None,
+        "summary": None,
+        "trigger": trigger,
+        "window_start": window_start,
+        "window_end": window_end,
+        "duration_ms": None,
+        "conversation_id": conversation_id,
+        "risk_result": None,
+        "new_risk_count": None,
+        "worsened_count": None,
+        "report_json": None,
+        "logs_json": None,
+    }
+    conn = connect()
+    try:
+        _ensure(conn)
+        cols = (
+            "id", "task_id", "started_at", "finished_at", "status", "job_id", "analysis_id",
+            "error", "summary", "trigger", "window_start", "window_end", "duration_ms",
+            "conversation_id", "risk_result", "new_risk_count", "worsened_count", "report_json",
+            "logs_json",
+        )
+        placeholders = ",".join("?" * len(cols))
+        conn.execute(
+            f"INSERT INTO scheduled_task_runs({', '.join(cols)}) VALUES ({placeholders})",
+            tuple(item.get(k) for k in cols),
+        )
+        conn.execute(
+            "UPDATE scheduled_tasks SET last_run_at = ?, last_run_status = ?, updated_at = ? WHERE id = ?",
+            (now, status, now, task_id),
+        )
+        conn.commit()
+        return item
+    finally:
+        conn.close()
+
+
+_TERMINAL_RUN = {"succeeded", "completed", "failed", "cancelled", "canceled"}
+
+
+def finish_task_run(
+    run_id: str,
+    *,
+    status: str,
+    job_id: str | None = None,
+    analysis_id: int | None = None,
+    error: str | None = None,
+    summary: str | None = None,
+    risk_result: str | None = None,
+    new_risk_count: int | None = None,
+    worsened_count: int | None = None,
+    report: dict[str, Any] | None = None,
+    logs: Any | None = None,
+    conversation_id: str | None = None,
+    duration_ms: int | None = None,
+) -> dict[str, Any] | None:
+    now = _now()
+    terminal = status in _TERMINAL_RUN
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM scheduled_task_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        finished_at = now if terminal else row["finished_at"]
+        report_json = json.dumps(report, ensure_ascii=False, default=str) if report is not None else None
+        logs_json = json.dumps(logs, ensure_ascii=False, default=str) if logs is not None else None
+        elapsed = duration_ms
+        if terminal and elapsed is None:
+            from app.core.schedule_policy import duration_ms as _duration_ms
+            elapsed = _duration_ms(row["started_at"], finished_at)
+        conn.execute(
+            """UPDATE scheduled_task_runs
+               SET finished_at = CASE WHEN ? THEN ? ELSE finished_at END,
+                   status = ?,
+                   job_id = COALESCE(?, job_id),
+                   analysis_id = COALESCE(?, analysis_id),
+                   error = COALESCE(?, error),
+                   summary = COALESCE(?, summary),
+                   risk_result = COALESCE(?, risk_result),
+                   new_risk_count = COALESCE(?, new_risk_count),
+                   worsened_count = COALESCE(?, worsened_count),
+                   report_json = COALESCE(?, report_json),
+                   logs_json = COALESCE(?, logs_json),
+                   conversation_id = COALESCE(?, conversation_id),
+                   duration_ms = COALESCE(?, duration_ms)
+               WHERE id = ?""",
+            (
+                1 if terminal else 0,
+                finished_at,
+                status,
+                job_id,
+                analysis_id,
+                error,
+                summary,
+                risk_result,
+                new_risk_count,
+                worsened_count,
+                report_json,
+                logs_json,
+                conversation_id,
+                elapsed,
+                run_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE scheduled_tasks SET last_run_at = ?, last_run_status = ?, updated_at = ? WHERE id = ?",
+            (row["started_at"] if not terminal else finished_at, status, now, row["task_id"]),
+        )
+        conn.commit()
+        return get_task_run(run_id)
+    finally:
+        conn.close()
+
+
+def get_task_run(run_id: str, *, include_report: bool = True) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM scheduled_task_runs WHERE id = ?", (run_id,)).fetchone()
+        return _public_run(dict(row), include_report=include_report) if row else None
+    finally:
+        conn.close()
+
+
+def list_task_runs(task_id: str, limit: int = 50, *, include_report: bool = False) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            "SELECT * FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?",
+            (task_id, limit),
+        ).fetchall()
+        return [_public_run(dict(r), include_report=include_report) for r in rows]
+    finally:
+        conn.close()
+
+
+def has_running_run(task_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute(
+            """SELECT * FROM scheduled_task_runs
+               WHERE task_id = ? AND status IN ('pending', 'queued', 'running')
+               ORDER BY started_at DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        return _public_run(dict(row), include_report=False) if row else None
+    finally:
+        conn.close()
+
+
+def mark_stale_runs(*, error: str = "服务重启，本次执行已中断。") -> int:
+    conn = connect()
+    try:
+        _ensure(conn)
+        now = _now()
+        cur = conn.execute(
+            """UPDATE scheduled_task_runs
+               SET status = 'failed', finished_at = COALESCE(finished_at, ?), error = COALESCE(error, ?)
+               WHERE status IN ('pending', 'queued', 'running')""",
+            (now, error),
+        )
+        rows = conn.execute(
+            "SELECT task_id, MAX(started_at) AS started_at FROM scheduled_task_runs GROUP BY task_id"
+        ).fetchall()
+        for row in rows:
+            latest = conn.execute(
+                "SELECT status, finished_at, started_at FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 1",
+                (row["task_id"],),
+            ).fetchone()
+            if latest:
+                conn.execute(
+                    "UPDATE scheduled_tasks SET last_run_status = ?, last_run_at = COALESCE(?, last_run_at), updated_at = ? WHERE id = ?",
+                    (latest["status"], latest["finished_at"] or latest["started_at"], now, row["task_id"]),
+                )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def schedule_overview() -> dict[str, Any]:
+    from datetime import datetime, timedelta
+    from app.timeutil import SHANGHAI, to_utc_z
+
+    now = datetime.now(SHANGHAI)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow = today_start + timedelta(days=1)
+    start_z, end_z = to_utc_z(today_start), to_utc_z(tomorrow)
+    conn = connect()
+    try:
+        _ensure(conn)
+        enabled = conn.execute("SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1").fetchone()["n"]
+        today_runs = conn.execute(
+            "SELECT COUNT(*) AS n FROM scheduled_task_runs WHERE started_at >= ? AND started_at < ?",
+            (start_z, end_z),
+        ).fetchone()["n"]
+        open_risks = conn.execute(
+            "SELECT COUNT(*) AS n FROM risk_events WHERE status IN ('pending', 'tracking')"
+        ).fetchone()["n"]
+        failed_runs = conn.execute(
+            "SELECT COUNT(*) AS n FROM scheduled_task_runs WHERE status IN ('failed', 'error') AND started_at >= ? AND started_at < ?",
+            (start_z, end_z),
+        ).fetchone()["n"]
+        return {
+            "enabled_task_count": int(enabled),
+            "today_run_count": int(today_runs),
+            "failed_run_count": int(failed_runs),
+            "open_risk_count": int(open_risks),
+        }
+    finally:
+        conn.close()
+
+
+def _public_run(row: dict[str, Any], *, include_report: bool = False) -> dict[str, Any]:
+    from app.core.schedule_policy import (
+        canonicalize_run_status,
+        duration_ms,
+        format_duration,
+        humanize_error,
+        risk_result_label,
+        run_status_label,
+        to_shanghai_iso,
+        trigger_label,
+        window_label,
+    )
+    from app.timeutil import to_shanghai_iso as _sh
+
+    data = dict(row)
+    report = None
+    if data.get("report_json"):
+        try:
+            report = json.loads(data["report_json"])
+        except json.JSONDecodeError:
+            report = None
+    logs = None
+    if data.get("logs_json"):
+        try:
+            logs = json.loads(data["logs_json"])
+        except json.JSONDecodeError:
+            logs = data["logs_json"]
+    data.pop("report_json", None)
+    data.pop("logs_json", None)
+    status = canonicalize_run_status(data.get("status"))
+    data["status"] = status
+    data["status_label"] = run_status_label(status)
+    data["trigger_label"] = trigger_label(data.get("trigger"))
+    data["risk_result_label"] = risk_result_label(data.get("risk_result")) if data.get("risk_result") else None
+    data["started_at_shanghai"] = _sh(data.get("started_at"))
+    data["finished_at_shanghai"] = _sh(data.get("finished_at"))
+    elapsed = data.get("duration_ms")
+    if elapsed is None:
+        elapsed = duration_ms(data.get("started_at"), data.get("finished_at"))
+        data["duration_ms"] = elapsed
+    data["duration_label"] = format_duration(elapsed)
+    data["error_label"] = humanize_error(data.get("error"))
+    start, end = data.get("window_start"), data.get("window_end")
+    if start and end:
+        data["window_label"] = f"{_sh(start) or start} 至 {_sh(end) or end}"
+    else:
+        data["window_label"] = None
+    data["has_report"] = bool(report) or bool(data.get("analysis_id"))
+    if include_report:
+        data["report"] = report
+    data["new_risk_count"] = int(data["new_risk_count"] or 0) if data.get("new_risk_count") is not None else None
+    data["worsened_count"] = int(data["worsened_count"] or 0) if data.get("worsened_count") is not None else None
+    return data
+
+
+def list_task_risks(task_id: str, *, conversation_id: str | None = None) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        if conversation_id:
+            rows = conn.execute(
+                """SELECT * FROM risk_events
+                   WHERE schedule_task_id = ? OR conversation_id = ?
+                   ORDER BY last_seen_at DESC""",
+                (task_id, conversation_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM risk_events WHERE schedule_task_id = ? ORDER BY last_seen_at DESC",
+                (task_id,),
+            ).fetchall()
+        return [_public_risk(dict(r)) for r in rows]
+    finally:
+        conn.close()
+
+
+# ---------- risk events ----------
+
+_STATUS_MAP = {
+    "待确认": "pending",
+    "跟踪中": "tracking",
+    "已关闭": "closed",
+    "pending": "pending",
+    "tracking": "tracking",
+    "closed": "closed",
+}
+_STATUS_LABEL = {"pending": "待确认", "tracking": "跟踪中", "closed": "已关闭"}
+
+
+_RISK_TYPE_LABEL = {
+    "outlier": "测量值离群",
+    "near_spec_limit": "接近规格限值",
+    "near_spec_limit_share": "接近规格限值的样本占比偏高",
+    "yield_decline": "合格率下降",
+}
+
+_SCENARIO_LABEL = {"led": "LED 封装", "smt": "SMT 演示"}
+
+
+def legacy_risk_fingerprint(item: dict[str, Any]) -> str:
+    parts = [
+        str(item.get("scenario") or "").strip().lower(),
+        str(item.get("object") or "").strip(),
+        str(item.get("title") or "").strip(),
+        str(item.get("kind") or "").strip(),
+        str(item.get("check_item") or item.get("risk_type") or "").strip(),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def risk_fingerprint(item: dict[str, Any]) -> str:
+    details = item.get("details") if isinstance(item.get("details"), dict) else {}
+    rule = str(item.get("risk_type") or item.get("rule") or details.get("risk_type") or details.get("rule") or "").strip()
+    source = str(item.get("evidence_source") or item.get("data_source") or details.get("source") or "").strip()
+    check_item = str(item.get("check_item") or "").strip()
+    spec = "|".join(
+        [
+            str(details.get("spec_lower") or item.get("spec_lower") or ""),
+            str(details.get("spec_upper") or item.get("spec_upper") or ""),
+            str(details.get("unit") or item.get("unit") or ""),
+        ]
+    )
+    parts = [
+        str(item.get("scenario") or "").strip().lower(),
+        source,
+        str(item.get("object") or "").strip(),
+        check_item,
+        rule,
+        spec,
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _public_risk(row: dict[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    if data.get("details_json"):
+        try:
+            data["details"] = json.loads(data["details_json"])
+        except json.JSONDecodeError:
+            data["details"] = None
+    else:
+        data["details"] = None
+    data.pop("details_json", None)
+    data["status_label"] = _STATUS_LABEL.get(data.get("status") or "", data.get("status"))
+    relation = data.get("last_relation") or ""
+    if data.get("status") == "closed":
+        data["relation"] = "closed"
+        data["relation_label"] = "已关闭"
+    elif relation == "worsened":
+        data["relation"] = "worsened"
+        data["relation_label"] = "风险恶化"
+    elif relation == "new" or int(data.get("occurrence_count") or 1) <= 1:
+        data["relation"] = "new"
+        data["relation_label"] = "新增风险"
+    else:
+        data["relation"] = "continuing"
+        data["relation_label"] = "持续风险"
+    risk_type = data.get("risk_type") or (data.get("details") or {}).get("risk_type") if isinstance(data.get("details"), dict) else data.get("risk_type")
+    if not risk_type and isinstance(data.get("details"), dict):
+        risk_type = data["details"].get("risk_type")
+    data["risk_type"] = risk_type
+    data["rule_label"] = _RISK_TYPE_LABEL.get(str(risk_type or ""), None) or data.get("check_item") or risk_type
+    data["scenario_label"] = _SCENARIO_LABEL.get(str(data.get("scenario") or ""), data.get("scenario") or "—")
+    data["severity_label"] = {"high": "高", "medium": "中", "low": "低"}.get(str(data.get("severity") or ""), data.get("severity") or "—")
+    if data.get("object") and data.get("object") == data.get("title"):
+        data["object_display"] = "—"
+    else:
+        data["object_display"] = data.get("object") or "—"
+    return data
+
+
+def _risk_filters(
+    *,
+    status: str | None = None,
+    schedule_task_id: str | None = None,
+    conversation_id: str | None = None,
+    severity: str | None = None,
+    scenario: str | None = None,
+    evidence_source: str | None = None,
+    keyword: str | None = None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    if status:
+        clauses.append("status = ?")
+        args.append(_STATUS_MAP.get(status, status))
+    if schedule_task_id and conversation_id:
+        clauses.append("(schedule_task_id = ? OR conversation_id = ?)")
+        args.extend([schedule_task_id, conversation_id])
+    elif schedule_task_id:
+        clauses.append("schedule_task_id = ?")
+        args.append(schedule_task_id)
+    elif conversation_id:
+        clauses.append("conversation_id = ?")
+        args.append(conversation_id)
+    if severity:
+        clauses.append("severity = ?")
+        args.append(severity)
+    if scenario:
+        clauses.append("scenario = ?")
+        args.append(scenario)
+    if evidence_source:
+        clauses.append("evidence_source LIKE ?")
+        args.append(f"%{evidence_source}%")
+    if keyword:
+        clauses.append("(title LIKE ? OR object LIKE ? OR check_item LIKE ? OR evidence LIKE ?)")
+        like = f"%{keyword}%"
+        args.extend([like, like, like, like])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, args
+
+
+def list_risk_events(
+    status: str | None = None,
+    limit: int = 100,
+    *,
+    schedule_task_id: str | None = None,
+    conversation_id: str | None = None,
+    severity: str | None = None,
+    scenario: str | None = None,
+    evidence_source: str | None = None,
+    keyword: str | None = None,
+    page: int | None = None,
+    page_size: int = 20,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        where, args = _risk_filters(
+            status=status,
+            schedule_task_id=schedule_task_id,
+            conversation_id=conversation_id,
+            severity=severity,
+            scenario=scenario,
+            evidence_source=evidence_source,
+            keyword=keyword,
+        )
+        if page is not None:
+            total = conn.execute(f"SELECT COUNT(*) AS n FROM risk_events {where}", args).fetchone()["n"]
+            size = max(1, min(int(page_size or 20), 100))
+            pg = max(1, int(page or 1))
+            rows = conn.execute(
+                f"SELECT * FROM risk_events {where} ORDER BY last_seen_at DESC LIMIT ? OFFSET ?",
+                [*args, size, (pg - 1) * size],
+            ).fetchall()
+            return {
+                "records": [_public_risk(dict(r)) for r in rows],
+                "total": int(total),
+                "page": pg,
+                "page_size": size,
+            }
+        args.append(limit)
+        rows = conn.execute(
+            f"SELECT * FROM risk_events {where} ORDER BY last_seen_at DESC LIMIT ?",
+            args,
+        ).fetchall()
+        return [_public_risk(dict(r)) for r in rows]
+    finally:
+        conn.close()
+
+
+def risk_overview() -> dict[str, Any]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        def count(sql: str, args: tuple = ()) -> int:
+            return int(conn.execute(sql, args).fetchone()["n"])
+        return {
+            "pending_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE status = 'pending'"),
+            "tracking_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE status = 'tracking'"),
+            "high_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE severity = 'high'"),
+            "closed_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE status = 'closed'"),
+        }
+    finally:
+        conn.close()
+
+
+def get_risk_event(risk_id: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM risk_events WHERE id = ?", (risk_id,)).fetchone()
+        return _public_risk(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
+def update_risk_status(risk_id: str, status: str) -> dict[str, Any] | None:
+    code = _STATUS_MAP.get(status)
+    if not code:
+        return get_risk_event(risk_id)
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            "UPDATE risk_events SET status = ?, updated_at = ? WHERE id = ?",
+            (code, _now(), risk_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM risk_events WHERE id = ?", (risk_id,)).fetchone()
+        return _public_risk(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_risk_from_finding(
+    finding: dict[str, Any],
+    *,
+    scenario: str,
+    analysis_id: int | None = None,
+    conversation_id: str | None = None,
+    evidence_source: str | None = None,
+    schedule_task_id: str | None = None,
+    schedule_run_id: str | None = None,
+) -> dict[str, Any] | None:
+    """将已发生异常或潜在风险落库。数据不足/暂无法判断不生成确定性事件。"""
+    kind = finding.get("kind") or ""
+    if kind not in {"已发生异常", "潜在风险"}:
+        return None
+    if finding.get("risk_type") in {"insufficient_evidence", "no_threshold_signal"}:
+        return None
+    if "暂无法判断" in (finding.get("title") or "") or "暂无法判断" in (finding.get("phenomenon") or ""):
+        return None
+    now = _now()
+    object_name = finding.get("object") or finding.get("machine") or finding.get("line") or finding.get("device") or ""
+    title = finding.get("title") or finding.get("phenomenon") or "质量风险"
+    if object_name == title:
+        object_name = finding.get("machine") or finding.get("line") or finding.get("device") or ""
+    payload = {
+        "scenario": scenario,
+        "title": title,
+        "object": object_name or "未标明对象",
+        "kind": kind,
+        "check_item": finding.get("check_item") or "",
+        "risk_type": finding.get("risk_type"),
+        "evidence_source": evidence_source or finding.get("source") or "",
+        "details": finding if isinstance(finding, dict) else {},
+    }
+    fp = risk_fingerprint(payload)
+    legacy_fp = legacy_risk_fingerprint({**payload, "title": title, "check_item": finding.get("check_item") or finding.get("risk_type") or ""})
+    severity = finding.get("level") or finding.get("severity") or "medium"
+    evidence = finding.get("evidence") or finding.get("phenomenon") or ""
+    source = evidence_source or finding.get("data_completeness") or ""
+    conn = connect()
+    try:
+        _ensure(conn)
+        existing = conn.execute("SELECT * FROM risk_events WHERE fingerprint = ?", (fp,)).fetchone()
+        if not existing:
+            existing = conn.execute("SELECT * FROM risk_events WHERE fingerprint = ?", (legacy_fp,)).fetchone()
+            if existing and existing["fingerprint"] != fp:
+                clash = conn.execute("SELECT id FROM risk_events WHERE fingerprint = ?", (fp,)).fetchone()
+                if not clash:
+                    conn.execute("UPDATE risk_events SET fingerprint = ? WHERE id = ?", (fp, existing["id"]))
+        if existing:
+            status = existing["status"]
+            # 已关闭的相同风险再次出现时重新打开为待确认
+            if status == "closed":
+                status = "pending"
+            rank = {"low": 1, "medium": 2, "high": 3}
+            old_sev = existing["severity"] or "medium"
+            worsened = rank.get(str(severity), 2) > rank.get(str(old_sev), 2)
+            if existing["kind"] == "潜在风险" and kind == "已发生异常":
+                worsened = True
+            relation = "worsened" if worsened else "continuing"
+            conn.execute(
+                """UPDATE risk_events
+                   SET evidence = ?, evidence_source = ?, last_seen_at = ?, updated_at = ?,
+                       occurrence_count = occurrence_count + 1, analysis_id = ?, conversation_id = COALESCE(?, conversation_id),
+                       severity = ?, status = ?, details_json = ?,
+                       schedule_task_id = COALESCE(?, schedule_task_id),
+                       schedule_run_id = COALESCE(?, schedule_run_id),
+                       last_relation = ?
+                   WHERE fingerprint = ?""",
+                (
+                    evidence,
+                    source,
+                    now,
+                    now,
+                    analysis_id,
+                    conversation_id,
+                    severity,
+                    status,
+                    json.dumps(finding, ensure_ascii=False, default=str),
+                    schedule_task_id,
+                    schedule_run_id,
+                    relation,
+                    fp,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM risk_events WHERE fingerprint = ?", (fp,)).fetchone()
+            item = _public_risk(dict(row)) if row else None
+            if item:
+                item["relation"] = relation
+                item["relation_label"] = "风险恶化" if relation == "worsened" else "持续风险"
+                item["created"] = False
+            return item
+        item_id = uuid.uuid4().hex
+        conn.execute(
+            """INSERT INTO risk_events(
+                    id, fingerprint, scenario, title, object, kind, severity, status, evidence, evidence_source,
+                    check_item, first_seen_at, last_seen_at, updated_at, occurrence_count, analysis_id, conversation_id, details_json,
+                    schedule_task_id, schedule_run_id, last_relation
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item_id,
+                fp,
+                scenario,
+                payload["title"],
+                payload["object"],
+                kind,
+                severity,
+                "pending",
+                evidence,
+                source,
+                payload["check_item"],
+                now,
+                now,
+                now,
+                1,
+                analysis_id,
+                conversation_id,
+                json.dumps(finding, ensure_ascii=False, default=str),
+                schedule_task_id,
+                schedule_run_id,
+                "new",
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM risk_events WHERE id = ?", (item_id,)).fetchone()
+        item = _public_risk(dict(row)) if row else None
+        if item:
+            item["relation"] = "new"
+            item["relation_label"] = "新增风险"
+            item["created"] = True
+        return item
+    finally:
+        conn.close()
+
+
+def ingest_analysis_risks(
+    result: dict[str, Any],
+    *,
+    conversation_id: str | None = None,
+    schedule_task_id: str | None = None,
+    schedule_run_id: str | None = None,
+    notify_policy: str | None = "new_or_worsened",
+) -> list[dict[str, Any]]:
+    report = result.get("report") or {}
+    findings = report.get("findings") or result.get("risks") or report.get("risks") or []
+    coverage = (report.get("coverage") or {})
+    if coverage.get("class") in {"unavailable"}:
+        return []
+    saved: list[dict[str, Any]] = []
+    for finding in findings:
+        row = upsert_risk_from_finding(
+            finding,
+            scenario=result.get("scenario") or "led",
+            analysis_id=result.get("analysis_id"),
+            conversation_id=conversation_id,
+            evidence_source=(coverage.get("label") or result.get("source_label") or ""),
+            schedule_task_id=schedule_task_id,
+            schedule_run_id=schedule_run_id,
+        )
+        if not row:
+            continue
+        # 站内风险记录始终按指纹去重写入。通知策略只影响是否视为“需要提醒”，
+        # 不另开消息渠道，也不得把未实现的推送伪装成已送达。
+        if notify_policy == "none":
+            row["notified"] = False
+        elif notify_policy == "new_or_worsened":
+            row["notified"] = row.get("relation") in {"new", "worsened"}
+        else:
+            row["notified"] = True
+        saved.append(row)
+    return saved
+
+
+def list_empty_unlinked_conversations() -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            """
+            SELECT c.* FROM conversations c
+            WHERE (SELECT COUNT(*) FROM conversation_messages m WHERE m.conversation_id = c.id) = 0
+              AND NOT EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.conversation_id = c.id)
+              AND NOT EXISTS (SELECT 1 FROM risk_events r WHERE r.conversation_id = c.id)
+            ORDER BY c.created_at
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()

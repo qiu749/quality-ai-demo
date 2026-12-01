@@ -1,0 +1,36 @@
+:root {
+  --brand: #163a5f;
+  --brand-2: #1e4d7a;
+  --page: #f5f6f8;
+  --content: #ffffff;
+  --ink: #1b2230;
+  --muted: #667085;
+  --faint: #98a2b3;
+  --line: #e6e8ee;
+  --soft: #eef2f6;
+  --danger: #b42318;
+  --warn: #c47d12;
+  --ok: #246644;
+  --header-h: 56px;
+  --sidebar-w: 248px;
+  --sidebar-collapsed: 64px;
+  --radius: 10px;
+  --space: 8px;
+  --page-pad: 28px;
+  --title-size: 24px;
+  --section-size: 16px;
+  --body-size: 14px;
+  --sub-size: 13px;
+  --control-h: 36px;
+  --drawer-w: 600px;
+  --table-row: 56px;
+  --shadow: 0 8px 24px rgba(22, 36, 56, 0.08);
+  font-family: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #app { margin: 0; height: 100%; background: var(--page); color: var(--ink); }
+html, body { overflow: hidden; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: inherit; }

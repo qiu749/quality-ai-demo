@@ -1,0 +1,78 @@
+"""应用配置。密钥只从环境变量读取，绝不写进仓库或日志。"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    data_source: str = Field(default="mock", description="mock 或 real，禁止真实失败时偷偷回退到 mock")
+    timezone: str = "Asia/Shanghai"
+
+    data_dir: Path = REPO_ROOT / "data"
+    artifacts_dir: Path = REPO_ROOT / "data" / "artifacts"
+    models_dir: Path = REPO_ROOT / "data" / "models"
+    knowledge_dir: Path = REPO_ROOT / "backend" / "knowledge"
+    mock_mom_db: Path = REPO_ROOT / "data" / "mock_mom.sqlite"
+    prediction_db: Path = REPO_ROOT / "data" / "predictions.sqlite"
+
+    mom_portal: str = "http://10.21.1.68:32080"
+    mom_api_base: str = "http://10.21.1.68:30080/baiguang"
+    mom_login_account: str = Field(default="", validation_alias="MOM_LOGIN_ACCOUNT")
+    mom_login_password: str = Field(default="", validation_alias="MOM_LOGIN_PASSWORD")
+    mom_tenant_id: str = Field(
+        default="092577ecddb54106a886650f21a033a9",
+        validation_alias="MOM_TENANT_ID",
+    )
+    mom_renter_id: str = Field(
+        default="1971185268060794880",
+        validation_alias="MOM_RENTER_ID",
+    )
+    mom_site_id: str = Field(
+        default="1972866159767166976",
+        validation_alias="MOM_SITE_ID",
+    )
+    mom_timeout_sec: float = 20.0
+
+    powder_base: str = "http://10.21.1.140:8888/KanBanHandler.ashx"
+    powder_enabled: bool = True
+
+    cache_ttl_sec: int = Field(default=120, validation_alias="CACHE_TTL_SEC")
+    standards_cache_ttl_sec: int = Field(default=600, validation_alias="STANDARDS_CACHE_TTL_SEC")
+    token_ttl_sec: int = Field(default=1200, validation_alias="TOKEN_TTL_SEC")
+
+    llm_api_key: str = Field(default="", validation_alias="LLM_API_KEY")
+    llm_base_url: str = Field(default="", validation_alias="LLM_BASE_URL")
+    llm_model: str = Field(default="", validation_alias="LLM_MODEL")
+
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
+
+    @property
+    def is_real(self) -> bool:
+        return self.data_source.strip().lower() == "real"
+
+    @property
+    def source_code(self) -> str:
+        return "real" if self.is_real else "mock"
+
+    @property
+    def source_label(self) -> str:
+        return "真实 MOM（只读）" if self.is_real else "模拟 MOM"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

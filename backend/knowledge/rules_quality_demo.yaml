@@ -1,0 +1,98 @@
+# DEMO 质量规则，仅用于演示，不是工厂正式工艺标准或企业正式质量阈值。
+disclaimer: 以下规则标注 DEMO，不是工厂正式工艺标准。统计触发不等于已验证的机器学习预测。
+rules:
+  - id: DEMO-QY-001
+    name: 检验合格率低于演示目标
+    scenario: [led, smt]
+    category: yield_drop
+    risk_type: 良率下降风险
+    level: high
+    kind: 已发生异常
+    min_samples: 20
+    when:
+      yield_below_target: true
+    message: "当前窗口检验合格率低于演示目标值（DEMO 规则）。"
+    recommendation: "先核对该窗口样本量与数据完整性，再按设备、产品、批次分组，定位下降范围。这是检验口径，不是未接入的官方组件良率服务。"
+    investigate: [get_yield_trend, detect_trend_anomaly, group_quality_metrics]
+  - id: DEMO-QY-002
+    name: 良率连续多个统计周期下降
+    scenario: [led, smt]
+    category: yield_drop
+    risk_type: 良率下降风险
+    level: high
+    kind: 已发生异常
+    min_samples: 20
+    when:
+      consecutive_drops_gte: 2
+    message: "良率连续多个统计周期下降（DEMO 统计规则，不是已验证的机器学习预测）。"
+    recommendation: "查看趋势点与前后窗口对比，并检查是否与某一批次或设备同期出现。"
+    investigate: [get_yield_trend, detect_trend_anomaly, group_quality_metrics]
+  - id: DEMO-QY-003
+    name: 后期平均良率明显下移
+    scenario: [led, smt]
+    category: yield_drop
+    risk_type: 良率下降风险
+    level: medium
+    kind: 潜在风险
+    min_samples: 20
+    when:
+      level_shift: true
+    message: "后期平均良率较前期下移超过演示阈值（DEMO 统计规则）。"
+    recommendation: "作为潜在风险关注，需结合分组结果验证，不得写成已证实根因。"
+    investigate: [get_yield_trend, compare_quality_metrics]
+  - id: DEMO-EQ-001
+    name: 单台设备合格率明显低于同类
+    scenario: [led, smt]
+    category: equipment
+    risk_type: 设备质量异常风险
+    level: high
+    kind: 已发生异常
+    min_samples: 15
+    when:
+      equipment_delta_lte: -0.08
+      equipment_min_qty: 15
+    message: "同一窗口内某设备检验合格率明显低于同类设备（DEMO 规则）。"
+    recommendation: "优先对比该设备的不良类型与产量，检查是否为设备集中异常；不要直接改机台设定值（本 Demo 无数采参数）。"
+    investigate: [get_defect_distribution, group_quality_metrics, compare_quality_metrics]
+  - id: DEMO-DF-001
+    name: 单一不良类型占比过高
+    scenario: [led, smt]
+    category: defect_concentration
+    risk_type: 不良集中风险
+    level: medium
+    kind: 已发生异常
+    min_samples: 10
+    when:
+      top_defect_share_gte: 0.4
+      fail_qty_gte: 8
+    message: "不良主要集中在少数类型（DEMO 规则）。"
+    recommendation: "结合设备或产品分组，确认不良是否集中在同一对象。知识库中的常见原因只作排查假设。"
+    investigate: [get_defect_distribution, group_quality_metrics]
+  - id: DEMO-LOT-001
+    name: 同一物料批次在多台设备出现异常
+    scenario: [led, smt]
+    category: material_lot
+    risk_type: 物料批次异常风险
+    level: high
+    kind: 待验证原因
+    min_samples: 10
+    when:
+      batch_machines_gte: 2
+      batch_yield_lte: 0.8
+      batch_min_qty: 10
+    message: "同一物料/检验批次在多台设备上合格率偏低（DEMO 规则）。根因待验证，不能直接认定为该批次唯一原因。"
+    recommendation: "做有限过站与配粉对齐核查，并与其他批次对比。缺数据时明确说明，不编造追溯链。"
+    investigate: [group_quality_metrics, get_batch_trace]
+  - id: DEMO-HIST-001
+    name: 演示案例与历史经验相似（待验证）
+    scenario: [led, smt]
+    category: recurrence
+    risk_type: 历史异常重复发生风险
+    level: low
+    kind: 待验证原因
+    min_samples: 1
+    when:
+      always_if_hits_exist: true
+    message: "当前现象可检索演示知识中的类似案例，仅作排查参考（DEMO 规则）。"
+    recommendation: "不得把知识库一般经验直接写成当前异常的实际根因。"
+    investigate: [search_quality_knowledge]

@@ -1,0 +1,54 @@
+# DEMO 规则，仅用于演示，不是工厂正式工艺标准。
+scenario: pull_force
+disclaimer: 以下规则标注 DEMO，不是工厂正式工艺标准。
+rules:
+  - id: DEMO-PF-001
+    name: 预测超限
+    when:
+      status: 预计超限
+    message: "预测力值超出规格上下限，建议按单条检测复核线材规格、焊线方式与标准配置是否匹配（DEMO规则）。"
+    recommendation: "先核对标准配置（minOkValue/maxOkValue）与当前产品型号、线径是否一致，再对比同机台近批次拉力分布。"
+  - id: DEMO-PF-002
+    name: 预测接近下限
+    when:
+      status: 接近边界
+      side: low
+    message: "预测力值接近规格下限，存在滑向超限的风险（DEMO规则）。"
+    recommendation: "关注产品属性、线材规格、批次和测试标准。现场未做数采，不要把本结论当成机台设定值（超声/键合力/时间）调整依据。"
+  - id: DEMO-PF-003
+    name: 预测接近上限
+    when:
+      status: 接近边界
+      side: high
+    message: "预测力值接近规格上限（DEMO规则）。"
+    recommendation: "复核测试项目（拉力/推力）与规格是否用对，避免把不同 testType 的限值混用。"
+  - id: DEMO-PF-004
+    name: 配粉实称偏差偏大
+    when:
+      powder_max_rel_dev_gt: 0.05
+    message: "该工单配粉实称相对配方基准偏差较大，已作为可选特征进入模型（DEMO规则）。"
+    recommendation: "仅在工单能与配粉 OrderNo 对齐时参考；不是每个拉力工单都有配粉记录。"
+  - id: DEMO-PF-006
+    name: 无配粉记录
+    when:
+      has_powder: 0
+    message: "该工单未拼到配粉配方/实称，预测仅基于属性、标准、批次与工单等信息（DEMO规则）。"
+    recommendation: "这是预期情况，例如工单 5101-261126024 在现场可能为 0 条配粉记录。"
+  - id: DEMO-PF-007
+    name: 配粉未对齐
+    when:
+      powder_matched: 0
+    message: "工单未能与配粉 OrderNo 对齐，或配粉明细为 0 条（DEMO规则）。"
+    recommendation: "对齐键为 OrderNo=woNo（去掉 -01）。对不上时应标明缺失，不要用其他工单的配方填补。"
+  - id: DEMO-PF-008
+    name: 点胶过站缺失
+    when:
+      missing_pc: 1
+    message: "全流程过站中未见点胶 PC 步骤（DEMO规则）。"
+    recommendation: "详情中应标明过站缺口。点胶物料与参数缺失时只做缺失提示，不可据此宣称色温结论。"
+  - id: DEMO-PF-009
+    name: SPC 单值超出控制限
+    when:
+      spc_outside: true
+    message: "SPC 单值超出控制限，仅作为对照与规则核查（DEMO规则）。"
+    recommendation: "不要把 SPC 单值当作焊线机设定参数，也不要把它当成色温标签。"

@@ -1,0 +1,33 @@
+.env
+.env.local
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
+*.log
+data/*.sqlite
+data/*.sqlite-journal
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/artifacts/
+data/models/pull_force/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+.DS_Store
+*.pem
+*.jwt
+jwt.txt
+token.txt
+
+# user-uploaded knowledge documents
+backend/knowledge/uploads/**
+!backend/knowledge/uploads/**/.gitkeep
+# 本地知识库嵌入模型与向量库
+data/models/kb-embed/
+data/knowledge_vectors.sqlite

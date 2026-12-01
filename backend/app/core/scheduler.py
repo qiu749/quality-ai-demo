@@ -1,0 +1,303 @@
+"""轻量定时分析调度。任务定义在 SQLite，进程启动时从库恢复，避免重复注册。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Any
+
+from apscheduler.schedulers.background import BackgroundScheduler
+
+from app.core.schedule_policy import (
+    TIMEZONE_NAME,
+    classify_risk_result,
+    compute_window,
+    humanize_error,
+    next_run_iso,
+    notify_note,
+    notify_policy_of,
+    plan_summary,
+    scene_label,
+    schedule_label,
+    task_status_label,
+    trigger_for,
+    window_label,
+)
+from app.db import copilot as store
+from app.timeutil import to_shanghai_iso
+
+logger = logging.getLogger(__name__)
+
+_SCHEDULER: BackgroundScheduler | None = None
+_RUN_GUARD = threading.Lock()
+_RUNNING_TASKS: set[str] = set()
+
+
+class ConcurrentRunError(RuntimeError):
+    """同一任务已有执行进行中。"""
+
+
+def scheduler_enabled() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("QUALITY_SCHEDULER") != "1":
+        return False
+    return os.environ.get("QUALITY_SCHEDULER", "1") != "0"
+
+
+def get_scheduler() -> BackgroundScheduler:
+    global _SCHEDULER
+    if _SCHEDULER is None:
+        _SCHEDULER = BackgroundScheduler(timezone=TIMEZONE_NAME, daemon=True)
+    return _SCHEDULER
+
+
+def _window_for(task: dict[str, Any]) -> tuple[str | None, str | None]:
+    return compute_window(task)
+
+
+def _trigger_for(task: dict[str, Any] | str):
+    if isinstance(task, str):
+        return trigger_for({"frequency": task})
+    return trigger_for(task)
+
+
+def _ensure_task_conversation(task: dict[str, Any]) -> str:
+    conv_id = task.get("conversation_id")
+    if conv_id and store.get_conversation(conv_id):
+        return conv_id
+    title = f"{task.get('name') or '质量巡检'}（自动巡检）"
+    conv = store.create_conversation(title=title, scenario=task.get("scenario") or "led")
+    store.update_scheduled_task(task["id"], {"conversation_id": conv["id"]})
+    task["conversation_id"] = conv["id"]
+    return conv["id"]
+
+
+def _risk_counts(saved: list[dict[str, Any]]) -> tuple[int, int]:
+    new_count = sum(1 for row in saved if row.get("relation") == "new" or row.get("created"))
+    worsened = sum(1 for row in saved if row.get("relation") == "worsened")
+    return new_count, worsened
+
+
+def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
+    """复用现有 Agent 工作流执行一次巡检。每次按相对范围重算分析窗口。"""
+    from app.core.agent.jobs import start_job
+    from app.core.quality.loader import provider_for
+
+    task = store.get_scheduled_task(task_id)
+    if not task:
+        raise ValueError("定时任务不存在")
+
+    with _RUN_GUARD:
+        existing = store.has_running_run(task_id)
+        if existing or task_id in _RUNNING_TASKS:
+            raise ConcurrentRunError("该任务正在执行，请等待本次结束后再试。")
+        _RUNNING_TASKS.add(task_id)
+
+    try:
+        start_time, end_time = compute_window(task)
+        conversation_id = _ensure_task_conversation(task)
+        trigger = "manual" if reason in {"manual", "retry"} else "schedule"
+        run = store.add_task_run(
+            task_id,
+            status="running",
+            trigger=trigger,
+            window_start=start_time,
+            window_end=end_time,
+            conversation_id=conversation_id,
+        )
+        window_text = window_label(task)
+        if start_time and end_time:
+            window_text = f"{to_shanghai_iso(start_time) or start_time} 至 {to_shanghai_iso(end_time) or end_time}"
+        store.add_message(
+            conversation_id,
+            role="user",
+            text=f"（自动巡检）{task.get('instruction') or ''}\n数据范围：{window_text}",
+        )
+        request = {
+            "scenario": task["scenario"],
+            "task": task["instruction"],
+            "start_time": start_time,
+            "end_time": end_time,
+            "filters": {},
+            "provider": provider_for(force_mock=(task["scenario"] == "smt")),
+            "force_mock": task["scenario"] == "smt",
+            "conversation_id": conversation_id,
+            "schedule_task_id": task_id,
+            "schedule_run_id": run["id"],
+            "schedule_reason": reason,
+        }
+
+        def _done(job: Any) -> None:
+            try:
+                _finalize_run(task, run["id"], job, conversation_id=conversation_id)
+            finally:
+                with _RUN_GUARD:
+                    _RUNNING_TASKS.discard(task_id)
+
+        job = start_job(request, on_complete=_done)
+        store.finish_task_run(run["id"], status="running", job_id=job.get("job_id"), conversation_id=conversation_id)
+        return {"run": {**run, "job_id": job.get("job_id"), "status": "running"}, "job": job}
+    except Exception:
+        with _RUN_GUARD:
+            _RUNNING_TASKS.discard(task_id)
+        raise
+
+
+def _finalize_run(task: dict[str, Any], run_id: str, job: Any, *, conversation_id: str | None) -> None:
+    result = job.result or {}
+    status = "succeeded" if job.status == "completed" else job.status
+    if status == "completed":
+        status = "succeeded"
+    report = result.get("report") or {}
+    summary = (report.get("summary") or {}).get("headline") or result.get("diagnosis") or job.error or job.status
+    coverage = report.get("coverage") or result.get("coverage") or {}
+    narrative = (report.get("summary") or {}).get("narrative") or ""
+    insufficient = "暂无法判断" in (narrative or "") or "数据不足" in (narrative or "")
+    saved: list[dict[str, Any]] = []
+    if job.status == "completed" and result:
+        saved = store.ingest_analysis_risks(
+            result,
+            conversation_id=conversation_id,
+            schedule_task_id=task.get("id"),
+            schedule_run_id=run_id,
+            notify_policy=notify_policy_of(task),
+        )
+    new_count, worsened_count = _risk_counts(saved)
+    risk_result = classify_risk_result(
+        coverage=coverage if isinstance(coverage, dict) else {},
+        new_count=new_count,
+        worsened_count=worsened_count,
+        insufficient=insufficient,
+    )
+    if status != "succeeded":
+        risk_result = None
+        summary = humanize_error(job.error) or summary
+    logs = job.progress or {}
+    store.finish_task_run(
+        run_id,
+        status=status,
+        job_id=job.id,
+        analysis_id=job.analysis_id,
+        error=humanize_error(job.error) if job.error else None,
+        summary=(summary or "")[:500],
+        risk_result=risk_result,
+        new_risk_count=new_count if status == "succeeded" else 0,
+        worsened_count=worsened_count if status == "succeeded" else 0,
+        report=result or None,
+        logs=logs,
+        conversation_id=conversation_id,
+    )
+
+
+def _job_id(task_id: str) -> str:
+    return f"quality-task-{task_id}"
+
+
+def sync_task_job(task: dict[str, Any]) -> None:
+    sched = get_scheduler()
+    jid = _job_id(task["id"])
+    if sched.get_job(jid):
+        sched.remove_job(jid)
+    if not task.get("enabled"):
+        return
+    if not sched.running:
+        return
+    sched.add_job(
+        execute_task,
+        trigger=_trigger_for(task),
+        args=[task["id"]],
+        id=jid,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def next_run_time(task: dict[str, Any] | str) -> str | None:
+    if isinstance(task, str):
+        item = store.get_scheduled_task(task)
+        if not item:
+            return None
+        return next_run_iso(item)
+    return next_run_iso(task)
+
+
+def public_task(task: dict[str, Any], *, latest_run: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = dict(task)
+    enabled = bool(task.get("enabled"))
+    data["enabled"] = enabled
+    data["task_status"] = "enabled" if enabled else "paused"
+    data["task_status_label"] = task_status_label(enabled)
+    data["scenario_label"] = scene_label(task.get("scenario"))
+    data["schedule_label"] = schedule_label(task)
+    data["window_label"] = window_label(task)
+    data["plan_summary"] = plan_summary(task)
+    data["notify_policy"] = notify_policy_of(task)
+    data["notify_policy_label"] = "仅在发现新增风险或已有风险恶化时提醒" if data["notify_policy"] == "new_or_worsened" else "不产生提醒"
+    data["notify_note"] = notify_note(data["notify_policy"])
+    data["notify_channel"] = "in_app_risk"
+    data["message_push_enabled"] = False
+    data["timezone"] = task.get("timezone") or TIMEZONE_NAME
+    nxt = next_run_iso(task) if enabled else None
+    data["next_run_time"] = nxt
+    data["next_run_time_shanghai"] = to_shanghai_iso(nxt) if nxt else None
+    run = latest_run
+    if run is None:
+        runs = store.list_task_runs(task["id"], limit=1, include_report=False)
+        run = runs[0] if runs else None
+    if run:
+        data["last_run"] = {k: run.get(k) for k in (
+            "id", "status", "status_label", "started_at", "started_at_shanghai", "finished_at",
+            "finished_at_shanghai", "duration_label", "summary", "risk_result", "risk_result_label",
+            "new_risk_count", "trigger", "trigger_label", "window_label", "error_label", "has_report",
+            "conversation_id", "analysis_id", "job_id",
+        )}
+        data["last_run_status"] = run.get("status")
+        data["last_run_status_label"] = run.get("status_label")
+        data["last_run_summary"] = run.get("summary")
+        data["last_risk_result"] = run.get("risk_result")
+        data["last_risk_result_label"] = run.get("risk_result_label")
+        data["last_new_risk_count"] = run.get("new_risk_count")
+        data["last_run_at"] = run.get("started_at")
+        data["last_run_at_shanghai"] = run.get("started_at_shanghai")
+    else:
+        data["last_run"] = None
+        data["last_run_summary"] = None
+        data["last_risk_result"] = None
+        data["last_risk_result_label"] = None
+        data["last_new_risk_count"] = None
+        data["last_run_at_shanghai"] = to_shanghai_iso(task.get("last_run_at")) if task.get("last_run_at") else None
+    return data
+
+
+def restore_jobs() -> None:
+    if not scheduler_enabled():
+        return
+    sched = get_scheduler()
+    for job in list(sched.get_jobs()):
+        if str(job.id).startswith("quality-task-"):
+            sched.remove_job(job.id)
+    for task in store.list_scheduled_tasks():
+        if task.get("enabled"):
+            sync_task_job(task)
+
+
+def start_scheduler() -> None:
+    if not scheduler_enabled():
+        return
+    sched = get_scheduler()
+    if not sched.running:
+        sched.start()
+        try:
+            store.mark_stale_runs()
+        except Exception:
+            logger.exception("failed to mark stale schedule runs")
+    restore_jobs()
+
+
+def stop_scheduler() -> None:
+    global _SCHEDULER
+    if _SCHEDULER is not None and _SCHEDULER.running:
+        _SCHEDULER.shutdown(wait=False)
+    _SCHEDULER = None

@@ -1,0 +1,293 @@
+import axios from 'axios'
+
+export const api = axios.create({
+  baseURL: '/api',
+  timeout: 120000,
+})
+
+export type Envelope<T> = {
+  ok: boolean
+  data: T
+  message: string
+  data_source: string
+  data_source_label: string
+  gaps: string[]
+  disclaimer: string
+  rule_disclaimer: string
+  model_disclaimer?: string
+  cached?: boolean
+  cache_ttl_sec?: number | null
+  cached_at?: string | null
+}
+
+export async function getHealth() {
+  const { data } = await api.get<Envelope<any>>('/health')
+  return data
+}
+
+export async function getSamples(params: Record<string, unknown>) {
+  const { data } = await api.get<Envelope<any>>('/samples', { params })
+  return data
+}
+
+export async function predict(payload: Record<string, unknown>) {
+  const { data } = await api.post<Envelope<any>>('/predict', payload)
+  return data
+}
+
+export async function getPredictions(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/predictions', { params })
+  return data
+}
+
+export async function getPrediction(id: number) {
+  const { data } = await api.get<Envelope<any>>(`/predictions/${id}`)
+  return data
+}
+
+export async function getShap(id: number) {
+  const { data } = await api.get<Envelope<any>>(`/predictions/${id}/shap`)
+  return data
+}
+
+export async function getEvidence(params: Record<string, unknown>) {
+  const { data } = await api.get<Envelope<any>>('/evidence', { params })
+  return data
+}
+
+export async function diagnose(predictionId: number) {
+  const { data } = await api.post<Envelope<any>>('/agent/diagnose', { prediction_id: predictionId })
+  return data
+}
+
+export async function getMetrics() {
+  const { data } = await api.get<Envelope<any>>('/metrics', { params: { scenario: 'pull_force' } })
+  return data
+}
+
+export function statusTag(status?: string) {
+  if (status === '预计超限') return 'danger'
+  if (status === '接近边界') return 'warning'
+  if (status === '预计规格内') return 'success'
+  return 'info'
+}
+
+export async function getScenarios() {
+  const { data } = await api.get<Envelope<any>>('/scenarios')
+  return data
+}
+
+export async function getQualityOverview(params: Record<string, unknown>) {
+  const { data } = await api.get<Envelope<any>>('/quality/overview', { params })
+  return data
+}
+
+export async function getQualityCases() {
+  const { data } = await api.get<Envelope<any>>('/quality/cases')
+  return data
+}
+
+export async function analyzeQuality(payload: Record<string, unknown>) {
+  const { data } = await api.post<Envelope<any>>('/agent/analyze', payload)
+  return data
+}
+
+export async function getAnalysisJob(jobId: string) {
+  const { data } = await api.get<Envelope<any>>(`/agent/jobs/${jobId}`)
+  return data
+}
+
+export async function cancelAnalysisJob(jobId: string) {
+  const { data } = await api.post<Envelope<any>>(`/agent/jobs/${jobId}/cancel`)
+  return data
+}
+
+export async function retryAnalysisJob(jobId: string) {
+  const { data } = await api.post<Envelope<any>>(`/agent/jobs/${jobId}/retry`)
+  return data
+}
+
+export async function getAnalysis(id: number) {
+  const { data } = await api.get<Envelope<any>>(`/analyses/${id}`)
+  return data
+}
+
+export async function listAnalyses() {
+  const { data } = await api.get<Envelope<any>>('/analyses')
+  return data
+}
+
+export function riskTag(level?: string) {
+  if (level === 'high') return 'danger'
+  if (level === 'medium') return 'warning'
+  return 'info'
+}
+
+export function kindTag(kind?: string) {
+  if (kind === '已发生异常') return 'danger'
+  if (kind === '潜在风险') return 'warning'
+  if (kind === '暂无法判断') return 'info'
+  return 'info'
+}
+
+export function levelLabel(level?: string) {
+  if (level === 'high') return '高'
+  if (level === 'medium') return '中'
+  if (level === 'low') return '低'
+  return level || '—'
+}
+
+export const TOOL_LABELS: Record<string, string> = {
+  get_yield_summary: '总体检验合格率',
+  get_yield_trend: '合格率趋势',
+  get_defect_distribution: '不良类型分布',
+  group_quality_metrics: '分组质量统计',
+  compare_quality_metrics: '质量对比',
+  get_batch_trace: '批次有限追溯',
+  get_process_parameters: '工艺参数查询',
+  detect_trend_anomaly: '趋势异常识别',
+  evaluate_quality_rules: '质量规则判断',
+  search_quality_knowledge: '工艺知识检索',
+  analyze_measurement_process: '测量值过程分析',
+}
+
+export const QUICK_TASKS = [
+  { id: 'overview', label: '分析近期生产质量', task: '分析近期生产质量' },
+  { id: 'risk', label: '识别潜在质量风险', task: '识别潜在质量风险' },
+  { id: 'yield_drop', label: '分析良率下降原因', task: '分析良率下降原因' },
+  { id: 'equipment', label: '对比不同设备质量表现', task: '对比不同设备质量表现' },
+  { id: 'trend', label: '分析拉力、推力质量趋势', task: '分析拉力、推力质量趋势' },
+  { id: 'batch', label: '排查异常产品及批次', task: '排查异常产品及批次' },
+]
+
+
+export async function listConversations() {
+  const { data } = await api.get<Envelope<any>>('/conversations')
+  return data
+}
+
+export async function createConversation(payload: Record<string, unknown> = {}) {
+  const { data } = await api.post<Envelope<any>>('/conversations', payload)
+  return data
+}
+
+export async function getConversation(id: string) {
+  const { data } = await api.get<Envelope<any>>(`/conversations/${id}`)
+  return data
+}
+
+export async function renameConversation(id: string, title: string) {
+  const { data } = await api.patch<Envelope<any>>(`/conversations/${id}`, { title })
+  return data
+}
+
+export async function deleteConversation(id: string) {
+  const { data } = await api.delete<Envelope<any>>(`/conversations/${id}`)
+  return data
+}
+
+export async function createSchedule(payload: Record<string, unknown>) {
+  const { data } = await api.post<Envelope<any>>('/schedules', payload)
+  return data
+}
+
+export async function updateSchedule(id: string, payload: Record<string, unknown>) {
+  const { data } = await api.patch<Envelope<any>>(`/schedules/${id}`, payload)
+  return data
+}
+
+export async function deleteSchedule(id: string) {
+  const { data } = await api.delete<Envelope<any>>(`/schedules/${id}`)
+  return data
+}
+
+export async function runSchedule(id: string) {
+  const { data } = await api.post<Envelope<any>>(`/schedules/${id}/run`)
+  return data
+}
+
+export async function getSchedule(id: string) {
+  const { data } = await api.get<Envelope<any>>(`/schedules/${id}`)
+  return data
+}
+
+export async function listRiskEvents(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/risk-events', { params })
+  return data
+}
+
+export async function getRiskOverview() {
+  const { data } = await api.get<Envelope<any>>('/risk-events/overview')
+  return data
+}
+
+export async function updateRiskEvent(id: string, status: string) {
+  const { data } = await api.patch<Envelope<any>>(`/risk-events/${id}`, { status })
+  return data
+}
+
+export async function listSchedules(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/schedules', { params })
+  return data
+}
+
+export async function getScheduleOverview() {
+  const { data } = await api.get<Envelope<any>>('/schedules/overview')
+  return data
+}
+
+export async function previewSchedule(payload: Record<string, unknown>) {
+  const { data } = await api.post<Envelope<any>>('/schedules/preview', payload)
+  return data
+}
+
+export async function getScheduleRun(taskId: string, runId: string) {
+  const { data } = await api.get<Envelope<any>>(`/schedules/${taskId}/runs/${runId}`)
+  return data
+}
+
+export async function retryScheduleRun(taskId: string, runId: string) {
+  const { data } = await api.post<Envelope<any>>(`/schedules/${taskId}/runs/${runId}/retry`)
+  return data
+}
+
+export async function getScheduleRisks(taskId: string) {
+  const { data } = await api.get<Envelope<any>>(`/schedules/${taskId}/risks`)
+  return data
+}
+
+export async function getRiskEvent(id: string) {
+  const { data } = await api.get<Envelope<any>>(`/risk-events/${id}`)
+  return data
+}
+
+
+export async function listKnowledgeDocuments(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/knowledge/documents', { params })
+  return data
+}
+
+export async function getKnowledgeDocument(id: string) {
+  const { data } = await api.get<Envelope<any>>(`/knowledge/documents/${id}`)
+  return data
+}
+
+export async function uploadKnowledgeDocument(payload: { file: File; title: string; scenario: string; doc_type: string }) {
+  const form = new FormData()
+  form.append('file', payload.file)
+  form.append('title', payload.title)
+  form.append('scenario', payload.scenario)
+  form.append('doc_type', payload.doc_type)
+  const { data } = await api.post<Envelope<any>>('/knowledge/documents', form)
+  return data
+}
+
+export async function deleteKnowledgeDocument(id: string) {
+  const { data } = await api.delete<Envelope<any>>(`/knowledge/documents/${id}`)
+  return data
+}
+
+export async function searchKnowledgeDocuments(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/knowledge/search', { params })
+  return data
+}

@@ -1,0 +1,26 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+sqlalchemy>=2.0.36
+pandas>=2.2.0
+numpy>=2.0.0
+xgboost>=2.1.0
+scikit-learn>=1.5.0
+shap>=0.46.0
+langgraph>=0.2.0
+httpx>=0.27.0
+pyyaml>=6.0.2
+python-dotenv>=1.0.1
+joblib>=1.4.2
+pytest>=8.3.0
+matplotlib>=3.9.0
+langgraph-checkpoint-sqlite>=3.0.0
+apscheduler>=3.10.0
+python-multipart>=0.0.9
+# PDF 知识库：本地版面解析、表格与图抽取（不调用外部视觉接口）
+pymupdf>=2.2
+pymupdf4llm>=2.2
+# 本机中文 OCR 与本地向量检索（不调用外部识别/嵌入接口）
+rapidocr>=3.0
+tokenizers>=0.15

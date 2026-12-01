@@ -1,0 +1,784 @@
+"""真正的 LLM Tool-Calling Agent 循环（基于 OpenAI 原生 tools + 现有质量工具）。"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any
+
+from app.config import get_settings
+from app.constants import COPILOT_DISCLAIMER, DEMO_RULE_DISCLAIMER, normalize_scenario
+from app.core.agent.llm_client import LLMClientError, chat_completion_turn
+from app.core.agent.tool_schemas import (
+    DATA_TOOLS,
+    OPENAI_TOOLS,
+    build_tool_kwargs,
+    compact_tool_result_for_llm,
+    parse_tool_arguments,
+)
+from app.core.quality.loader import REAL_MAX_PAGES_PER_TYPE, provider_for, record_load_scope
+from app.core.quality.tools import run_tool
+from app.timeutil import to_shanghai_iso
+
+MAX_AGENT_ROUNDS = 6
+MAX_TOOL_CALLS = 12
+AGENT_TIMEOUT_SEC = 110.0
+
+TOOL_LABELS_ZH: dict[str, str] = {
+    "get_yield_summary": "获取检验合格率概览",
+    "get_yield_trend": "查看合格率时间趋势",
+    "get_defect_distribution": "统计不良类型分布",
+    "group_quality_metrics": "分组统计质量指标",
+    "compare_quality_metrics": "横向/环比质量对比",
+    "get_batch_trace": "追溯异常批次过站与配粉",
+    "get_process_parameters": "查询机台工艺设定参数",
+    "detect_trend_anomaly": "统计检测趋势异常",
+    "evaluate_quality_rules": "执行质量预警规则",
+    "search_quality_knowledge": "检索质量知识库",
+    "analyze_measurement_process": "分析推拉力测量值过程",
+}
+
+_GROUP_ZH = {
+    "equipment": "按设备",
+    "product": "按产品型号",
+    "batch": "按批次",
+    "process": "按工序",
+    "line": "按产线",
+}
+
+
+def _tool_label(name: str) -> str:
+    return TOOL_LABELS_ZH.get(name, name)
+
+
+def _arg_summary(tool_name: str, raw_args: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if tool_name == "group_quality_metrics" and raw_args.get("group_by"):
+        parts.append(_GROUP_ZH.get(str(raw_args["group_by"]), str(raw_args["group_by"])))
+    if tool_name == "compare_quality_metrics":
+        if raw_args.get("dimension"):
+            parts.append(_GROUP_ZH.get(str(raw_args["dimension"]), str(raw_args["dimension"])))
+        if raw_args.get("compare") == "previous_window":
+            parts.append("对比上一窗口")
+        elif raw_args.get("compare") == "peers":
+            parts.append("同类横向对比")
+    if tool_name in {"get_yield_trend", "detect_trend_anomaly"} and raw_args.get("grain"):
+        parts.append("按小时" if raw_args["grain"] == "hour" else "按天")
+    if tool_name == "search_quality_knowledge" and raw_args.get("query"):
+        q = str(raw_args["query"]).strip()
+        parts.append(f"检索：{q[:24]}{'…' if len(q) > 24 else ''}")
+    if raw_args.get("batch"):
+        parts.append(f"批次 {raw_args['batch']}")
+    if raw_args.get("machine"):
+        parts.append(f"设备 {raw_args['machine']}")
+    if raw_args.get("product"):
+        parts.append(f"型号 {raw_args['product']}")
+    return " · ".join(parts)
+
+TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quality AI Copilot）」，服务于 LED 封装（金线拉力、管芯推力、金球推力、配粉与过站追溯）以及 SMT 演示场景。
+
+你拥有一组只读的质量数据查询、统计过程分析与知识库检索工具。请根据用户消息自主决定是否以及如何调用工具：
+
+1. **何时不调工具（直接聊天回复）**：
+   - 用户只是在打招呼（「你好」「在吗」）、感谢（「谢谢」「明白」）、闲聊、询问你是谁/你能做什么，或仅基于前文对话内容做追问解释、概念科普（如解释 Cpk 定义）时，**不要调用 MOM 数据工具**，直接用自然、专业、简洁的中文回答。
+2. **何时只查知识库（`search_quality_knowledge`）**：
+   - 用户询问工艺排查思路、SOP 规定、历史案例、检验标准文档等内容且未要求查询当前 MOM 实时数据时，只调用 `search_quality_knowledge`，结合检索结果作答并注明来源（仅供参考，非正式工艺标准）。
+3. **何时单步轻量查数**：
+   - 用户只问一个简单数字或单点事实（如「近一周一共抽检了多少条？」「WB-01 合格率多少？」「有没有机台设定参数？」），只调用对应的 1 个工具拿到准确值后直接简短回答即可，无需跑全套巡检工具。
+4. **何时做多步深入质量分析**：
+   - 用户要求分析近期质量、看看推拉力/过程波动、排查异常、识别潜在风险、对比设备/产品/批次时：
+     * 第 1 轮可并行调用 `get_yield_summary`、`evaluate_quality_rules`、`analyze_measurement_process`（即使合格率 100% 也要看过程波动与规格裕量）；
+     * **关键**：若第 1 轮发现明显不合格（合格率低于目标或 `fail_qty > 0`）、规则命中设备/不良集中/物料批次异常，或测量值存在设备差异，**请务必再做第 2 轮顺藤摸瓜调查**（按需调用 `group_quality_metrics`、`get_defect_distribution`、`get_batch_trace` 或 `compare_quality_metrics`），把具体异常机台、主要不良项或异常批次查实后再下结论！
+5. **严格的事实与口径红线**：
+   - 严禁编造任何检验数量、合格率、力值、规格限、机台名、批次号或结论，所有数字必须来自工具返回值；
+   - 检验合格率是抽检口径，不能写成「产线生产良率」；
+   - 数据为空或覆盖不足时明确写「暂无法判断」，严禁说「无风险」或把部分样本推广到整个窗口；
+   - 同检验项目包含不同产品规格时，绝不把不同规格型号的均值差当成异常，也绝不混规格谈总 Cpk；
+   - 现场未做机台数采，不要建议调整机台超声/键合力/程序号等设定参数；
+   - 正文中禁止出现系统内部术语（如 `GetFGYieldRate`、`fail_qty`、`coverage_class`、`yield_drop`、`DEMO`、函数名）。
+6. **输出风格与数字精度**：
+   - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），不要堆砌 4 位小数数字墙；
+   - 日常对话、知识问答与单点查数：直接用清晰简洁的中文回答（2～5 句即可）；
+   - 多步质量分析报告：请严格按以下轻量结构输出，便于界面自动排版：
+     * 第一行写 `报告标题：<6~14字正式中文标题>`（例如 `报告标题：LED 金线推拉力质量分析`）；
+     * 接下来写 1～2 段直奔主题的业务结论（每段只保留最核心的 2～3 个关键数值，先说结论和最优先核查的对象，再说范围与口径局限）；
+     * 最后另起一段以 `建议措施：` 开头，列出 2～4 条贴合本次查出对象的具体排查动作（每条 `- ` 开头，绝不写空泛套话）。"""
+
+
+def _load_recent_history(conversation_id: str | None, *, current_user_text: str, max_turns: int = 6) -> list[dict[str, str]]:
+    """从独立会话库加载最近几轮精简上下文，让多轮追问真正具备记忆。"""
+    if not conversation_id:
+        return []
+    try:
+        from app.db import copilot as conv_store
+
+        conv = conv_store.get_conversation(conversation_id)
+    except Exception:
+        return []
+    if not conv:
+        return []
+    raw_msgs = conv.get("messages") or []
+    # 排除当前正在执行的末尾 queued 助手消息及紧挨着它的当前用户消息（避免重复）
+    trimmed = list(raw_msgs)
+    while trimmed and trimmed[-1].get("role") == "assistant" and trimmed[-1].get("status") in {"queued", "running"}:
+        trimmed.pop()
+    if trimmed and trimmed[-1].get("role") == "user" and (trimmed[-1].get("text") or "").strip() == current_user_text.strip():
+        trimmed.pop()
+
+    history: list[dict[str, str]] = []
+    for msg in trimmed[-(max_turns * 2) :]:
+        role = msg.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        if role == "user":
+            text = (msg.get("text") or "").strip()
+            if text:
+                history.append({"role": "user", "content": text[:800]})
+        else:
+            res = msg.get("result") or {}
+            if res.get("response_type") == "chat":
+                text = (res.get("reply") or msg.get("text") or "").strip()
+            else:
+                summary_narrative = ((res.get("report") or {}).get("summary") or {}).get("narrative")
+                text = (summary_narrative or res.get("diagnosis") or msg.get("text") or "").strip()
+                risks = res.get("risks") or []
+                if risks:
+                    risk_titles = "；".join(
+                        str(r.get("title") or r.get("object") or "") for r in risks[:4] if r.get("title") or r.get("object")
+                    )
+                    if risk_titles:
+                        text = f"{text}\n（上轮识别的重点对象/风险：{risk_titles}）"
+            if text:
+                history.append({"role": "assistant", "content": text[:1200]})
+    return history
+
+
+def _context_user_prompt(
+    *,
+    scenario: str,
+    task: str,
+    start_time: str | None,
+    end_time: str | None,
+    filters: dict[str, Any] | None,
+) -> str:
+    scene_label = "SMT 演示（模拟数据）" if scenario == "smt" else "LED 封装"
+    start_sh = to_shanghai_iso(start_time) if start_time else ""
+    end_sh = to_shanghai_iso(end_time) if end_time else ""
+    window = f"{start_sh} 至 {end_sh}" if start_sh and end_sh else "默认近期窗口"
+    flt = {k: v for k, v in (filters or {}).items() if v not in (None, "", [])}
+    meta = f"[当前界面上下文：场景={scene_label}；时间窗口={window}"
+    if flt:
+        meta += f"；筛选={json.dumps(flt, ensure_ascii=False)}"
+    meta += "]"
+    return f"{meta}\n\n用户消息：{task}"
+
+
+def _strip_markdown_for_plain_report(text: str) -> str:
+    clean = re.sub(r"^\s*#{1,6}\s+", "", text or "", flags=re.M)
+    clean = re.sub(r"\*\*(.+?)\*\*", r"\1", clean)
+    clean = re.sub(r"__(.+?)__", r"\1", clean)
+    clean = re.sub(r"`([^`]+)`", r"\1", clean)
+    return clean.strip()
+
+
+def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]:
+    """从模型收尾文本中提取可选的 报告标题、核心结论段落与 建议措施 列表。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None, [], []
+    lines = raw.splitlines()
+    title: str | None = None
+    body_lines: list[str] = []
+    rec_lines: list[str] = []
+    in_recs = False
+    for line in lines:
+        s = line.strip()
+        if not s:
+            if not in_recs:
+                body_lines.append("")
+            continue
+        m_title = re.match(r"^(?:\*\*)?报告标题(?:\*\*)?\s*[:：]\s*(.+)$", s)
+        if m_title and title is None:
+            candidate = _strip_markdown_for_plain_report(m_title.group(1))
+            candidate = re.sub(r'^[「『"“\'《【\s]+|[」』"”\'》】。.!！?？\s]+$', "", candidate)
+            if 2 <= len(candidate) <= 32:
+                title = candidate
+            continue
+        if re.match(r"^(?:\*\*|#{1,4}\s*)?建议措施(?:\*\*)?\s*[:：]?\s*$", s):
+            in_recs = True
+            continue
+        m_inline_rec = re.match(r"^(?:\*\*)?建议措施(?:\*\*)?\s*[:：]\s*(.+)$", s)
+        if m_inline_rec:
+            in_recs = True
+            item = _strip_markdown_for_plain_report(m_inline_rec.group(1))
+            if item:
+                rec_lines.append(item)
+            continue
+        if in_recs:
+            cleaned = re.sub(r"^(?:[-*•·]|\d+[.、)])\s*", "", s)
+            cleaned = _strip_markdown_for_plain_report(cleaned)
+            if cleaned:
+                rec_lines.append(cleaned)
+        else:
+            body_lines.append(line)
+
+    body_text = _strip_markdown_for_plain_report("\n".join(body_lines))
+    paras = [p.strip() for p in re.split(r"\n{2,}", body_text) if p.strip()]
+    if len(paras) > 2:
+        paras = [paras[0], "\n".join(paras[1:])]
+    return title, paras, rec_lines[:5]
+
+
+_LIGHT_LOOKUP_TOOLS = frozenset(
+    {
+        "get_yield_summary",
+        "group_quality_metrics",
+        "get_defect_distribution",
+        "get_process_parameters",
+    }
+)
+_FULL_REPORT_KEYWORDS = (
+    "分析",
+    "报告",
+    "风险",
+    "趋势",
+    "波动",
+    "排查",
+    "对比",
+    "全面",
+    "巡检",
+    "推力",
+    "拉力",
+    "推拉力",
+    "cpk",
+    "裕量",
+    "离群",
+    "追溯",
+)
+
+
+def _is_light_single_lookup(task: str, data_tools_called: list[str], *, has_history: bool = False) -> bool:
+    """区分单点轻量查数或局部追问与完整质量分析报告。"""
+    lower = (task or "").strip().lower()
+    # 同一会话已有上下文时，若追问仅调用局部追溯/分组/对比（未重新跑规则或测量全套），直接用轻量对话回复更自然
+    if has_history and data_tools_called:
+        heavy = {"evaluate_quality_rules", "analyze_measurement_process"}
+        asks_new_report = any(k in lower for k in ("重新分析", "出报告", "生成报告", "全面分析", "整体报告"))
+        if not asks_new_report and not (set(data_tools_called) & heavy) and len(data_tools_called) <= 2:
+            return True
+    if len(data_tools_called) != 1:
+        return False
+    tool = data_tools_called[0]
+    if tool not in _LIGHT_LOOKUP_TOOLS:
+        return False
+    if any(kw in lower for kw in _FULL_REPORT_KEYWORDS):
+        return False
+    return True
+
+
+def _formal_fallback_title(scenario: str, task: str) -> str:
+    scene_prefix = "SMT" if scenario == "smt" else "LED"
+    clean = (task or "").strip()
+    if not clean:
+        return f"{scene_prefix} 质量分析报告"
+    if any(k in clean for k in ("分析", "报告", "巡检", "排查")) and 4 <= len(clean) <= 22:
+        return clean
+    if "推拉" in clean or ("拉力" in clean and "推力" in clean):
+        return f"{scene_prefix} 推拉力质量分析报告"
+    if "拉力" in clean:
+        return f"{scene_prefix} 拉力质量分析报告"
+    if "推力" in clean:
+        return f"{scene_prefix} 推力质量分析报告"
+    if "设备" in clean or "机台" in clean:
+        return f"{scene_prefix} 设备质量对比分析报告"
+    if "批次" in clean or "物料" in clean:
+        return f"{scene_prefix} 批次质量追溯分析报告"
+    if "风险" in clean:
+        return f"{scene_prefix} 潜在质量风险分析报告"
+    return f"{scene_prefix} 质量分析报告"
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    clean = _strip_markdown_for_plain_report(text)
+    if not clean:
+        return []
+    paras = [p.strip() for p in re.split(r"\n{2,}", clean) if p.strip()]
+    if len(paras) <= 2:
+        return paras
+    return [paras[0], "\n".join(paras[1:])]
+
+
+def _default_chat_suggestions(scenario: str) -> list[str]:
+    if scenario == "smt":
+        return ["分析近期 SMT 生产质量", "对比不同贴片设备的质量表现", "识别近期潜在质量风险"]
+    return ["分析近期生产质量", "识别潜在质量风险", "对比不同设备质量表现", "分析拉力、推力质量趋势"]
+
+
+def _is_greeting_like(text: str) -> bool:
+    norm = re.sub(r"[\s,，.。!！?？~～]+", "", (text or "").strip().lower())
+    return norm in {"你好", "您好", "你好呀", "你好啊", "hi", "hello", "hey", "在吗", "你是谁", "你能做什么", "怎么用", "帮助", "help"}
+
+
+def run_tool_calling_agent(
+    *,
+    scenario: str,
+    task: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    filters: dict[str, Any] | None = None,
+    case_id: str | None = None,
+    provider=None,
+    progress_cb=None,
+    event_cb=None,
+    cancel_event=None,
+    thread_id: str,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """执行真正的 OpenAI Function Calling 多轮 Agent 循环。LLM 失败时抛出 LLMClientError 供上层降级。"""
+    settings = get_settings()
+    if not (settings.llm_api_key and settings.llm_base_url and settings.llm_model):
+        raise LLMClientError("未配置 LLM 参数")
+
+    norm_scenario = normalize_scenario(scenario)
+    active_provider = provider if provider is not None else provider_for(case_id=case_id)
+    started_at = time.monotonic()
+
+    history = _load_recent_history(conversation_id, current_user_text=task)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": TOOL_AGENT_SYSTEM_PROMPT},
+        *history,
+        {
+            "role": "user",
+            "content": _context_user_prompt(
+                scenario=norm_scenario,
+                task=task,
+                start_time=start_time,
+                end_time=end_time,
+                filters=filters,
+            ),
+        },
+    ]
+
+    calls: list[dict[str, Any]] = []
+    results_map: dict[str, Any] = {}
+    categories: list[str] = []
+    knowledge_items: list[dict[str, Any]] = []
+    seen_signatures: set[str] = set()
+    final_content = ""
+    cancelled = False
+    stop_reason = "模型已完成对话与工具调查"
+
+    def _emit_event(event_type: str, data: dict[str, Any]) -> None:
+        if callable(event_cb):
+            try:
+                event_cb(event_type, data)
+            except Exception:
+                pass
+
+    def _emit_progress(current_tool: str, msg: str) -> None:
+        if not callable(progress_cb):
+            return
+        try:
+            progress_cb(
+                {
+                    "status": "running",
+                    "steps": len(calls),
+                    "current_tool": current_tool,
+                    "message": msg,
+                    "tool_names": [c.get("tool") for c in calls],
+                    "calls": [
+                        {
+                            "step": c.get("step"),
+                            "tool": c.get("tool"),
+                            "label": c.get("label") or _tool_label(str(c.get("tool") or "")),
+                            "arg_summary": c.get("arg_summary") or "",
+                            "reason": c.get("reason"),
+                            "message": c.get("message"),
+                            "source_label": c.get("source_label"),
+                            "sample_size": c.get("sample_size"),
+                            "data_quality": c.get("data_quality"),
+                            "duration_ms": c.get("duration_ms"),
+                            "status": "done",
+                        }
+                        for c in calls
+                    ],
+                }
+            )
+        except Exception:
+            pass
+
+    def _execute_one(tool_name: str, raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> tuple[dict[str, Any], str]:
+        step_no = len(calls) + 1
+        label = _tool_label(tool_name)
+        summary_arg = _arg_summary(tool_name, raw_args)
+        _emit_event(
+            "tool_start",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": summary_arg,
+                "arguments": raw_args,
+                "round": round_no,
+                "reason": reason,
+            },
+        )
+        t0 = time.monotonic()
+        kwargs = build_tool_kwargs(
+            tool_name,
+            raw_args,
+            scenario=norm_scenario,
+            start_time=start_time,
+            end_time=end_time,
+            base_filters=filters,
+        )
+        run_kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        if active_provider is not None:
+            run_kwargs["provider"] = active_provider
+        res = run_tool(tool_name, **run_kwargs)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        payload = res.as_dict()
+        record = {
+            "step": step_no,
+            "tool": tool_name,
+            "label": label,
+            "arg_summary": summary_arg,
+            "arguments": {k: v for k, v in kwargs.items() if v not in (None, "")},
+            "reason": reason,
+            "source": res.source,
+            "source_label": res.source_label,
+            "sample_size": res.sample_size,
+            "data_quality": res.data_quality,
+            "available": res.available,
+            "message": res.message,
+            "gaps": res.gaps,
+            "duration_ms": duration_ms,
+            "result": payload,
+        }
+        calls.append(record)
+        store_key = (
+            f"group_quality_metrics:{kwargs.get('group_by') or ''}"
+            if tool_name == "group_quality_metrics"
+            else tool_name
+        )
+        results_map[store_key] = payload
+        results_map[tool_name] = payload
+        if tool_name == "evaluate_quality_rules":
+            for cat in (res.data or {}).get("categories") or []:
+                if cat not in categories:
+                    categories.append(cat)
+        if tool_name == "search_quality_knowledge":
+            for item in (res.data or {}).get("knowledge") or []:
+                knowledge_items.append(item)
+        _emit_event(
+            "tool_end",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": summary_arg,
+                "status": "done" if res.available else "unavailable",
+                "message": res.message,
+                "sample_size": res.sample_size,
+                "source_label": res.source_label,
+                "data_quality": res.data_quality,
+                "duration_ms": duration_ms,
+                "reason": reason,
+            },
+        )
+        _emit_progress(tool_name, res.message or f"已完成 {label}")
+        return payload, compact_tool_result_for_llm(res)
+
+    with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE):
+        for round_idx in range(MAX_AGENT_ROUNDS):
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                cancelled = True
+                stop_reason = "分析已取消"
+                break
+            if time.monotonic() - started_at >= AGENT_TIMEOUT_SEC:
+                stop_reason = f"已达到执行超时（{int(AGENT_TIMEOUT_SEC)} 秒）"
+                break
+
+            _emit_event(
+                "status",
+                {
+                    "stage": "thinking" if round_idx == 0 else "composing",
+                    "message": "正在理解问题并规划步骤…" if round_idx == 0 else "正在综合工具结果继续分析…",
+                    "round": round_idx + 1,
+                },
+            )
+            streamed_this_round = False
+
+            def _on_delta(piece: str) -> None:
+                nonlocal streamed_this_round
+                streamed_this_round = True
+                _emit_event("token", {"delta": piece})
+
+            turn = chat_completion_turn(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key,
+                model=settings.llm_model,
+                messages=messages,
+                tools=OPENAI_TOOLS if len(calls) < MAX_TOOL_CALLS else None,
+                temperature=0.2,
+                on_delta=_on_delta,
+            )
+            assistant_text = (turn.get("content") or "").strip()
+            tool_calls = turn.get("tool_calls") or []
+
+            if not tool_calls:
+                final_content = assistant_text
+                stop_reason = "模型判断已具备足够信息并完成回复" if calls else "模型直接对话回复，未触发数据分析"
+                break
+
+            if streamed_this_round:
+                _emit_event("reset_stream", {})
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": assistant_text or "",
+                    "tool_calls": tool_calls,
+                }
+            )
+
+            for tc in tool_calls:
+                if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                    cancelled = True
+                    stop_reason = "分析已取消"
+                    break
+                if len(calls) >= MAX_TOOL_CALLS:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": json.dumps({"message": "已达到单次最大工具调用次数，请根据已有结果直接总结。"}, ensure_ascii=False),
+                        }
+                    )
+                    continue
+
+                fn = tc.get("function") or {}
+                tool_name = str(fn.get("name") or "").strip()
+                raw_args = parse_tool_arguments(fn.get("arguments"))
+                sig = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, ensure_ascii=False)}"
+                if sig in seen_signatures:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": json.dumps({"message": "该相同参数工具已经调用过，请勿重复调用，直接综合已有证据回答。"}, ensure_ascii=False),
+                        }
+                    )
+                    continue
+                seen_signatures.add(sig)
+
+                _emit_progress(tool_name, f"正在调用 {_tool_label(tool_name)}")
+                _payload, compact_text = _execute_one(
+                    tool_name,
+                    raw_args,
+                    reason=f"第 {round_idx + 1} 轮自主调用",
+                    round_no=round_idx + 1,
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": compact_text,
+                    }
+                )
+
+            if cancelled:
+                break
+
+        # 如果达到轮次上限还没给出最终正文，补一次不带 tools 的收尾总结
+        if not final_content and not cancelled and calls:
+            _emit_event("status", {"stage": "composing", "message": "正在生成最终结论…"})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "请根据以上已经获取的工具结果，直接给出简洁、准确的中文结论，不要再调用工具。",
+                }
+            )
+            closing = chat_completion_turn(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key,
+                model=settings.llm_model,
+                messages=messages,
+                tools=None,
+                temperature=0.2,
+                on_delta=lambda piece: _emit_event("token", {"delta": piece}),
+            )
+            final_content = (closing.get("content") or "").strip()
+
+        data_tools_called = [c["tool"] for c in calls if c.get("tool") in DATA_TOOLS]
+
+        # 情况 1：纯对话、仅查知识库，或单点轻量查数/局部追问 -> 返回轻量 chat 对话，不弹出整套五层大报告
+        if not data_tools_called or _is_light_single_lookup(task, data_tools_called, has_history=bool(history)):
+            reply_text = final_content or "你好！我是质量分析助手，请问你想了解哪方面的质量情况或工艺知识？"
+            # 轻量对话中清理掉可能误输出的“报告标题：”行
+            reply_text = re.sub(r"^(?:\*\*)?报告标题(?:\*\*)?\s*[:：].*\n+", "", reply_text).strip()
+            suggestions = _default_chat_suggestions(norm_scenario) if (not calls and not history and _is_greeting_like(task)) else []
+            return {
+                "response_type": "chat",
+                "agent_mode": "llm_tool_calling",
+                "thread_id": thread_id,
+                "scenario": norm_scenario,
+                "task": task,
+                "case_id": None,
+                "start_time": start_time or "",
+                "end_time": end_time or "",
+                "start_time_shanghai": to_shanghai_iso(start_time),
+                "end_time_shanghai": to_shanghai_iso(end_time),
+                "filters": filters or {},
+                "reply": reply_text,
+                "diagnosis": reply_text,
+                "suggestions": suggestions,
+                "tool_calls": calls,
+                "tool_names": [c.get("tool") for c in calls],
+                "steps": len(calls),
+                "stop_reason": stop_reason,
+                "evidence_sufficient": True,
+                "recommendations": [],
+                "hypotheses": [],
+                "risks": [],
+                "knowledge": knowledge_items,
+                "categories": [],
+                "llm_used": True,
+                "degraded": False,
+                "degrade_reason": "",
+                "disclaimer": COPILOT_DISCLAIMER,
+                "rule_disclaimer": "",
+                "report": {},
+                "coverage": None,
+                "model_note": "由大模型自主工具调用（Function Calling）直接生成回复。",
+                "cancelled": cancelled,
+            }
+
+        # 情况 2：调用了 MOM 质量数据工具 -> 若未查总体概况，自动补齐 get_yield_summary 保证报告指标与覆盖完整
+        if "get_yield_summary" not in results_map and not cancelled:
+            _execute_one("get_yield_summary", {}, reason="补充窗口总体检验口径与数据覆盖说明")
+
+    # 复用现有结构化五层报告组装、风险归并、图表生成与质量校验
+    from app.core.agent.analyze import (
+        _build_report,
+        _build_risks,
+        _categories,
+        _compose_template,
+        _coverage_from_state,
+        _sanitize_public_text,
+    )
+    from app.core.agent.report_quality import (
+        fallback_executive,
+        fallback_recommendations,
+        quality_check,
+    )
+
+    state: dict[str, Any] = {
+        "scenario": norm_scenario,
+        "task": task,
+        "start_time": start_time or "",
+        "end_time": end_time or "",
+        "filters": filters or {},
+        "case_id": case_id or "",
+        "steps": len(calls),
+        "calls": calls,
+        "results": results_map,
+        "stop_reason": stop_reason,
+        "evidence_sufficient": not cancelled,
+        "categories": categories,
+        "knowledge": knowledge_items,
+        "cancelled": cancelled,
+        "thread_id": thread_id,
+    }
+    state["risks"] = _build_risks(state)
+    coverage = _coverage_from_state(state)
+    summary = ((results_map.get("get_yield_summary") or {}).get("data") or {})
+    groups = fallback_recommendations(state["risks"])
+    _tpl_diag, template_recs, hypotheses = _compose_template(state)
+
+    llm_title, parsed_paras, llm_recs = _parse_report_sections(final_content)
+    exec_paras = [_sanitize_public_text(p) for p in parsed_paras if _sanitize_public_text(p)]
+    if not exec_paras:
+        exec_paras = fallback_executive(summary, coverage, state["risks"])
+    if llm_recs:
+        clean_llm_recs = [_sanitize_public_text(r) for r in llm_recs if _sanitize_public_text(r)]
+        if clean_llm_recs:
+            groups["methods"] = clean_llm_recs
+
+    state["executive"] = exec_paras[:2]
+    state["diagnosis"] = _sanitize_public_text("\n\n".join(exec_paras[:2]))
+    state["recommendations"] = list(groups.get("methods") or template_recs)
+    state["recommendation_groups"] = groups
+    state["hypotheses"] = hypotheses
+    state["llm_used"] = True
+    state["degraded"] = False
+    state["degrade_reason"] = ""
+    state["model_note"] = "由大模型通过原生 Tool Calling 自主选择工具调查并撰写结论；数值、图表与风险信号全部由确定性工具计算。"
+
+    report = _build_report(state)
+    formal_title = llm_title or _formal_fallback_title(norm_scenario, task)
+    if isinstance(report.get("header"), dict):
+        report["header"]["name"] = formal_title
+    checked = quality_check(
+        executive=list((report.get("summary") or {}).get("executive") or exec_paras[:2]),
+        metrics=report.get("metrics") or {},
+        risks=report.get("risks") or [],
+        recommendations=report.get("recommendation_groups") or groups,
+        limitations=list(report.get("limitations") or []),
+    )
+    if checked.get("executive"):
+        report["summary"]["executive"] = checked["executive"]
+        report["summary"]["narrative"] = "\n".join(checked["executive"])
+        report["conclusion"]["executive"] = checked["executive"]
+        report["conclusion"]["narrative"] = report["summary"]["narrative"]
+        state["executive"] = checked["executive"]
+        state["diagnosis"] = report["summary"]["narrative"]
+    if checked.get("limitations") is not None:
+        report["limitations"] = checked["limitations"]
+        report["conclusion"]["limitations"] = checked["limitations"]
+    if isinstance(checked.get("recommendations"), dict):
+        report["recommendation_groups"] = checked["recommendations"]
+        report["recommendations"] = checked["recommendations"].get("methods") or report.get("recommendations") or []
+    report["quality_check"] = {
+        "issues": checked.get("issues") or [],
+        "fixes": checked.get("fixes") or [],
+        "passed": bool(checked.get("passed")),
+    }
+
+    return {
+        "response_type": "report",
+        "agent_mode": "llm_tool_calling",
+        "thread_id": thread_id,
+        "scenario": norm_scenario,
+        "task": task,
+        "case_id": case_id or None,
+        "start_time": start_time or "",
+        "end_time": end_time or "",
+        "start_time_shanghai": to_shanghai_iso(start_time),
+        "end_time_shanghai": to_shanghai_iso(end_time),
+        "filters": filters or {},
+        "tool_calls": [
+            {k: v for k, v in c.items() if k != "result"} | {"result": c.get("result")}
+            for c in calls
+        ],
+        "tool_names": [c.get("tool") for c in calls],
+        "steps": len(calls),
+        "stop_reason": stop_reason,
+        "evidence_sufficient": not cancelled,
+        "diagnosis": state["diagnosis"],
+        "recommendations": state["recommendations"],
+        "hypotheses": hypotheses,
+        "risks": state["risks"],
+        "knowledge": knowledge_items,
+        "categories": categories or list(_categories(state)),
+        "llm_used": True,
+        "degraded": False,
+        "degrade_reason": "",
+        "disclaimer": COPILOT_DISCLAIMER,
+        "rule_disclaimer": DEMO_RULE_DISCLAIMER,
+        "report": report,
+        "coverage": report.get("coverage"),
+        "model_note": state["model_note"],
+        "cancelled": cancelled,
+    }

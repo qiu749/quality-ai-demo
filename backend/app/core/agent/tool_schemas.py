@@ -1,0 +1,326 @@
+"""面向 OpenAI Function Calling 的质量分析工具 Schema 与脱敏汇总。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from app.core.quality.types import ToolResult
+
+# 属于 MOM 生产数据查询/统计类的工具；仅调用知识库检索不视为生产数据报表分析。
+DATA_TOOLS = frozenset(
+    {
+        "get_yield_summary",
+        "evaluate_quality_rules",
+        "analyze_measurement_process",
+        "get_yield_trend",
+        "detect_trend_anomaly",
+        "get_defect_distribution",
+        "group_quality_metrics",
+        "compare_quality_metrics",
+        "get_batch_trace",
+        "get_process_parameters",
+    }
+)
+
+OPENAI_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_yield_summary",
+            "description": "获取当前时间窗口的检验数量、合格数、不合格数、检验合格率及与质量目标的对比。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "machine": {"type": "string", "description": "可选，按指定设备/机台筛选"},
+                    "product": {"type": "string", "description": "可选，按指定产品型号筛选"},
+                    "batch": {"type": "string", "description": "可选，按指定批次筛选"},
+                    "process": {"type": "string", "description": "可选，按指定工序筛选"},
+                    "line": {"type": "string", "description": "可选，按指定产线筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "evaluate_quality_rules",
+            "description": "执行质量预警规则，检查不良集中、设备异常、合格率下降、物料批次偏差等信号。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "machine": {"type": "string", "description": "可选，按设备筛选"},
+                    "product": {"type": "string", "description": "可选，按产品筛选"},
+                    "batch": {"type": "string", "description": "可选，按批次筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_measurement_process",
+            "description": "分析连续测量值（金线拉力、管芯推力、金球推力等）的趋势、波动、离群点、设备/产品差异、距规格下限裕量与过程能力估算（Cpk）。即使合格率 100% 也应调用以排查潜在过程风险。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "machine": {"type": "string", "description": "可选，按设备筛选"},
+                    "product": {"type": "string", "description": "可选，按产品筛选"},
+                    "batch": {"type": "string", "description": "可选，按批次筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_yield_trend",
+            "description": "按天（day）或小时（hour）查看检验合格率与检验量随时间变化的趋势。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "grain": {
+                        "type": "string",
+                        "enum": ["day", "hour"],
+                        "description": "时间粒度：day（按天，适合近7天）或 hour（按小时，适合近24小时）",
+                    },
+                    "machine": {"type": "string", "description": "可选，按设备筛选"},
+                    "product": {"type": "string", "description": "可选，按产品筛选"},
+                    "batch": {"type": "string", "description": "可选，按批次筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_trend_anomaly",
+            "description": "使用统计规则检测合格率趋势是否存在显著下降或阶段偏移（统计检测，非机器学习预测）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "grain": {"type": "string", "enum": ["day", "hour"], "description": "时间粒度"},
+                    "machine": {"type": "string", "description": "可选，按设备筛选"},
+                    "product": {"type": "string", "description": "可选，按产品筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_defect_distribution",
+            "description": "统计不合格记录的不良类型分布（柏拉图），用于定位主要不良项。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "machine": {"type": "string", "description": "可选，按设备筛选"},
+                    "product": {"type": "string", "description": "可选，按产品筛选"},
+                    "batch": {"type": "string", "description": "可选，按批次筛选"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "group_quality_metrics",
+            "description": "按设备、产品、批次、工序或产线分组统计检验量与合格率，定位异常对象范围。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["equipment", "product", "batch", "process", "line"],
+                        "description": "分组维度：equipment(设备/机台)、product(产品型号)、batch(批次)、process(工序)、line(产线)",
+                    },
+                    "machine": {"type": "string", "description": "可选，额外设备筛选"},
+                    "product": {"type": "string", "description": "可选，额外产品筛选"},
+                    "batch": {"type": "string", "description": "可选，额外批次筛选"},
+                },
+                "required": ["group_by"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_quality_metrics",
+            "description": "进行横向同类对比（peers，如机台之间对比）或时间环比对比（previous_window，与上一同等时长窗口对比）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dimension": {
+                        "type": "string",
+                        "enum": ["equipment", "product", "batch", "process", "line"],
+                        "description": "对比维度",
+                    },
+                    "compare": {
+                        "type": "string",
+                        "enum": ["peers", "previous_window"],
+                        "description": "peers 为同类横向对比，previous_window 为上一窗口环比",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_batch_trace",
+            "description": "对异常批次做有限的过站记录与配粉对齐追溯（仅基于已核实接口，非完整全链路物料图谱）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "batch": {"type": "string", "description": "可选，指定要追溯的批次号；不传则自动选取异常最明显的批次"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_quality_knowledge",
+            "description": "检索质量知识库（包含内置 LED/SMT SOP、历史案例以及用户上传的 PDF/文档），用于解答工艺标准、异常排查方法或辅助解释已发现的质量信号。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索关键词或自然语言问题描述"},
+                    "keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，补充关键词列表",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_process_parameters",
+            "description": "查询机台工艺设定参数（仅当用户明确询问焊线/固晶机台参数、SPI/炉温设定时调用，工具会诚实返回现场是否具备数采数据）。",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+]
+
+
+def parse_tool_arguments(raw_args: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    text = (raw_args or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def build_tool_kwargs(
+    name: str,
+    raw_args: dict[str, Any],
+    *,
+    scenario: str,
+    start_time: str | None,
+    end_time: str | None,
+    base_filters: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """将模型传入的工具参数与当前上下文（场景、窗口、基础筛选）合并为安全的 run_tool 参数。"""
+    filters = dict(base_filters or {})
+    for key in ("machine", "product", "batch", "process", "line"):
+        val = raw_args.get(key)
+        if isinstance(val, str) and val.strip():
+            filters[key] = val.strip()
+
+    kwargs: dict[str, Any] = {
+        "scenario": scenario,
+        "start_time": start_time,
+        "end_time": end_time,
+        "filters": filters,
+    }
+    if name in {"get_yield_trend", "detect_trend_anomaly"}:
+        grain = str(raw_args.get("grain") or "").strip().lower()
+        if grain in {"day", "hour"}:
+            kwargs["grain"] = grain
+    elif name == "group_quality_metrics":
+        group_by = str(raw_args.get("group_by") or "equipment").strip().lower()
+        kwargs["group_by"] = group_by if group_by in {"equipment", "product", "batch", "process", "line"} else "equipment"
+    elif name == "compare_quality_metrics":
+        dim = str(raw_args.get("dimension") or "equipment").strip().lower()
+        cmp_mode = str(raw_args.get("compare") or "peers").strip().lower()
+        kwargs["dimension"] = dim if dim in {"equipment", "product", "batch", "process", "line"} else "equipment"
+        kwargs["compare"] = cmp_mode if cmp_mode in {"peers", "previous_window"} else "peers"
+    elif name == "get_batch_trace":
+        batch = raw_args.get("batch")
+        if isinstance(batch, str) and batch.strip():
+            kwargs["batch"] = batch.strip()
+    elif name == "search_quality_knowledge":
+        kwargs["query"] = str(raw_args.get("query") or "").strip()
+        kws = raw_args.get("keywords")
+        if isinstance(kws, list):
+            kwargs["keywords"] = [str(x).strip() for x in kws if str(x).strip()][:8]
+    return kwargs
+
+
+def compact_tool_result_for_llm(result: ToolResult, *, max_chars: int = 3800) -> str:
+    """生成给 LLM 阅读的脱敏工具汇总 JSON，去掉图表大数组和敏感明细。"""
+    summary = result.llm_summary()
+    # 去掉 ECharts 绘图用的密集点/柱状分箱，减少 token 干扰
+    summary.pop("charts", None)
+    if isinstance(summary.get("series"), list):
+        slim_series = []
+        for s in summary["series"][:8]:
+            if not isinstance(s, dict):
+                continue
+            slim_series.append(
+                {
+                    k: s[k]
+                    for k in (
+                        "label",
+                        "n",
+                        "mean",
+                        "std",
+                        "min",
+                        "max",
+                        "lsl",
+                        "usl",
+                        "margin_to_lsl",
+                        "near_lsl_share",
+                        "capability",
+                        "outlier_count",
+                    )
+                    if k in s and s[k] is not None
+                }
+            )
+        summary["series"] = slim_series
+    if isinstance(summary.get("knowledge"), list):
+        slim_kb = []
+        for k in summary["knowledge"][:5]:
+            if not isinstance(k, dict):
+                continue
+            snippet = str(k.get("snippet") or "")
+            slim_kb.append(
+                {
+                    "title": k.get("title"),
+                    "source_label": k.get("source_label"),
+                    "page": k.get("page"),
+                    "snippet": snippet[:450],
+                }
+            )
+        summary["knowledge"] = slim_kb
+    if isinstance(summary.get("findings"), list):
+        summary["findings"] = summary["findings"][:10]
+    if isinstance(summary.get("hits"), list):
+        summary["hits"] = summary["hits"][:10]
+
+    text = json.dumps(summary, ensure_ascii=False, default=str)
+    if len(text) > max_chars:
+        text = text[: max_chars - 20] + "...(已截断)"
+    return text
