@@ -49,6 +49,15 @@ def health():
             "no_color_temp_model": NO_COLOR_TEMP_MODEL,
             "model_disclaimer": MODEL_TRAINING_DISCLAIMER,
             "cache": cache_info,
+            "llm": {
+                "configured": bool(settings.llm_api_key and settings.llm_base_url and settings.llm_model),
+                "model": settings.llm_model or "",
+                "context_window": settings.llm_context_window,
+                "compact_trigger_ratio": settings.llm_compact_trigger_ratio,
+                "compact_trigger_tokens": int(settings.llm_context_window * settings.llm_compact_trigger_ratio),
+                "keep_tail_tokens": int(settings.llm_context_window * settings.llm_keep_tail_ratio),
+                "max_output_tokens": settings.llm_max_output_tokens,
+            },
         },
         message=info.get("message") or "ok",
     )

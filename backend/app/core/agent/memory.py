@@ -20,14 +20,15 @@ from app.db import copilot as conv_store
 
 logger = logging.getLogger(__name__)
 
-# ---------- L1 Codex 风格压缩阈值参数 ----------
-# 历史对话预算：默认 12,000 tokens；达到 75%（9,000 tokens）触发增量压缩，
-# 保留最近 ~30%（3,600 tokens，且至少保留最近 4 轮 / 8 条消息完整原文），更早轮次折叠进结构化摘要。
-L1_CONTEXT_BUDGET_TOKENS = 12000
+# ---------- L1 Codex 风格压缩阈值参数（默认开足 1M 上下文） ----------
+# 从 Settings.llm_context_window 读取（默认 1,000,000 tokens）；
+# 达到 75%（750,000 tokens）触发增量压缩，保留最近 25%（250,000 tokens，且至少保留最近 4 轮 / 8 条消息完整原文），
+# 更早轮次折叠进结构化工作摘要。
+L1_CONTEXT_BUDGET_TOKENS = 1_000_000
 L1_COMPACT_TRIGGER_RATIO = 0.75
-L1_KEEP_TAIL_RATIO = 0.30
+L1_KEEP_TAIL_RATIO = 0.25
 L1_MIN_TAIL_MESSAGES = 8  # 至少保留最近 4 轮（user+assistant）原文
-L1_SUMMARY_MAX_CHARS = 900
+L1_SUMMARY_MAX_CHARS = 3200
 
 _CODE_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,24}|[0-9]{2,}[A-Za-z][A-Za-z0-9._-]{0,16}")
 _GENERIC_ACRONYMS = frozenset({"LED", "SMT", "MOM", "SPC", "CPK", "SOP", "AOI", "SPI", "OK", "NG", "QA", "QC", "AI", "PDF", "DEMO"})
@@ -131,7 +132,7 @@ def _format_history_entry(msg: dict[str, Any]) -> dict[str, str] | None:
         return None
     if role == "user":
         text = (msg.get("text") or "").strip()
-        return {"role": "user", "content": text[:1200]} if text else None
+        return {"role": "user", "content": text[:12000]} if text else None
     res = msg.get("result") or {}
     if res.get("response_type") == "chat":
         text = (res.get("reply") or msg.get("text") or "").strip()
@@ -141,11 +142,16 @@ def _format_history_entry(msg: dict[str, Any]) -> dict[str, str] | None:
         risks = res.get("risks") or []
         if risks:
             risk_titles = "；".join(
-                str(r.get("title") or r.get("object") or "") for r in risks[:4] if r.get("title") or r.get("object")
+                str(r.get("title") or r.get("object") or "") for r in risks[:8] if r.get("title") or r.get("object")
             )
             if risk_titles:
                 text = f"{text}\n（上轮识别的重点对象/风险：{risk_titles}）"
-    return {"role": "assistant", "content": text[:1600]} if text else None
+        recs = res.get("recommendations") or []
+        if recs:
+            rec_line = "；".join(str(x).strip() for x in recs[:5] if str(x).strip())
+            if rec_line:
+                text = f"{text}\n（上轮建议措施：{rec_line}）"
+    return {"role": "assistant", "content": text[:16000]} if text else None
 
 
 def _deterministic_compact(existing_summary: str, messages: list[dict[str, str]]) -> str:
@@ -189,7 +195,7 @@ def compact_messages(existing_summary: str, messages: list[dict[str, str]]) -> s
     if not messages:
         return (existing_summary or "").strip()
     transcript = "\n".join(
-        f"{'用户' if m['role'] == 'user' else '助手'}：{m['content'][:450]}" for m in messages
+        f"{'用户' if m['role'] == 'user' else '助手'}：{m['content'][:2000]}" for m in messages
     )
     user_prompt = (
         f"【已有历史摘要】\n{existing_summary.strip() or '（无）'}\n\n"
@@ -208,8 +214,8 @@ def compact_messages(existing_summary: str, messages: list[dict[str, str]]) -> s
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.1,
-                max_tokens=450,
-                timeout_sec=18.0,
+                max_tokens=1500,
+                timeout=25.0,
             )
             clean = (text or "").strip()
             if clean:
@@ -223,17 +229,21 @@ def load_conversation_memory(
     conversation_id: str | None,
     *,
     current_user_text: str,
-    budget_tokens: int = L1_CONTEXT_BUDGET_TOKENS,
-    trigger_ratio: float = L1_COMPACT_TRIGGER_RATIO,
-    keep_tail_ratio: float = L1_KEEP_TAIL_RATIO,
+    budget_tokens: int | None = None,
+    trigger_ratio: float | None = None,
+    keep_tail_ratio: float | None = None,
     min_tail_messages: int = L1_MIN_TAIL_MESSAGES,
 ) -> tuple[str | None, list[dict[str, str]]]:
-    """按 Codex 75% 预算阈值加载并按需增量压缩短期会话记忆。
+    """按 Codex 75% 预算阈值加载并按需增量压缩短期会话记忆（默认开足 1M 上下文）。
 
     返回 `(rolling_summary, recent_messages)`：
     - 当累计 Token 低于 75% 预算时，保留完整原文不压缩；
     - 当达到或超过 75% 预算时，将较早轮次压缩合并进 `conversations.summary` 并保留最近尾窗原文。
     """
+    settings = get_settings()
+    eff_budget = int(budget_tokens if budget_tokens is not None else settings.llm_context_window or L1_CONTEXT_BUDGET_TOKENS)
+    eff_trigger = float(trigger_ratio if trigger_ratio is not None else settings.llm_compact_trigger_ratio or L1_COMPACT_TRIGGER_RATIO)
+    eff_keep = float(keep_tail_ratio if keep_tail_ratio is not None else settings.llm_keep_tail_ratio or L1_KEEP_TAIL_RATIO)
     if not conversation_id:
         return None, []
     try:
@@ -273,10 +283,10 @@ def load_conversation_memory(
             active_pairs.append((str(m.get("id") or ""), entry))
 
     total_tokens = estimate_tokens(existing_summary) + sum(estimate_tokens(e["content"]) for _, e in active_pairs)
-    trigger_tokens = max(200, int(budget_tokens * trigger_ratio))
+    trigger_tokens = max(200, int(eff_budget * eff_trigger))
 
     if total_tokens >= trigger_tokens and len(active_pairs) > min_tail_messages:
-        keep_budget = max(200, int(budget_tokens * keep_tail_ratio))
+        keep_budget = max(200, int(eff_budget * eff_keep))
         tail_count = 0
         tail_tokens = 0
         for _, entry in reversed(active_pairs):

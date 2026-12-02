@@ -283,3 +283,41 @@ def test_agent_save_memory_cross_session_recall_and_historical_risks(memory_env,
     assert "历史风险台账摘要" in captured_sys[0]
     assert any("BS250G" in m["content"] for m in d2.get("recalled_memories") or [])
     assert "search_historical_risks" in d2["tool_names"]
+
+
+def test_1m_context_window_config_health_and_overflow_fallback(memory_env, monkeypatch):
+    from app.core.agent.llm_client import LLMClientError
+    from app.db import copilot as conv_store
+
+    client = TestClient(app)
+    health = client.get("/api/health").json()["data"]
+    assert health["llm"]["context_window"] == 1_000_000
+    assert health["llm"]["compact_trigger_tokens"] == 750_000
+    assert health["llm"]["keep_tail_tokens"] == 250_000
+
+    # 模拟上游模型实际窗口较小返回 maximum context length -> 自动紧急压缩并重试成功
+    conv = conv_store.create_conversation(title="超窗兜底测试", scenario="led")
+    for i in range(4):
+        conv_store.add_message(conv["id"], role="user", text=f"第{i+1}轮：看 BS250G 数据")
+        conv_store.add_message(conv["id"], role="assistant", status="completed", text=f"第{i+1}轮回复：BS250G 正常")
+
+    calls = {"n": 0}
+
+    def fake_turn(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise LLMClientError("LLM 接口返回 HTTP 400：maximum context length exceeded")
+        assert "上下文超限自动压缩摘要" in kwargs["messages"][0]["content"]
+        return {"content": "已自动压缩早期历史并完成回复。", "tool_calls": [], "finish_reason": "stop"}
+
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", fake_turn)
+    monkeypatch.setattr("app.core.agent.memory.chat_completion", lambda **kw: "- 已查范围：BS250G\n- 关键数值与风险：无\n- 人工确认与偏好：无\n- 待继续排查：无")
+
+    resp = client.post(
+        "/api/agent/analyze",
+        json={"scenario": "led", "task": "继续聊一下 BS250G", "conversation_id": conv["id"], "async_mode": False},
+    )
+    assert resp.status_code == 200
+    assert calls["n"] == 2
+    assert "自动压缩" in (resp.json()["data"].get("reply") or "")
+

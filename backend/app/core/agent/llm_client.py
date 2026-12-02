@@ -188,6 +188,7 @@ def chat_completion_turn(
     tool_choice: Any = None,
     timeout: float = DEFAULT_TIMEOUT,
     temperature: float = 0.2,
+    max_tokens: int | None = None,
     client: httpx.Client | None = None,
     on_delta: Any = None,
     cancel_event: Any = None,
@@ -203,6 +204,8 @@ def chat_completion_turn(
         "stream": True,
         "temperature": temperature,
     }
+    if max_tokens is not None and int(max_tokens) > 0:
+        payload["max_tokens"] = int(max_tokens)
     if tools:
         payload["tools"] = tools
         if tool_choice is not None:
@@ -308,6 +311,7 @@ def chat_completion(
     messages: list[dict[str, Any]],
     timeout: float = DEFAULT_TIMEOUT,
     temperature: float = 0.2,
+    max_tokens: int | None = None,
     client: httpx.Client | None = None,
 ) -> str:
     turn = chat_completion_turn(
@@ -317,6 +321,7 @@ def chat_completion(
         messages=messages,
         timeout=timeout,
         temperature=temperature,
+        max_tokens=max_tokens,
         client=client,
     )
     text = turn.get("content") or ""

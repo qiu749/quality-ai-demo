@@ -369,12 +369,12 @@ def run_tool_calling_agent(
     started_at = time.monotonic()
 
     rolling_summary, history = load_conversation_memory(conversation_id, current_user_text=task)
-    recalled_memories = retrieve_long_term_memories(query=task, scenario=norm_scenario, limit=6)
+    recalled_memories = retrieve_long_term_memories(query=task, scenario=norm_scenario, limit=15)
     system_blocks = [TOOL_AGENT_SYSTEM_PROMPT]
     mem_block = format_memories_for_prompt(recalled_memories)
     if mem_block:
         system_blocks.append(mem_block)
-    risks_block = format_active_risks_for_prompt(norm_scenario, limit=5)
+    risks_block = format_active_risks_for_prompt(norm_scenario, limit=12)
     if risks_block:
         system_blocks.append(risks_block)
     if rolling_summary:
@@ -862,16 +862,50 @@ def run_tool_calling_agent(
                 streamed_this_round = True
                 _emit_event("token", {"delta": piece})
 
-            turn = chat_completion_turn(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key,
-                model=settings.llm_model,
-                messages=messages,
-                tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
-                temperature=0.2,
-                on_delta=_on_delta,
-                cancel_event=cancel_event,
-            )
+            try:
+                turn = chat_completion_turn(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key,
+                    model=settings.llm_model,
+                    messages=messages,
+                    tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
+                    temperature=0.2,
+                    max_tokens=settings.llm_max_output_tokens,
+                    on_delta=_on_delta,
+                    cancel_event=cancel_event,
+                )
+            except LLMClientError as exc:
+                # 兜底：若上游模型实际窗口小于 1M 触发上下文超限，自动紧急压缩早期历史后重试一次
+                err_low = str(exc).lower()
+                is_ctx_overflow = any(
+                    k in err_low
+                    for k in ("context_length", "maximum context", "too many tokens", "token limit", "context window")
+                )
+                if not is_ctx_overflow or len(messages) <= 4:
+                    raise
+                sys_msg = messages[0]
+                tail_msgs = messages[-4:]
+                older_text = [m for m in messages[1:-4] if m.get("role") in {"user", "assistant"} and m.get("content")]
+                from app.core.agent.memory import compact_messages
+
+                emergency_summary = compact_messages(rolling_summary or "", older_text)
+                messages = [
+                    {"role": "system", "content": f"{sys_msg['content']}\n\n[上下文超限自动压缩摘要]\n{emergency_summary}"},
+                    *tail_msgs,
+                ]
+                _emit_event("reset_stream", {})
+                streamed_this_round = False
+                turn = chat_completion_turn(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key,
+                    model=settings.llm_model,
+                    messages=messages,
+                    tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
+                    temperature=0.2,
+                    max_tokens=settings.llm_max_output_tokens,
+                    on_delta=_on_delta,
+                    cancel_event=cancel_event,
+                )
             if turn.get("finish_reason") == "cancelled" or (cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()):
                 cancelled = True
                 stop_reason = "分析已取消"

@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="", validation_alias="LLM_API_KEY")
     llm_base_url: str = Field(default="", validation_alias="LLM_BASE_URL")
     llm_model: str = Field(default="", validation_alias="LLM_MODEL")
+    llm_context_window: int = Field(default=1_000_000, validation_alias="LLM_CONTEXT_WINDOW")
+    llm_compact_trigger_ratio: float = Field(default=0.75, validation_alias="LLM_COMPACT_TRIGGER_RATIO")
+    llm_keep_tail_ratio: float = Field(default=0.25, validation_alias="LLM_KEEP_TAIL_RATIO")
+    llm_max_output_tokens: int = Field(default=8192, validation_alias="LLM_MAX_OUTPUT_TOKENS")
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
 

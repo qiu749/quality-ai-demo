@@ -377,14 +377,14 @@ def build_tool_kwargs(
     return kwargs
 
 
-def compact_tool_result_for_llm(result: ToolResult, *, max_chars: int = 3800) -> str:
-    """生成给 LLM 阅读的脱敏工具汇总 JSON，去掉图表大数组和敏感明细。"""
+def compact_tool_result_for_llm(result: ToolResult, *, max_chars: int = 32000) -> str:
+    """生成给 LLM 阅读的脱敏工具汇总 JSON（适配 1M 上下文，去掉图表密集点数组但保留完整统计与证据）。"""
     summary = result.llm_summary()
-    # 去掉 ECharts 绘图用的密集点/柱状分箱，减少 token 干扰
+    # 去掉 ECharts 绘图用的密集点/柱状分箱，减少无意义坐标噪音
     summary.pop("charts", None)
     if isinstance(summary.get("series"), list):
         slim_series = []
-        for s in summary["series"][:8]:
+        for s in summary["series"][:24]:
             if not isinstance(s, dict):
                 continue
             slim_series.append(
@@ -410,7 +410,7 @@ def compact_tool_result_for_llm(result: ToolResult, *, max_chars: int = 3800) ->
         summary["series"] = slim_series
     if isinstance(summary.get("knowledge"), list):
         slim_kb = []
-        for k in summary["knowledge"][:5]:
+        for k in summary["knowledge"][:10]:
             if not isinstance(k, dict):
                 continue
             snippet = str(k.get("snippet") or "")
@@ -419,14 +419,14 @@ def compact_tool_result_for_llm(result: ToolResult, *, max_chars: int = 3800) ->
                     "title": k.get("title"),
                     "source_label": k.get("source_label"),
                     "page": k.get("page"),
-                    "snippet": snippet[:450],
+                    "snippet": snippet[:1500],
                 }
             )
         summary["knowledge"] = slim_kb
     if isinstance(summary.get("findings"), list):
-        summary["findings"] = summary["findings"][:10]
+        summary["findings"] = summary["findings"][:25]
     if isinstance(summary.get("hits"), list):
-        summary["hits"] = summary["hits"][:10]
+        summary["hits"] = summary["hits"][:25]
 
     text = json.dumps(summary, ensure_ascii=False, default=str)
     if len(text) > max_chars:
