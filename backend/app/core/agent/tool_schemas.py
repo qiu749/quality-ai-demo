@@ -317,6 +317,28 @@ MEMORY_WRITE_TOOLS: list[dict[str, Any]] = [
 
 MEMORY_TOOL_NAMES = frozenset({"search_historical_risks", "save_memory"})
 
+SKILL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "按需加载一项已启用的专业质量分析技能（SKILL.md），获取该场景的标准排查步骤、推荐工具顺序与输出口径规范。仅当用户问题与技能目录中的某项技能高度匹配时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "技能标识 slug，如 pull-force-audit、yield-drop-rootcause、equipment-benchmark、shift-handover-brief",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+]
+
+SKILL_TOOL_NAMES = frozenset({"load_skill"})
+
 
 def parse_tool_arguments(raw_args: str | dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw_args, dict):

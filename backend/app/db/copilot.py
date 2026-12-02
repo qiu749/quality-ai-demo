@@ -127,6 +127,27 @@ CREATE TABLE IF NOT EXISTS agent_memories (
     use_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_mem_scope ON agent_memories(enabled, scenario, category, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_skills (
+    name TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    scenario TEXT NOT NULL DEFAULT 'general',
+    triggers_json TEXT,
+    recommended_tools_json TEXT,
+    version TEXT NOT NULL DEFAULT '1.0.0',
+    source TEXT NOT NULL DEFAULT 'created',
+    source_ref TEXT,
+    file_path TEXT,
+    content_md TEXT NOT NULL,
+    body TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_scope ON agent_skills(enabled, scenario, updated_at DESC);
 """
 
 
@@ -1543,6 +1564,267 @@ def memory_overview() -> dict[str, int]:
             "preference_count": by_cat["preference"],
             "line_context_count": by_cat["line_context"],
             "verified_note_count": by_cat["verified_note"],
+        }
+    finally:
+        conn.close()
+
+
+# ---------- agent skills (SKILL.md registry) ----------
+
+SKILL_SOURCE_LABELS = {
+    "builtin": "内置技能",
+    "created": "自建技能",
+    "installed_file": "文件安装",
+    "installed_zip": "压缩包安装",
+    "installed_url": "URL 安装",
+}
+
+
+def _public_skill(row: dict[str, Any], *, include_content: bool = True) -> dict[str, Any]:
+    item = dict(row)
+    item["enabled"] = bool(item.get("enabled", 1))
+    item["deletable"] = item.get("source") != "builtin"
+    item["source_label"] = SKILL_SOURCE_LABELS.get(str(item.get("source") or ""), "自建技能")
+    item["scenario_label"] = MEMORY_SCENARIO_LABELS.get(str(item.get("scenario") or ""), "通用")
+    try:
+        item["triggers"] = json.loads(item.pop("triggers_json", None) or "[]")
+    except Exception:
+        item["triggers"] = []
+    try:
+        item["recommended_tools"] = json.loads(item.pop("recommended_tools_json", None) or "[]")
+    except Exception:
+        item["recommended_tools"] = []
+    if not include_content:
+        item.pop("content_md", None)
+        item.pop("body", None)
+    return item
+
+
+def upsert_skill(
+    *,
+    name: str,
+    title: str,
+    description: str,
+    scenario: str = "general",
+    triggers: list[str] | None = None,
+    recommended_tools: list[str] | None = None,
+    version: str = "1.0.0",
+    source: str = "created",
+    source_ref: str | None = None,
+    file_path: str | None = None,
+    content_md: str,
+    body: str,
+    enabled: bool = True,
+    preserve_state_if_exists: bool = False,
+) -> dict[str, Any]:
+    now = _now()
+    sc = scenario if scenario in MEMORY_SCENARIO_LABELS else "general"
+    src = source if source in SKILL_SOURCE_LABELS else "created"
+    trig_json = json.dumps(list(triggers or []), ensure_ascii=False)
+    tools_json = json.dumps(list(recommended_tools or []), ensure_ascii=False)
+    conn = connect()
+    try:
+        _ensure(conn)
+        existing = conn.execute("SELECT * FROM agent_skills WHERE name = ?", (name,)).fetchone()
+        if existing:
+            keep_enabled = int(existing["enabled"]) if preserve_state_if_exists else (1 if enabled else 0)
+            conn.execute(
+                """UPDATE agent_skills
+                   SET title = ?, description = ?, scenario = ?, triggers_json = ?,
+                       recommended_tools_json = ?, version = ?, source = ?, source_ref = ?,
+                       file_path = ?, content_md = ?, body = ?, enabled = ?, updated_at = ?
+                   WHERE name = ?""",
+                (
+                    title.strip()[:80],
+                    description.strip()[:400],
+                    sc,
+                    trig_json,
+                    tools_json,
+                    (version or "1.0.0").strip()[:32],
+                    src,
+                    source_ref,
+                    file_path,
+                    content_md,
+                    body,
+                    keep_enabled,
+                    now,
+                    name,
+                ),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO agent_skills(
+                       name, title, description, scenario, triggers_json, recommended_tools_json,
+                       version, source, source_ref, file_path, content_md, body, enabled,
+                       use_count, last_used_at, created_at, updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?)""",
+                (
+                    name,
+                    title.strip()[:80],
+                    description.strip()[:400],
+                    sc,
+                    trig_json,
+                    tools_json,
+                    (version or "1.0.0").strip()[:32],
+                    src,
+                    source_ref,
+                    file_path,
+                    content_md,
+                    body,
+                    1 if enabled else 0,
+                    now,
+                    now,
+                ),
+            )
+        conn.commit()
+        row = conn.execute("SELECT * FROM agent_skills WHERE name = ?", (name,)).fetchone()
+        return _public_skill(dict(row), include_content=True)
+    finally:
+        conn.close()
+
+
+def get_skill(name: str, *, include_content: bool = True) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM agent_skills WHERE name = ?", (name,)).fetchone()
+        return _public_skill(dict(row), include_content=include_content) if row else None
+    finally:
+        conn.close()
+
+
+def list_skills(
+    *,
+    scenario: str | None = None,
+    scenarios: list[str] | None = None,
+    source: str | None = None,
+    include_disabled: bool = True,
+    include_content: bool = False,
+    q: str | None = None,
+) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if not include_disabled:
+        where.append("enabled = 1")
+    if scenarios:
+        placeholders = ",".join("?" for _ in scenarios)
+        where.append(f"scenario IN ({placeholders})")
+        params.extend(scenarios)
+    elif scenario:
+        where.append("scenario = ?")
+        params.append(scenario)
+    if source:
+        if source == "installed":
+            where.append("source IN ('installed_file', 'installed_zip', 'installed_url')")
+        else:
+            where.append("source = ?")
+            params.append(source)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        where.append("(name LIKE ? OR title LIKE ? OR description LIKE ? OR triggers_json LIKE ?)")
+        params.extend([like, like, like, like])
+    sql = "SELECT * FROM agent_skills"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, updated_at DESC"
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(sql, params).fetchall()
+        return [_public_skill(dict(r), include_content=include_content) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_skill_fields(name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = {
+        "title",
+        "description",
+        "scenario",
+        "triggers",
+        "recommended_tools",
+        "version",
+        "content_md",
+        "body",
+        "enabled",
+    }
+    values: dict[str, Any] = {}
+    for k in allowed:
+        if k not in payload:
+            continue
+        v = payload[k]
+        if k == "triggers":
+            values["triggers_json"] = json.dumps(list(v or []), ensure_ascii=False)
+        elif k == "recommended_tools":
+            values["recommended_tools_json"] = json.dumps(list(v or []), ensure_ascii=False)
+        elif k == "enabled":
+            values["enabled"] = 1 if v else 0
+        elif k == "scenario":
+            if v in MEMORY_SCENARIO_LABELS:
+                values["scenario"] = v
+        else:
+            values[k] = v
+    if not values:
+        return get_skill(name)
+    values["updated_at"] = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        sets = ", ".join(f"{k} = ?" for k in values)
+        cur = conn.execute(f"UPDATE agent_skills SET {sets} WHERE name = ?", [*values.values(), name])
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM agent_skills WHERE name = ?", (name,)).fetchone()
+        return _public_skill(dict(row), include_content=True) if row else None
+    finally:
+        conn.close()
+
+
+def delete_skill(name: str) -> bool:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT source FROM agent_skills WHERE name = ?", (name,)).fetchone()
+        if not row or row["source"] == "builtin":
+            return False
+        cur = conn.execute("DELETE FROM agent_skills WHERE name = ?", (name,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def touch_skill_used(name: str) -> None:
+    if not name:
+        return
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            "UPDATE agent_skills SET use_count = use_count + 1, last_used_at = ? WHERE name = ?",
+            (now, name),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def skill_overview() -> dict[str, int]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute("SELECT source, enabled, use_count FROM agent_skills").fetchall()
+        return {
+            "total": len(rows),
+            "active": sum(1 for r in rows if r["enabled"]),
+            "builtin_count": sum(1 for r in rows if r["source"] == "builtin"),
+            "created_count": sum(1 for r in rows if r["source"] == "created"),
+            "installed_count": sum(
+                1 for r in rows if r["source"] in {"installed_file", "installed_zip", "installed_url"}
+            ),
+            "total_uses": sum(int(r["use_count"] or 0) for r in rows),
         }
     finally:
         conn.close()

@@ -13,6 +13,7 @@ import SchedulesView from './views/SchedulesView.vue'
 import ScheduleDetailView from './views/ScheduleDetailView.vue'
 import KnowledgeView from './views/KnowledgeView.vue'
 import MemoriesView from './views/MemoriesView.vue'
+import SkillsView from './views/SkillsView.vue'
 import './style.css'
 import './styles/tokens.css'
 import './styles/shell.css'
@@ -32,6 +33,7 @@ const router = createRouter({
     { path: '/knowledge', name: 'knowledge', component: KnowledgeView },
     { path: '/knowledge/:id', name: 'knowledge-detail', component: KnowledgeView, props: true },
     { path: '/memories', name: 'memories', component: MemoriesView },
+    { path: '/skills', name: 'skills', component: SkillsView },
   ],
 })
 

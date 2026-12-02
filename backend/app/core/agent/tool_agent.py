@@ -18,6 +18,11 @@ from app.core.agent.memory import (
     save_long_term_memory,
     search_historical_risks,
 )
+from app.core.agent.skills import (
+    format_explicit_skill_for_prompt,
+    format_skill_catalog_for_prompt,
+    load_skill_for_agent,
+)
 from app.core.agent.tool_schemas import (
     DATA_TOOLS,
     HITL_TOOLS,
@@ -26,6 +31,8 @@ from app.core.agent.tool_schemas import (
     MEMORY_TOOL_NAMES,
     MEMORY_WRITE_TOOLS,
     OPENAI_TOOLS,
+    SKILL_TOOLS,
+    SKILL_TOOL_NAMES,
     build_tool_kwargs,
     compact_tool_result_for_llm,
     parse_tool_arguments,
@@ -54,6 +61,7 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "propose_scheduled_patrol": "提交自动巡检方案待审批",
     "save_memory": "写入跨会话长期记忆",
     "search_historical_risks": "查询历史风险台账",
+    "load_skill": "加载分析技能 SOP",
 }
 
 _GROUP_ZH = {
@@ -356,6 +364,7 @@ def run_tool_calling_agent(
     hitl_cb=None,
     cancel_event=None,
     allow_memory_write: bool = True,
+    skill_name: str | None = None,
     thread_id: str,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -377,6 +386,15 @@ def run_tool_calling_agent(
     risks_block = format_active_risks_for_prompt(norm_scenario, limit=12)
     if risks_block:
         system_blocks.append(risks_block)
+    used_skills: list[dict[str, str]] = []
+    if skill_name:
+        explicit_meta, explicit_block = format_explicit_skill_for_prompt(skill_name)
+        if explicit_meta and explicit_block:
+            used_skills.append(explicit_meta)
+            system_blocks.append(explicit_block)
+    skill_catalog = format_skill_catalog_for_prompt(norm_scenario)
+    if skill_catalog:
+        system_blocks.append(skill_catalog)
     if rolling_summary:
         system_blocks.append(f"[本会话早期对话滚动摘要（自动压缩）]\n{rolling_summary}")
 
@@ -830,8 +848,67 @@ def run_tool_calling_agent(
         )
         return json.dumps(outcome, ensure_ascii=False, default=str)
 
+    def _execute_skill_tool(raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        step_no = len(calls) + 1
+        req_name = str(raw_args.get("name") or "").strip().lower()
+        label = _tool_label("load_skill")
+        t0 = time.monotonic()
+        _emit_event(
+            "tool_start",
+            {
+                "step": step_no,
+                "tool": "load_skill",
+                "label": label,
+                "arg_summary": req_name,
+                "arguments": raw_args,
+                "round": round_no,
+                "reason": reason,
+            },
+        )
+        res_skill = load_skill_for_agent(req_name)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        ok_flag = bool(res_skill.get("ok"))
+        if ok_flag and not any(s["name"] == res_skill["name"] for s in used_skills):
+            used_skills.append({"name": res_skill["name"], "title": res_skill["title"]})
+        arg_summary = res_skill.get("title") or req_name
+        msg = res_skill.get("message") or ""
+        calls.append(
+            {
+                "step": step_no,
+                "tool": "load_skill",
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "reason": reason,
+                "source": "skill",
+                "source_label": "技能库",
+                "sample_size": None,
+                "data_quality": "ok" if ok_flag else "unavailable",
+                "available": ok_flag,
+                "message": msg,
+                "gaps": [],
+                "duration_ms": duration_ms,
+                "result": res_skill,
+            }
+        )
+        _emit_event(
+            "tool_end",
+            {
+                "step": step_no,
+                "tool": "load_skill",
+                "label": label,
+                "arg_summary": arg_summary,
+                "status": "done" if ok_flag else "unavailable",
+                "message": msg,
+                "source_label": "技能库",
+                "duration_ms": duration_ms,
+            },
+        )
+        return json.dumps(res_skill, ensure_ascii=False)
+
     active_tools = (
         OPENAI_TOOLS
+        + SKILL_TOOLS
         + MEMORY_READ_TOOLS
         + (MEMORY_WRITE_TOOLS if allow_memory_write else [])
         + (HITL_TOOLS if callable(hitl_cb) else [])
@@ -947,6 +1024,21 @@ def run_tool_calling_agent(
                 fn = tc.get("function") or {}
                 tool_name = str(fn.get("name") or "").strip()
                 raw_args = parse_tool_arguments(fn.get("arguments"))
+
+                if tool_name in SKILL_TOOL_NAMES:
+                    skill_out = _execute_skill_tool(
+                        raw_args,
+                        reason=f"第 {round_idx + 1} 轮加载技能 SOP",
+                        round_no=round_idx + 1,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": skill_out,
+                        }
+                    )
+                    continue
 
                 if tool_name in MEMORY_TOOL_NAMES:
                     mem_out = _execute_memory_tool(
@@ -1076,6 +1168,7 @@ def run_tool_calling_agent(
                     }
                     for m in recalled_memories
                 ],
+                "used_skills": used_skills,
                 "categories": [],
                 "llm_used": True,
                 "degraded": False,
@@ -1213,6 +1306,7 @@ def run_tool_calling_agent(
             }
             for m in recalled_memories
         ],
+        "used_skills": used_skills,
         "categories": categories or list(_categories(state)),
         "llm_used": True,
         "degraded": False,

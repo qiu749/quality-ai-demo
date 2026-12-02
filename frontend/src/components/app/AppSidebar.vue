@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChatDotRound, Clock, Collection, Fold, Expand, Memo, Plus, Warning } from '@element-plus/icons-vue'
+import { ChatDotRound, Clock, Collection, Fold, Expand, MagicStick, Memo, Plus, Warning } from '@element-plus/icons-vue'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import { activeModule, moduleFromPath, pathForModule, sidebarCollapsed } from '../../stores/ui'
 import {
@@ -27,6 +27,7 @@ const NAV = [
   { id: 'risks', label: '风险事件', icon: Warning, path: '/risks' },
   { id: 'schedules', label: '自动巡检', icon: Clock, path: '/schedules' },
   { id: 'knowledge', label: '知识库', icon: Collection, path: '/knowledge' },
+  { id: 'skills', label: '技能库', icon: MagicStick, path: '/skills' },
   { id: 'memories', label: '长期记忆', icon: Memo, path: '/memories' },
 ] as const
 

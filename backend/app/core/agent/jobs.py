@@ -303,6 +303,7 @@ def start_job(
             if fn is run_analysis:
                 run_kwargs["raw_task"] = request.get("raw_task")
                 run_kwargs["conversation_id"] = request.get("conversation_id")
+                run_kwargs["skill_name"] = request.get("skill_name")
                 run_kwargs["event_cb"] = event_cb
                 run_kwargs["force_analysis"] = bool(request.get("force_analysis") or request.get("schedule_run_id"))
                 if not run_kwargs["force_analysis"] and not request.get("case_id"):

@@ -166,6 +166,7 @@ export const TOOL_LABELS: Record<string, string> = {
   propose_scheduled_patrol: '审批创建巡检任务',
   save_memory: '写入长期记忆',
   search_historical_risks: '查询历史风险台账',
+  load_skill: '加载分析技能 SOP',
 }
 
 export const QUICK_TASKS = [
@@ -331,5 +332,65 @@ export async function updateMemory(id: string, payload: Record<string, unknown>)
 
 export async function deleteMemory(id: string) {
   const { data } = await api.delete<Envelope<any>>(`/memories/${id}`)
+  return data
+}
+
+export async function listSkills(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/skills', { params })
+  return data
+}
+
+export async function getSkill(name: string) {
+  const { data } = await api.get<Envelope<any>>(`/skills/${encodeURIComponent(name)}`)
+  return data
+}
+
+export async function createSkill(payload: Record<string, unknown>) {
+  const { data } = await api.post<Envelope<any>>('/skills', payload)
+  return data
+}
+
+export async function updateSkill(name: string, payload: Record<string, unknown>) {
+  const { data } = await api.patch<Envelope<any>>(`/skills/${encodeURIComponent(name)}`, payload)
+  return data
+}
+
+export async function deleteSkill(name: string) {
+  const { data } = await api.delete<Envelope<any>>(`/skills/${encodeURIComponent(name)}`)
+  return data
+}
+
+export async function previewSkillUpload(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await api.post<Envelope<any>>('/skills/preview/upload', form)
+  return data
+}
+
+export async function installSkillUpload(file: File, overwrite = false) {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('overwrite', String(overwrite))
+  const { data } = await api.post<Envelope<any>>('/skills/install/upload', form)
+  return data
+}
+
+export async function previewSkillUrl(url: string) {
+  const { data } = await api.post<Envelope<any>>('/skills/preview/url', { url })
+  return data
+}
+
+export async function installSkillUrl(url: string, overwrite = false) {
+  const { data } = await api.post<Envelope<any>>('/skills/install/url', { url, overwrite })
+  return data
+}
+
+export async function previewSkillMarkdown(content_md: string) {
+  const { data } = await api.post<Envelope<any>>('/skills/preview/markdown', { content_md })
+  return data
+}
+
+export async function generateSkillDraft(goal: string, scenario = 'led') {
+  const { data } = await api.post<Envelope<any>>('/skills/generate', { goal, scenario })
   return data
 }

@@ -7,6 +7,7 @@ import {
   analyzeQuality,
   cancelAnalysisJob,
   getAnalysisJob,
+  listSkills,
   respondAnalysisJob,
   retryAnalysisJob,
 } from '../api/client'
@@ -63,6 +64,9 @@ const input = ref('')
 const draft = ref('')
 const rangeOpen = ref(false)
 const rangeError = ref('')
+const skillOpen = ref(false)
+const selectedSkill = ref('')
+const availableSkills = ref<any[]>([])
 const turns = ref<Turn[]>([])
 const activeJobId = ref('')
 const activePolls = new Map<string, number>()
@@ -136,6 +140,31 @@ function recalledMemories(turn?: Turn): Array<{ id: string; category_label?: str
   const list = turn?.result?.recalled_memories
   if (!Array.isArray(list)) return []
   return list.filter((m) => m && m.content).slice(0, 4)
+}
+
+function usedSkills(turn?: Turn): Array<{ name: string; title: string }> {
+  const list = turn?.result?.used_skills
+  if (!Array.isArray(list)) return []
+  return list.filter((s) => s && (s.title || s.name)).slice(0, 4)
+}
+
+const sceneSkills = computed(() =>
+  availableSkills.value.filter((s) => s.enabled !== false && (s.scenario === scene.value || s.scenario === 'general')),
+)
+
+const selectedSkillLabel = computed(() => {
+  if (!selectedSkill.value) return '技能：自动'
+  const hit = availableSkills.value.find((s) => s.name === selectedSkill.value)
+  return `技能：${hit?.title || selectedSkill.value}`
+})
+
+async function loadSkillsList() {
+  try {
+    const res = await listSkills({ include_disabled: false })
+    availableSkills.value = res.data?.records || []
+  } catch {
+    availableSkills.value = []
+  }
 }
 
 function chatSuggestions(turn?: Turn): string[] {
@@ -226,6 +255,7 @@ function payload(task: string, followUpOf?: number) {
   if (followUpOf) body.follow_up_of = followUpOf
   if (currentId.value) body.conversation_id = currentId.value
   if (currentThreadId.value) body.thread_id = currentThreadId.value
+  if (selectedSkill.value) body.skill_name = selectedSkill.value
   return body
 }
 
@@ -767,6 +797,7 @@ async function restoreFromQuery(id?: string) {
 function onDocClick(e: MouseEvent) {
   const t = e.target as HTMLElement
   if (!t.closest('.range-wrap')) rangeOpen.value = false
+  if (!t.closest('.skill-wrap')) skillOpen.value = false
 }
 
 watch(
@@ -793,6 +824,7 @@ watch(
 onMounted(async () => {
   applyPreset('7d')
   document.addEventListener('click', onDocClick)
+  loadSkillsList()
   try {
     await refreshConversations()
   } catch {
@@ -855,6 +887,33 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+          <div class="skill-wrap" style="position: relative">
+            <button
+              class="menu-chip"
+              type="button"
+              data-qa="skill-chip"
+              @click.stop="skillOpen = !skillOpen; rangeOpen = false"
+            >
+              {{ selectedSkillLabel }}
+            </button>
+            <div class="popover" v-if="skillOpen" style="min-width: 220px" @click.stop>
+              <button type="button" :class="{ on: !selectedSkill }" @click="selectedSkill = ''; skillOpen = false">
+                自动匹配技能
+              </button>
+              <button
+                v-for="sk in sceneSkills"
+                :key="sk.name"
+                type="button"
+                :class="{ on: selectedSkill === sk.name }"
+                @click="selectedSkill = sk.name; skillOpen = false"
+              >
+                {{ sk.title }}
+              </button>
+              <button type="button" style="color: var(--accent-2); border-top: 1px solid var(--line); margin-top: 4px; padding-top: 6px" @click="skillOpen = false; router.push('/skills')">
+                管理 / 安装技能…
+              </button>
+            </div>
+          </div>
           <span class="spacer"></span>
           <button class="send" type="button" :disabled="!input.trim()" @click="submitLanding" aria-label="开始分析">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -915,6 +974,19 @@ onBeforeUnmount(() => {
                     {{ k.title }}<template v-if="k.page"> · 第 {{ k.page }} 页</template>
                   </span>
                 </div>
+                <div v-if="usedSkills(turn).length" class="chat-citations">
+                  <span class="chat-cite-label">已启用技能：</span>
+                  <button
+                    v-for="s in usedSkills(turn)"
+                    :key="s.name"
+                    type="button"
+                    class="chat-cite-pill"
+                    style="border:0;cursor:pointer"
+                    @click="router.push('/skills')"
+                  >
+                    {{ s.title }}
+                  </button>
+                </div>
                 <div v-if="recalledMemories(turn).length" class="chat-citations">
                   <span class="chat-cite-label">参考记忆：</span>
                   <button
@@ -973,6 +1045,33 @@ onBeforeUnmount(() => {
                 <label>结束<input type="datetime-local" v-model="customEnd" @change="applyCustom" /></label>
                 <p v-if="rangeError" class="range-error">{{ rangeError }}</p>
               </div>
+            </div>
+          </div>
+          <div class="skill-wrap" style="position: relative">
+            <button
+              class="menu-chip"
+              type="button"
+              data-qa="skill-chip"
+              @click.stop="skillOpen = !skillOpen; rangeOpen = false"
+            >
+              {{ selectedSkillLabel }}
+            </button>
+            <div class="popover" v-if="skillOpen" style="min-width: 220px" @click.stop>
+              <button type="button" :class="{ on: !selectedSkill }" @click="selectedSkill = ''; skillOpen = false">
+                自动匹配技能
+              </button>
+              <button
+                v-for="sk in sceneSkills"
+                :key="sk.name"
+                type="button"
+                :class="{ on: selectedSkill === sk.name }"
+                @click="selectedSkill = sk.name; skillOpen = false"
+              >
+                {{ sk.title }}
+              </button>
+              <button type="button" style="color: var(--accent-2); border-top: 1px solid var(--line); margin-top: 4px; padding-top: 6px" @click="skillOpen = false; router.push('/skills')">
+                管理 / 安装技能…
+              </button>
             </div>
           </div>
           <span class="spacer"></span>

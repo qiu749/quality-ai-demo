@@ -248,6 +248,7 @@ class AnalyzeRequest(BaseModel):
     follow_up_of: int | None = None
     conversation_id: str | None = None
     thread_id: str | None = None
+    skill_name: str | None = None
 
 
 def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
@@ -306,6 +307,7 @@ def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
         "provider": provider_for(case_id=req.case_id, force_mock=(scenario == SCENARIO_SMT)),
         "conversation_id": conversation_id,
         "thread_id": thread_id,
+        "skill_name": (req.skill_name or "").strip().lower() or None,
         "assistant_message_id": assistant_message_id,
     }
 
@@ -333,6 +335,7 @@ def analyze(req: AnalyzeRequest):
         provider=prepared.get("provider"),
         thread_id=prepared.get("thread_id"),
         conversation_id=prepared.get("conversation_id"),
+        skill_name=prepared.get("skill_name"),
     )
     if result.get("response_type") == "chat":
         if prepared.get("conversation_id"):

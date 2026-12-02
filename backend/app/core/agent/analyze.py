@@ -1157,6 +1157,7 @@ def run_analysis(
     cancel_event=None,
     thread_id: str | None = None,
     conversation_id: str | None = None,
+    skill_name: str | None = None,
     force_analysis: bool = False,
 ) -> dict[str, Any]:
     import logging
@@ -1194,6 +1195,7 @@ def run_analysis(
                 hitl_cb=hitl_cb,
                 cancel_event=cancel_event,
                 allow_memory_write=not force_analysis,
+                skill_name=skill_name,
                 thread_id=tid,
                 conversation_id=conversation_id,
             )

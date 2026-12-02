@@ -19,6 +19,7 @@ from app.api.routes_schedules import router as schedules_router
 from app.api.routes_risks import router as risks_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memories import router as memories_router
+from app.api.routes_skills import router as skills_router
 from app.config import get_settings
 from app.core.scheduler import start_scheduler, stop_scheduler
 
@@ -28,7 +29,9 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     from app.db.knowledge import seed_builtin_documents
+    from app.core.agent.skills import sync_builtin_skills
     seed_builtin_documents()
+    sync_builtin_skills()
     try:
         from app.core.knowledge.vectors import ensure_vector_index
         ensure_vector_index()
@@ -68,6 +71,7 @@ app.include_router(schedules_router, prefix="/api")
 app.include_router(risks_router, prefix="/api")
 app.include_router(knowledge_router, prefix="/api")
 app.include_router(memories_router, prefix="/api")
+app.include_router(skills_router, prefix="/api")
 
 
 @app.get("/")
