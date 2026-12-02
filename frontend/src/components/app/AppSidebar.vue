@@ -182,7 +182,12 @@ onBeforeUnmount(() => document.removeEventListener('click', closeMenu))
       </button>
       <template v-for="group in groups" :key="group.label">
         <div class="app-history-label">{{ group.label }}</div>
-        <div v-for="item in group.items" :key="item.id" style="position: relative">
+        <div
+          v-for="item in group.items"
+          :key="item.id"
+          class="app-conv-item"
+          :class="{ open: menuId === item.id, active: currentId === item.id && route.path === '/' }"
+        >
           <button
             class="app-conv"
             type="button"
