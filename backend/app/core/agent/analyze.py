@@ -1159,6 +1159,8 @@ def run_analysis(
     conversation_id: str | None = None,
     skill_name: str | None = None,
     force_analysis: bool = False,
+    user_context: dict[str, Any] | None = None,
+    patrol_mode: bool = False,
 ) -> dict[str, Any]:
     import logging
     import uuid
@@ -1198,6 +1200,8 @@ def run_analysis(
                 skill_name=skill_name,
                 thread_id=tid,
                 conversation_id=conversation_id,
+                user_context=user_context,
+                patrol_mode=patrol_mode,
             )
         except LLMClientError as exc:
             logging.getLogger(__name__).warning("Tool-Calling Agent 调用失败，自动降级：%s", exc)

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.envelope import fail, ok
 from app.constants import COPILOT_DISCLAIMER, normalize_scenario
 from app.core.agent.checkpoint import delete_thread
+from app.core.auth import AuthUser, ensure_scenario_access, get_current_user
 from app.db import copilot as store
 
 router = APIRouter(tags=["conversations"])
@@ -22,26 +23,38 @@ class ConversationUpdate(BaseModel):
     title: str = Field(..., min_length=1)
 
 
+def _assert_conv_owner(item: dict | None, user: AuthUser) -> dict:
+    if not item:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if user.auth_enabled and not user.is_admin:
+        owner = item.get("owner_user_id")
+        if owner != user.id:
+            raise HTTPException(status_code=403, detail="无权访问他人会话")
+    return item
+
+
 @router.get("/conversations")
-def conversations():
-    return ok({"records": store.list_conversations()}, disclaimer=COPILOT_DISCLAIMER)
+def conversations(user: AuthUser = Depends(get_current_user)):
+    owner_filter = user.id if user.auth_enabled else None
+    return ok({"records": store.list_conversations(owner_user_id=owner_filter)}, disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/conversations")
-def create_conversation(req: ConversationCreate):
+def create_conversation(req: ConversationCreate, user: AuthUser = Depends(get_current_user)):
+    sc = normalize_scenario(req.scenario)
+    ensure_scenario_access(user, sc)
     item = store.create_conversation(
         title=req.title,
-        scenario=normalize_scenario(req.scenario),
+        scenario=sc,
         client_request_id=req.client_request_id,
+        owner_user_id=user.id if user.auth_enabled else None,
     )
     return ok(item, message="已新建会话", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.get("/conversations/{conversation_id}")
-def conversation_detail(conversation_id: str):
-    item = store.get_conversation(conversation_id)
-    if not item:
-        return fail("会话不存在", status_code=404)
+def conversation_detail(conversation_id: str, user: AuthUser = Depends(get_current_user)):
+    item = _assert_conv_owner(store.get_conversation(conversation_id), user)
     from datetime import datetime, timezone
     from app.core.agent.jobs import get_job
 
@@ -54,12 +67,10 @@ def conversation_detail(conversation_id: str):
             continue
         job = get_job(msg["job_id"]) if msg.get("job_id") else None
         if job is not None:
-            # 同步内存中活跃的 HITL 待确认交互，避免刷新丢失待确认卡片
             if job.get("status") == "waiting_input" and job.get("pending_interaction"):
                 msg["status"] = "waiting_input"
                 msg["pending_interaction"] = job.get("pending_interaction")
             continue
-        # 内存中已无该任务（例如服务重启或异常中断），避免前端永远卡在“正在分析”
         created_raw = msg.get("created_at") or ""
         stale = False
         try:
@@ -76,7 +87,8 @@ def conversation_detail(conversation_id: str):
 
 
 @router.patch("/conversations/{conversation_id}")
-def conversation_rename(conversation_id: str, req: ConversationUpdate):
+def conversation_rename(conversation_id: str, req: ConversationUpdate, user: AuthUser = Depends(get_current_user)):
+    _assert_conv_owner(store.get_conversation(conversation_id), user)
     item = store.rename_conversation(conversation_id, req.title)
     if not item:
         return fail("会话不存在", status_code=404)
@@ -84,7 +96,8 @@ def conversation_rename(conversation_id: str, req: ConversationUpdate):
 
 
 @router.get("/conversations/{conversation_id}/context")
-def conversation_context(conversation_id: str):
+def conversation_context(conversation_id: str, user: AuthUser = Depends(get_current_user)):
+    _assert_conv_owner(store.get_conversation(conversation_id), user)
     from app.core.agent.memory import get_conversation_context_stats
 
     stats = get_conversation_context_stats(conversation_id)
@@ -94,7 +107,8 @@ def conversation_context(conversation_id: str):
 
 
 @router.post("/conversations/{conversation_id}/compact")
-def conversation_compact(conversation_id: str):
+def conversation_compact(conversation_id: str, user: AuthUser = Depends(get_current_user)):
+    _assert_conv_owner(store.get_conversation(conversation_id), user)
     from app.core.agent.memory import force_compact_conversation
 
     res = force_compact_conversation(conversation_id)
@@ -104,10 +118,8 @@ def conversation_compact(conversation_id: str):
 
 
 @router.delete("/conversations/{conversation_id}")
-def conversation_delete(conversation_id: str):
-    item = store.get_conversation(conversation_id)
-    if not item:
-        return fail("会话不存在", status_code=404)
+def conversation_delete(conversation_id: str, user: AuthUser = Depends(get_current_user)):
+    item = _assert_conv_owner(store.get_conversation(conversation_id), user)
     from app.core.agent.jobs import cancel_conversation_jobs
 
     cancel_conversation_jobs(conversation_id)

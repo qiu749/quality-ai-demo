@@ -87,6 +87,13 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
     if not task:
         raise ValueError("定时任务不存在")
 
+    if reason == "schedule":
+        from app.core.redis_bus import acquire_lock
+
+        if acquire_lock(f"sched_fire:{task_id}", ttl_sec=50) is None:
+            logger.info("定时巡检 %s 已被其他节点抢占，跳过重复执行", task_id)
+            return {"task_id": task_id, "skipped": True, "reason": "distributed_lock"}
+
     with _RUN_GUARD:
         existing = store.has_running_run(task_id)
         if existing or task_id in _RUNNING_TASKS:

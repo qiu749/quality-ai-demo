@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import __version__
 from contextlib import asynccontextmanager
 
+from app.api.routes_auth import router as auth_router
 from app.api.routes_agent import router as agent_router
 from app.api.routes_quality import router as quality_router
 from app.api.routes_meta import router as meta_router
@@ -28,8 +29,12 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    from app.db.auth_store import ensure_bootstrap_admin
     from app.db.knowledge import seed_builtin_documents
     from app.core.agent.skills import sync_builtin_skills
+    cfg = get_settings()
+    if cfg.auth_enabled:
+        ensure_bootstrap_admin()
     seed_builtin_documents()
     sync_builtin_skills()
     try:
@@ -37,11 +42,13 @@ async def lifespan(_app: FastAPI):
         ensure_vector_index()
     except Exception:
         pass
-    start_scheduler()
+    if cfg.run_scheduler:
+        start_scheduler()
     try:
         yield
     finally:
-        stop_scheduler()
+        if cfg.run_scheduler:
+            stop_scheduler()
 
 
 app = FastAPI(
@@ -60,6 +67,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router, prefix="/api")
 app.include_router(meta_router, prefix="/api")
 app.include_router(samples_router, prefix="/api")
 app.include_router(evidence_router, prefix="/api")

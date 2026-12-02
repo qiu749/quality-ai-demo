@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getHealth } from '../../api/client'
+import { authEnabled, currentUser, doLogout } from '../../stores/auth'
 
 const router = useRouter()
 const route = useRoute()
@@ -38,6 +39,11 @@ async function checkHealth() {
     ready.value = true
     checking.value = false
   }
+}
+
+async function onLogout() {
+  await doLogout()
+  await router.replace('/login')
 }
 
 onMounted(() => {
@@ -77,6 +83,12 @@ onBeforeUnmount(() => {
         :class="{ on: route.path.startsWith('/pull-force') || route.path.startsWith('/detail') }"
         @click="router.push('/pull-force')"
       >拉力预测</button>
+      <template v-if="authEnabled && currentUser">
+        <span class="conn" style="background: var(--soft); color: var(--ink); font-weight: 500">
+          {{ currentUser.display_name }} · {{ currentUser.role_label }}
+        </span>
+        <button class="ghost-link" type="button" @click="onLogout">退出</button>
+      </template>
     </div>
   </header>
 </template>

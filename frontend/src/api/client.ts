@@ -3,6 +3,7 @@ import axios from 'axios'
 export const api = axios.create({
   baseURL: '/api',
   timeout: 120000,
+  withCredentials: true,
 })
 
 export type Envelope<T> = {
@@ -22,6 +23,63 @@ export type Envelope<T> = {
 
 export async function getHealth() {
   const { data } = await api.get<Envelope<any>>('/health')
+  return data
+}
+
+export async function getAuthMe() {
+  const { data } = await api.get<Envelope<any>>('/auth/me')
+  return data
+}
+
+export async function loginAuth(payload: { username: string; password: string }) {
+  const { data } = await api.post<Envelope<any>>('/auth/login', payload)
+  return data
+}
+
+export async function logoutAuth() {
+  const { data } = await api.post<Envelope<any>>('/auth/logout')
+  return data
+}
+
+export async function changePassword(payload: { old_password: string; new_password: string }) {
+  const { data } = await api.post<Envelope<any>>('/auth/change-password', payload)
+  return data
+}
+
+export async function listAdminUsers() {
+  const { data } = await api.get<Envelope<any>>('/admin/users')
+  return data
+}
+
+export async function createAdminUser(payload: {
+  username: string
+  display_name: string
+  password: string
+  role: string
+  allowed_scenarios: string[]
+  must_change_password?: boolean
+}) {
+  const { data } = await api.post<Envelope<any>>('/admin/users', payload)
+  return data
+}
+
+export async function updateAdminUser(userId: string, payload: Record<string, unknown>) {
+  const { data } = await api.patch<Envelope<any>>(`/admin/users/${userId}`, payload)
+  return data
+}
+
+export async function resetAdminUserPassword(userId: string, payload: { new_password: string; must_change_password?: boolean }) {
+  const { data } = await api.post<Envelope<any>>(`/admin/users/${userId}/reset-password`, payload)
+  return data
+}
+
+export async function kickAdminUser(userId: string) {
+  const { data } = await api.post<Envelope<any>>(`/admin/users/${userId}/kick`)
+  return data
+}
+
+export async function listAuditLogs(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/admin/audit-logs', { params })
   return data
 }
 
@@ -340,6 +398,7 @@ export async function createMemory(payload: {
   content: string
   category?: string
   scenario?: string
+  scope?: 'personal' | 'team'
   ttl_days?: number | null
 }) {
   const { data } = await api.post<Envelope<any>>('/memories', payload)

@@ -371,6 +371,8 @@ def run_tool_calling_agent(
     skill_name: str | None = None,
     thread_id: str,
     conversation_id: str | None = None,
+    user_context: dict[str, Any] | None = None,
+    patrol_mode: bool = False,
 ) -> dict[str, Any]:
     """执行真正的 OpenAI Function Calling 多轮 Agent 循环。LLM 失败时抛出 LLMClientError 供上层降级。"""
     settings = get_settings()
@@ -381,8 +383,23 @@ def run_tool_calling_agent(
     active_provider = provider if provider is not None else provider_for(case_id=case_id)
     started_at = time.monotonic()
 
+    u_ctx = user_context or {}
+    u_auth_enabled = bool(u_ctx.get("auth_enabled"))
+    u_id = str(u_ctx.get("id") or "") or None
+    u_name = str(u_ctx.get("username") or "") or None
+    u_perms = set(u_ctx.get("permissions") or [])
+
+    def _u_has_perm(perm: str) -> bool:
+        return (not u_auth_enabled) or (perm in u_perms)
+
     rolling_summary, history = load_conversation_memory(conversation_id, current_user_text=task)
-    recalled_memories = retrieve_long_term_memories(query=task, scenario=norm_scenario, limit=15)
+    recalled_memories = retrieve_long_term_memories(
+        query=task,
+        scenario=norm_scenario,
+        limit=15,
+        user_id=u_id if (u_auth_enabled and not patrol_mode) else None,
+        team_only=patrol_mode,
+    )
     system_blocks = [TOOL_AGENT_SYSTEM_PROMPT]
     mem_block = format_memories_for_prompt(recalled_memories)
     if mem_block:
@@ -555,6 +572,8 @@ def run_tool_calling_agent(
             return json.dumps({"ok": True, **ans}, ensure_ascii=False)
 
         if tool_name == "run_skill_script":
+            if not _u_has_perm("skill:scripts_admin"):
+                return json.dumps({"ok": False, "approved": False, "message": "当前账号角色无权执行技能脚本（需管理员权限）"}, ensure_ascii=False)
             s_skill = str(raw_args.get("skill_name") or "").strip().lower()
             s_script = str(raw_args.get("script_name") or "").strip()
             s_args = [str(x) for x in (raw_args.get("args") or [])] if isinstance(raw_args.get("args"), list) else []
@@ -644,7 +663,12 @@ def run_tool_calling_agent(
             )
             return json.dumps(outcome, ensure_ascii=False)
 
-        # propose_scheduled_patrol：高影响写操作，必须人工审批
+        # propose_scheduled_patrol：高影响写操作，必须人工审批且校验权限
+        if not _u_has_perm("schedule:write"):
+            return json.dumps(
+                {"approved": False, "created": False, "message": "当前账号角色无权创建定时巡检任务（需质量工程师及以上权限）"},
+                ensure_ascii=False,
+            )
         plan_scene = normalize_scenario(str(raw_args.get("scenario") or norm_scenario))
         if plan_scene not in {"led", "smt"}:
             plan_scene = norm_scenario
@@ -703,6 +727,7 @@ def run_tool_calling_agent(
                         "weekdays": ["mon"] if plan["frequency"] == "weekly" else None,
                         "interval_hours": plan["interval_hours"],
                         "notify_policy": "new_or_worsened",
+                        "created_by": u_name if u_auth_enabled else None,
                     }
                 )
                 sync_task_job(created)
@@ -872,13 +897,22 @@ def run_tool_calling_agent(
         )
         try:
             if tool_name == "save_memory":
+                req_cat = str(raw_args.get("category") or "preference")
+                # 防污染与多用户隔离：开启登录时，个人偏好或无团队写权限用户只能写入个人私有记忆
+                mem_scope = "team"
+                if u_auth_enabled:
+                    if req_cat == "preference" or not _u_has_perm("memory:team_write"):
+                        mem_scope = "personal"
                 saved = save_long_term_memory(
                     content=str(raw_args.get("content") or ""),
-                    category=str(raw_args.get("category") or "preference"),
+                    category=req_cat,
                     scenario=str(raw_args.get("scenario") or norm_scenario),
                     source="agent",
                     source_conversation_id=conversation_id,
                     ttl_days=raw_args.get("ttl_days"),
+                    scope=mem_scope,
+                    owner_user_id=u_id if (u_auth_enabled and mem_scope == "personal") else None,
+                    created_by=u_name if u_auth_enabled else None,
                 )
                 mem = saved.get("memory") or {}
                 act_zh = "已更新已有长期记忆" if saved.get("action") == "updated" else "已写入跨会话长期记忆"
@@ -1001,12 +1035,22 @@ def run_tool_calling_agent(
         )
         return json.dumps(res_skill, ensure_ascii=False)
 
+    filtered_hitl_tools: list[dict[str, Any]] = []
+    if callable(hitl_cb):
+        for t in HITL_TOOLS:
+            tname = ((t.get("function") or {}).get("name")) or ""
+            if tname == "propose_scheduled_patrol" and not _u_has_perm("schedule:write"):
+                continue
+            if tname == "run_skill_script" and not _u_has_perm("skill:scripts_admin"):
+                continue
+            filtered_hitl_tools.append(t)
+
     active_tools = (
         OPENAI_TOOLS
         + SKILL_TOOLS
         + MEMORY_READ_TOOLS
         + (MEMORY_WRITE_TOOLS if allow_memory_write else [])
-        + (HITL_TOOLS if callable(hitl_cb) else [])
+        + filtered_hitl_tools
     )
 
     with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE, cancel_event=cancel_event):

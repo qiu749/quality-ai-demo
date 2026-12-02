@@ -9,6 +9,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from app.db.engine import add_missing_columns as _engine_add_cols
+from app.db.engine import db_identity as _engine_db_id
 from app.db.predictions import connect
 
 SCHEMA = """
@@ -187,6 +189,7 @@ _TASK_MIGRATIONS = [
     ("timezone", "TEXT"),
     ("notify_policy", "TEXT"),
     ("webhook_url", "TEXT"),
+    ("created_by", "TEXT"),
 ]
 _RUN_MIGRATIONS = [
     ("trigger", "TEXT"),
@@ -204,46 +207,54 @@ _RISK_MIGRATIONS = [
     ("schedule_task_id", "TEXT"),
     ("schedule_run_id", "TEXT"),
     ("last_relation", "TEXT"),
+    ("updated_by", "TEXT"),
 ]
 _CONV_MIGRATIONS = [
     ("client_request_id", "TEXT"),
     ("summary", "TEXT"),
     ("summary_upto_message_id", "TEXT"),
     ("summary_updated_at", "TEXT"),
+    ("owner_user_id", "TEXT"),
 ]
 _SKILL_MIGRATIONS = [
     ("scripts_authorized", "INTEGER NOT NULL DEFAULT 0"),
     ("authorized_scripts_json", "TEXT"),
+    ("created_by", "TEXT"),
+]
+_MEMORY_MIGRATIONS = [
+    ("scope", "TEXT NOT NULL DEFAULT 'team'"),
+    ("owner_user_id", "TEXT"),
+    ("created_by", "TEXT"),
+]
+_TRACE_MIGRATIONS = [
+    ("user_id", "TEXT"),
+    ("username", "TEXT"),
 ]
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-
-
-def _add_missing_columns(conn: sqlite3.Connection, table: str, columns: list[tuple[str, str]]) -> None:
-    existing = _table_columns(conn, table)
-    for name, decl in columns:
-        if name not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-
-
-def _migrate(conn: sqlite3.Connection) -> None:
-    _add_missing_columns(conn, "scheduled_tasks", _TASK_MIGRATIONS)
-    _add_missing_columns(conn, "scheduled_task_runs", _RUN_MIGRATIONS)
-    _add_missing_columns(conn, "risk_events", _RISK_MIGRATIONS)
-    _add_missing_columns(conn, "conversations", _CONV_MIGRATIONS)
-    _add_missing_columns(conn, "agent_skills", _SKILL_MIGRATIONS)
+def _migrate(conn: Any) -> None:
+    _engine_add_cols(conn, "scheduled_tasks", _TASK_MIGRATIONS)
+    _engine_add_cols(conn, "scheduled_task_runs", _RUN_MIGRATIONS)
+    _engine_add_cols(conn, "risk_events", _RISK_MIGRATIONS)
+    _engine_add_cols(conn, "conversations", _CONV_MIGRATIONS)
+    _engine_add_cols(conn, "agent_skills", _SKILL_MIGRATIONS)
+    _engine_add_cols(conn, "agent_memories", _MEMORY_MIGRATIONS)
+    _engine_add_cols(conn, "agent_traces", _TRACE_MIGRATIONS)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_client_req ON conversations(client_request_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_conv_owner ON conversations(owner_user_id, updated_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_owner ON agent_memories(scope, owner_user_id)")
+    if getattr(conn, "dialect", "sqlite") == "postgres":
+        conn.commit()
 
 
 _COPILOT_INIT_PATHS: set[str] = set()
 _COPILOT_INIT_LOCK = __import__("threading").Lock()
 
 
-def _ensure(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA foreign_keys = ON")
-    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+def _ensure(conn: Any) -> None:
+    if getattr(conn, "dialect", "sqlite") == "sqlite":
+        conn.execute("PRAGMA foreign_keys = ON")
+    key = _engine_db_id(conn)
     if key in _COPILOT_INIT_PATHS:
         return
     with _COPILOT_INIT_LOCK:
@@ -261,7 +272,14 @@ def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
 
 # ---------- conversations ----------
 
-def create_conversation(*, title: str = "新的分析", scenario: str = "led", thread_id: str | None = None, client_request_id: str | None = None) -> dict[str, Any]:
+def create_conversation(
+    *,
+    title: str = "新的分析",
+    scenario: str = "led",
+    thread_id: str | None = None,
+    client_request_id: str | None = None,
+    owner_user_id: str | None = None,
+) -> dict[str, Any]:
     now = _now()
     conn = connect()
     try:
@@ -281,15 +299,27 @@ def create_conversation(*, title: str = "新的分析", scenario: str = "led", t
             "created_at": now,
             "updated_at": now,
             "client_request_id": client_request_id,
+            "owner_user_id": owner_user_id,
         }
         try:
             conn.execute(
-                "INSERT INTO conversations(id, thread_id, title, scenario, created_at, updated_at, client_request_id) VALUES (?,?,?,?,?,?,?)",
-                (item["id"], item["thread_id"], item["title"], item["scenario"], item["created_at"], item["updated_at"], client_request_id),
+                "INSERT INTO conversations(id, thread_id, title, scenario, created_at, updated_at, client_request_id, owner_user_id) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    item["id"],
+                    item["thread_id"],
+                    item["title"],
+                    item["scenario"],
+                    item["created_at"],
+                    item["updated_at"],
+                    client_request_id,
+                    owner_user_id,
+                ),
             )
             conn.commit()
             return item
-        except sqlite3.IntegrityError:
+        except Exception as exc:
+            if "unique" not in str(exc).lower() and not isinstance(exc, sqlite3.IntegrityError):
+                raise
             conn.rollback()
             if client_request_id:
                 row = conn.execute(
@@ -326,19 +356,31 @@ def get_conversation_by_thread(thread_id: str) -> dict[str, Any] | None:
         conn.close()
 
 
-def list_conversations(limit: int = 50) -> list[dict[str, Any]]:
+def list_conversations(limit: int = 50, *, owner_user_id: str | None = None) -> list[dict[str, Any]]:
     conn = connect()
     try:
         _ensure(conn)
-        rows = conn.execute(
-            """SELECT c.*,
-                      (SELECT text FROM conversation_messages WHERE conversation_id = c.id AND role = 'user' ORDER BY created_at DESC LIMIT 1) AS last_user_text,
-                      (SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = c.id) AS message_count
-               FROM conversations c
-               ORDER BY c.updated_at DESC
-               LIMIT ?""",
-            (limit,),
-        ).fetchall()
+        if owner_user_id:
+            rows = conn.execute(
+                """SELECT c.*,
+                          (SELECT text FROM conversation_messages WHERE conversation_id = c.id AND role = 'user' ORDER BY created_at DESC LIMIT 1) AS last_user_text,
+                          (SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = c.id) AS message_count
+                   FROM conversations c
+                   WHERE c.owner_user_id = ?
+                   ORDER BY c.updated_at DESC
+                   LIMIT ?""",
+                (owner_user_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT c.*,
+                          (SELECT text FROM conversation_messages WHERE conversation_id = c.id AND role = 'user' ORDER BY created_at DESC LIMIT 1) AS last_user_text,
+                          (SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = c.id) AS message_count
+                   FROM conversations c
+                   ORDER BY c.updated_at DESC
+                   LIMIT ?""",
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
@@ -517,6 +559,7 @@ def _task_defaults(payload: dict[str, Any]) -> dict[str, Any]:
         "timezone": payload.get("timezone") or "Asia/Shanghai",
         "notify_policy": payload.get("notify_policy") or "new_or_worsened",
         "webhook_url": (payload.get("webhook_url") or "").strip() or None,
+        "created_by": payload.get("created_by"),
     }
 
 
@@ -536,7 +579,7 @@ def create_scheduled_task(payload: dict[str, Any]) -> dict[str, Any]:
         cols = (
             "id", "name", "scenario", "instruction", "start_time", "end_time", "window_spec",
             "frequency", "enabled", "conversation_id", "created_at", "updated_at", "last_run_at",
-            "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url",
+            "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url", "created_by",
         )
         placeholders = ",".join("?" * len(cols))
         conn.execute(
@@ -1138,17 +1181,23 @@ def get_risk_event(risk_id: str) -> dict[str, Any] | None:
         conn.close()
 
 
-def update_risk_status(risk_id: str, status: str) -> dict[str, Any] | None:
+def update_risk_status(risk_id: str, status: str, *, updated_by: str | None = None) -> dict[str, Any] | None:
     code = _STATUS_MAP.get(status)
     if not code:
         return get_risk_event(risk_id)
     conn = connect()
     try:
         _ensure(conn)
-        conn.execute(
-            "UPDATE risk_events SET status = ?, updated_at = ? WHERE id = ?",
-            (code, _now(), risk_id),
-        )
+        if updated_by is not None:
+            conn.execute(
+                "UPDATE risk_events SET status = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (code, _now(), updated_by, risk_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE risk_events SET status = ?, updated_at = ? WHERE id = ?",
+                (code, _now(), risk_id),
+            )
         conn.commit()
         row = conn.execute("SELECT * FROM risk_events WHERE id = ?", (risk_id,)).fetchone()
         return _public_risk(dict(row)) if row else None
@@ -1394,6 +1443,8 @@ def _public_memory(row: dict[str, Any], *, include_embedding: bool = False) -> d
     if not include_embedding:
         item.pop("embedding", None)
     item["enabled"] = bool(item.get("enabled", 1))
+    item["scope"] = (item.get("scope") or "team").strip().lower()
+    item["scope_label"] = "个人私有" if item["scope"] == "personal" else "团队共享"
     item["category_label"] = MEMORY_CATEGORY_LABELS.get(str(item.get("category") or ""), "分析偏好")
     item["scenario_label"] = MEMORY_SCENARIO_LABELS.get(str(item.get("scenario") or ""), "通用")
     item["source_label"] = MEMORY_SOURCE_LABELS.get(str(item.get("source") or ""), "对话记住")
@@ -1417,9 +1468,13 @@ def create_memory(
     embedding: bytes | None = None,
     enabled: bool = True,
     expires_at: str | None = None,
+    scope: str = "team",
+    owner_user_id: str | None = None,
+    created_by: str | None = None,
 ) -> dict[str, Any]:
     cat = category if category in MEMORY_CATEGORY_LABELS else "preference"
     sc = scenario if scenario in MEMORY_SCENARIO_LABELS else "general"
+    norm_scope = "personal" if str(scope or "").strip().lower() == "personal" else "team"
     clean = (content or "").strip()
     if not clean:
         raise ValueError("记忆内容不能为空")
@@ -1433,8 +1488,9 @@ def create_memory(
             """INSERT INTO agent_memories(
                    id, category, scenario, content, keywords, source,
                    source_conversation_id, embedding, enabled, expires_at,
+                   scope, owner_user_id, created_by,
                    created_at, updated_at, last_used_at, use_count
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 mid,
                 cat,
@@ -1446,6 +1502,9 @@ def create_memory(
                 embedding,
                 1 if enabled else 0,
                 expires_at,
+                norm_scope,
+                owner_user_id,
+                created_by,
                 now,
                 now,
                 None,
@@ -1474,6 +1533,9 @@ def list_memories(
     category: str | None = None,
     scenario: str | None = None,
     scenarios: list[str] | None = None,
+    scope: str | None = None,
+    visible_to_user_id: str | None = None,
+    team_only: bool = False,
     include_disabled: bool = False,
     include_expired: bool = False,
     include_embedding: bool = False,
@@ -1497,6 +1559,18 @@ def list_memories(
     elif scenario:
         where.append("scenario = ?")
         params.append(scenario)
+    if team_only:
+        where.append("scope = 'team'")
+    elif scope in {"personal", "team"}:
+        where.append("scope = ?")
+        params.append(scope)
+        if scope == "personal" and visible_to_user_id:
+            where.append("owner_user_id = ?")
+            params.append(visible_to_user_id)
+    elif visible_to_user_id:
+        # 多用户隔离核心条件：本人私有记忆 + 团队共享记忆
+        where.append("(scope = 'team' OR (scope = 'personal' AND owner_user_id = ?))")
+        params.append(visible_to_user_id)
     if q and q.strip():
         like = f"%{q.strip()}%"
         where.append("(content LIKE ? OR keywords LIKE ?)")
@@ -1516,7 +1590,7 @@ def list_memories(
 
 
 def update_memory(memory_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-    allowed = {"category", "scenario", "content", "keywords", "enabled", "expires_at", "embedding"}
+    allowed = {"category", "scenario", "content", "keywords", "enabled", "expires_at", "embedding", "scope"}
     values: dict[str, Any] = {}
     for k in allowed:
         if k not in payload:
@@ -1527,6 +1601,9 @@ def update_memory(memory_id: str, payload: dict[str, Any]) -> dict[str, Any] | N
                 continue
         elif k == "scenario":
             if v not in MEMORY_SCENARIO_LABELS:
+                continue
+        elif k == "scope":
+            if v not in {"personal", "team"}:
                 continue
         elif k == "content":
             v = str(v or "").strip()[:600]
@@ -1926,6 +2003,8 @@ def _public_trace(row: dict[str, Any]) -> dict[str, Any]:
         "used_skills": used_skills if isinstance(used_skills, list) else [],
         "degraded": bool(row.get("degraded")),
         "error": row.get("error"),
+        "user_id": row.get("user_id"),
+        "username": row.get("username"),
         "created_at": row.get("created_at"),
     }
 
@@ -1958,6 +2037,8 @@ def record_agent_trace(payload: dict[str, Any]) -> dict[str, Any]:
         "used_skills_json": json.dumps(used_skills, ensure_ascii=False),
         "degraded": 1 if payload.get("degraded") else 0,
         "error": (str(payload.get("error") or "").strip()[:300]) or None,
+        "user_id": payload.get("user_id"),
+        "username": payload.get("username"),
         "created_at": now,
     }
     conn = connect()
@@ -1967,8 +2048,9 @@ def record_agent_trace(payload: dict[str, Any]) -> dict[str, Any]:
             """INSERT INTO agent_traces(
                 id, conversation_id, job_id, scenario, intent_mode, agent_mode, response_type,
                 duration_ms, steps, tool_names_json, prompt_tokens_est, output_tokens_est,
-                context_compacted, recalled_memory_count, used_skills_json, degraded, error, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                context_compacted, recalled_memory_count, used_skills_json, degraded, error,
+                user_id, username, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 item["id"],
                 item["conversation_id"],
@@ -1987,6 +2069,8 @@ def record_agent_trace(payload: dict[str, Any]) -> dict[str, Any]:
                 item["used_skills_json"],
                 item["degraded"],
                 item["error"],
+                item["user_id"],
+                item["username"],
                 item["created_at"],
             ),
         )

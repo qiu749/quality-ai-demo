@@ -20,6 +20,7 @@ from app.core.knowledge.parse import (
     rewrite_asset_urls,
     sniff_kind,
 )
+from app.db.engine import add_missing_columns, db_identity
 from app.db.predictions import connect
 from app.timeutil import to_shanghai_iso
 
@@ -90,6 +91,7 @@ _NEW_COLUMNS = {
     "parse_status": "TEXT",
     "has_tables": "INTEGER NOT NULL DEFAULT 0",
     "has_figures": "INTEGER NOT NULL DEFAULT 0",
+    "created_by": "TEXT",
 }
 
 SCENARIO_LABELS = {"led": "LED 封装", "smt": "SMT", "general": "通用质量知识"}
@@ -119,21 +121,18 @@ _INIT_PATHS: set[str] = set()
 _INIT_LOCK = __import__("threading").Lock()
 
 
-def _ensure(conn: sqlite3.Connection) -> None:
-    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+def _ensure(conn: Any) -> None:
+    key = db_identity(conn)
     if key in _INIT_PATHS:
         return
     with _INIT_LOCK:
         if key not in _INIT_PATHS:
             conn.executescript(SCHEMA)
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_documents)").fetchall()}
-            for name, typ in _NEW_COLUMNS.items():
-                if name not in cols:
-                    conn.execute(f"ALTER TABLE knowledge_documents ADD COLUMN {name} {typ}")
+            add_missing_columns(conn, "knowledge_documents", list(_NEW_COLUMNS.items()))
             _INIT_PATHS.add(key)
 
 
-def _connect() -> sqlite3.Connection:
+def _connect() -> Any:
     conn = connect()
     _ensure(conn)
     return conn

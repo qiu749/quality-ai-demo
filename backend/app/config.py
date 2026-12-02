@@ -70,6 +70,43 @@ class Settings(BaseSettings):
     admin_api_token: str = Field(default="", validation_alias="ADMIN_API_TOKEN")
     skill_scripts_enabled: bool = Field(default=True, validation_alias="SKILL_SCRIPTS_ENABLED")
 
+    # 生产服务器多用户与中间件配置（默认保持本机单人零依赖模式）：
+    # AUTH_MODE: off（本机免登）| local（强制账号密码登录 + RBAC + 审计）
+    auth_mode: str = Field(default="off", validation_alias="AUTH_MODE")
+    session_cookie_name: str = Field(default="qai_session", validation_alias="SESSION_COOKIE_NAME")
+    session_ttl_hours: int = Field(default=24, validation_alias="SESSION_TTL_HOURS")
+    session_cookie_secure: bool = Field(default=False, validation_alias="SESSION_COOKIE_SECURE")
+    bootstrap_admin_username: str = Field(default="admin", validation_alias="BOOTSTRAP_ADMIN_USERNAME")
+    bootstrap_admin_password: str = Field(default="Admin@123456", validation_alias="BOOTSTRAP_ADMIN_PASSWORD")
+
+    # 存储与队列中间件：留空使用本机 SQLite + 内存有界线程池；配置后自动切换 PostgreSQL + Redis
+    database_url: str = Field(default="", validation_alias="DATABASE_URL")
+    redis_url: str = Field(default="", validation_alias="REDIS_URL")
+    job_broker: str = Field(default="auto", validation_alias="JOB_BROKER")
+    run_scheduler: bool = Field(default=True, validation_alias="RUN_SCHEDULER")
+
+    # 多用户并发护栏（防 MOM / LLM / PDF OCR 被同时压垮）
+    max_analysis_concurrency: int = Field(default=8, validation_alias="MAX_ANALYSIS_CONCURRENCY")
+    max_user_concurrency: int = Field(default=2, validation_alias="MAX_USER_CONCURRENCY")
+    max_doc_concurrency: int = Field(default=2, validation_alias="MAX_DOC_CONCURRENCY")
+    mom_max_concurrency: int = Field(default=12, validation_alias="MOM_MAX_CONCURRENCY")
+
+    @property
+    def auth_enabled(self) -> bool:
+        return self.auth_mode.strip().lower() in {"local", "sso"}
+
+    @property
+    def is_postgres(self) -> bool:
+        url = (self.database_url or "").strip().lower()
+        return url.startswith("postgresql://") or url.startswith("postgres://")
+
+    @property
+    def effective_broker(self) -> str:
+        mode = (self.job_broker or "auto").strip().lower()
+        if mode in {"memory", "redis"}:
+            return mode
+        return "redis" if (self.redis_url or "").strip() else "memory"
+
     @property
     def is_real(self) -> bool:
         return self.data_source.strip().lower() == "real"

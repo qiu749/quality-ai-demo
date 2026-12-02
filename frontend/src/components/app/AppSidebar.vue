@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChatDotRound, Clock, Collection, Fold, Expand, MagicStick, Memo, Plus, Warning } from '@element-plus/icons-vue'
+import { ChatDotRound, Clock, Collection, Fold, Expand, MagicStick, Memo, Plus, Setting, Warning } from '@element-plus/icons-vue'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
-import { activeModule, moduleFromPath, pathForModule, sidebarCollapsed } from '../../stores/ui'
+import { canOpenAdminConsole } from '../../stores/auth'
+import { activeModule, moduleFromPath, pathForModule, sidebarCollapsed, type ModuleId } from '../../stores/ui'
 import {
   conversations,
   currentId,
@@ -22,14 +23,20 @@ const draftTitle = ref('')
 const menuId = ref('')
 const confirmId = ref('')
 
-const NAV = [
+const BASE_NAV: Array<{ id: ModuleId; label: string; icon: any; path: string }> = [
   { id: 'analysis', label: '智能分析', icon: ChatDotRound, path: '/' },
   { id: 'risks', label: '风险事件', icon: Warning, path: '/risks' },
   { id: 'schedules', label: '自动巡检', icon: Clock, path: '/schedules' },
   { id: 'knowledge', label: '知识库', icon: Collection, path: '/knowledge' },
   { id: 'skills', label: '技能库', icon: MagicStick, path: '/skills' },
   { id: 'memories', label: '长期记忆', icon: Memo, path: '/memories' },
-] as const
+]
+
+const NAV = computed(() =>
+  canOpenAdminConsole.value
+    ? [...BASE_NAV, { id: 'admin' as ModuleId, label: '用户与审计', icon: Setting, path: '/admin' }]
+    : BASE_NAV,
+)
 
 const groups = computed(() => groupByDate(conversations.value))
 
@@ -42,7 +49,7 @@ function onNew() {
   router.push({ path: '/' })
 }
 
-function goModule(id: (typeof NAV)[number]['id']) {
+function goModule(id: ModuleId) {
   activeModule.value = id
   const path = pathForModule(id)
   if (id === 'analysis') {

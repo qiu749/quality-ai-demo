@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.db.engine import DBConnection, open_db_connection
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS predictions (
@@ -40,20 +41,18 @@ def db_path() -> Path:
     return path
 
 
-def connect() -> sqlite3.Connection:
-    path = db_path()
-    conn = sqlite3.connect(str(path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 15000")
-    key = str(path.resolve())
+def connect() -> DBConnection:
+    conn = open_db_connection(get_settings())
+    key = conn.db_key
     if key not in _INIT_PATHS:
         with _INIT_LOCK_OBJ:
             if key not in _INIT_PATHS:
-                try:
-                    conn.execute("PRAGMA journal_mode = WAL")
-                    conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:
-                    pass
+                if conn.dialect == "sqlite":
+                    try:
+                        conn.execute("PRAGMA journal_mode = WAL")
+                        conn.execute("PRAGMA synchronous = NORMAL")
+                    except sqlite3.OperationalError:
+                        pass
                 conn.executescript(SCHEMA)
                 _INIT_PATHS.add(key)
     return conn

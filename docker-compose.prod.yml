@@ -1,0 +1,118 @@
+name: quality-ai-copilot
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-quality_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-qai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ChangeMe_StrongPG_2026}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-qai} -d ${POSTGRES_DB:-quality_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qai}:${POSTGRES_PASSWORD:-ChangeMe_StrongPG_2026}@postgres:5432/${POSTGRES_DB:-quality_ai}
+      REDIS_URL: redis://redis:6379/0
+      JOB_BROKER: redis
+      RUN_SCHEDULER: "false"
+      AUTH_MODE: ${AUTH_MODE:-local}
+    volumes:
+      - app_data:/app/data
+      - kb_uploads:/app/backend/knowledge/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-analysis:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.analysis_worker"]
+    env_file:
+      - .env.prod
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qai}:${POSTGRES_PASSWORD:-ChangeMe_StrongPG_2026}@postgres:5432/${POSTGRES_DB:-quality_ai}
+      REDIS_URL: redis://redis:6379/0
+      JOB_BROKER: redis
+      RUN_SCHEDULER: "false"
+      AUTH_MODE: ${AUTH_MODE:-local}
+    volumes:
+      - app_data:/app/data
+      - kb_uploads:/app/backend/knowledge/uploads
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.scheduler_runner"]
+    env_file:
+      - .env.prod
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qai}:${POSTGRES_PASSWORD:-ChangeMe_StrongPG_2026}@postgres:5432/${POSTGRES_DB:-quality_ai}
+      REDIS_URL: redis://redis:6379/0
+      JOB_BROKER: redis
+      RUN_SCHEDULER: "true"
+      AUTH_MODE: ${AUTH_MODE:-local}
+    volumes:
+      - app_data:/app/data
+      - kb_uploads:/app/backend/knowledge/uploads
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.frontend
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  redis_data:
+  app_data:
+  kb_uploads:

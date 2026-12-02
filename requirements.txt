@@ -24,3 +24,6 @@ pymupdf4llm>=2.2
 # 本机中文 OCR 与本地向量检索（不调用外部识别/嵌入接口）
 rapidocr>=3.0
 tokenizers>=0.15
+# 生产服务器多进程部署可选依赖（PostgreSQL + Redis 队列/SSE/共享缓存）
+psycopg[binary]>=3.2.0
+redis>=5.0.0

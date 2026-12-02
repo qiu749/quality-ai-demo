@@ -52,8 +52,10 @@ class CacheEntry:
 
 
 class HttpTtlCache:
-    def __init__(self, clock: Callable[[], float] | None = None, max_entries: int = 512):
+    def __init__(self, clock: Callable[[], float] | None = None, max_entries: int = 512, *, use_redis: bool = True):
         self._clock = clock or time.monotonic
+        self._custom_clock = clock is not None
+        self._use_redis = use_redis
         self._max_entries = max(1, int(max_entries))
         self._store: dict[str, CacheEntry] = {}
         self._lock = threading.Lock()
@@ -62,19 +64,37 @@ class HttpTtlCache:
         now = self._clock()
         with self._lock:
             entry = self._store.get(key)
-            if entry is None:
-                return None
-            if now >= entry.expires_at:
+            if entry is not None:
+                if now < entry.expires_at:
+                    return entry
                 self._store.pop(key, None)
-                return None
-            return entry
+        if self._use_redis and not self._custom_clock:
+            try:
+                from app.core.redis_bus import shared_cache_get
+
+                hit = shared_cache_get("http", key)
+                if isinstance(hit, dict) and "value" in hit:
+                    ttl = float(hit.get("ttl_sec") or 60.0)
+                    entry = CacheEntry(
+                        value=hit["value"],
+                        cached_at=str(hit.get("cached_at") or now_shanghai_iso()),
+                        ttl_sec=ttl,
+                        expires_at=now + min(ttl, 30.0),
+                    )
+                    with self._lock:
+                        self._store[key] = entry
+                    return entry
+            except Exception:
+                pass
+        return None
 
     def set(self, key: str, value: Any, ttl_sec: float, *, cached_at: str | None = None) -> CacheEntry:
         ttl_sec = float(ttl_sec)
         now = self._clock()
+        ts = cached_at or now_shanghai_iso()
         entry = CacheEntry(
             value=value,
-            cached_at=cached_at or now_shanghai_iso(),
+            cached_at=ts,
             ttl_sec=ttl_sec,
             expires_at=now + ttl_sec,
         )
@@ -85,10 +105,16 @@ class HttpTtlCache:
                 for k in expired:
                     self._store.pop(k, None)
                 if len(self._store) > self._max_entries:
-                    # 淘汰最早过期的条目，控制内存上限
                     oldest = sorted(self._store.items(), key=lambda kv: kv[1].expires_at)
                     for k, _ in oldest[: len(self._store) - self._max_entries]:
                         self._store.pop(k, None)
+        if self._use_redis and not self._custom_clock and ttl_sec > 0:
+            try:
+                from app.core.redis_bus import shared_cache_set
+
+                shared_cache_set("http", key, {"value": value, "cached_at": ts, "ttl_sec": ttl_sec}, int(ttl_sec))
+            except Exception:
+                pass
         return entry
 
     def delete(self, key: str) -> None:
@@ -109,10 +135,11 @@ class HttpTtlCache:
 
 
 class TokenCache:
-    """内存中的登录 token。只保存是否存在与过期时间，调用方不要把 token 打到日志。"""
+    """登录 token 缓存（单机走内存，配置 Redis 后跨 Worker 共享同一份只读 MOM Token）。不写日志。"""
 
     def __init__(self, clock: Callable[[], float] | None = None):
         self._clock = clock or time.monotonic
+        self._custom_clock = clock is not None
         self._lock = threading.Lock()
         self._tokens: dict[str, tuple[str, float]] = {}
 
@@ -120,21 +147,53 @@ class TokenCache:
         now = self._clock()
         with self._lock:
             item = self._tokens.get(key)
-            if not item:
-                return None
-            token, expires_at = item
-            if now >= expires_at:
+            if item:
+                token, expires_at = item
+                if now < expires_at:
+                    return token
                 self._tokens.pop(key, None)
-                return None
-            return token
+        if not self._custom_clock:
+            try:
+                from app.core.redis_bus import shared_cache_get
+
+                hit = shared_cache_get("mom_token", hashlib.sha256(key.encode("utf-8")).hexdigest())
+                if isinstance(hit, dict) and hit.get("token"):
+                    tok = str(hit["token"])
+                    with self._lock:
+                        self._tokens[key] = (tok, now + 30.0)
+                    return tok
+            except Exception:
+                pass
+        return None
 
     def set(self, key: str, token: str, ttl_sec: float) -> None:
         with self._lock:
             self._tokens[key] = (token, self._clock() + float(ttl_sec))
+        if not self._custom_clock and ttl_sec > 0:
+            try:
+                from app.core.redis_bus import shared_cache_set
+
+                shared_cache_set(
+                    "mom_token",
+                    hashlib.sha256(key.encode("utf-8")).hexdigest(),
+                    {"token": token},
+                    int(ttl_sec),
+                )
+            except Exception:
+                pass
 
     def invalidate(self, key: str) -> None:
         with self._lock:
             self._tokens.pop(key, None)
+        if not self._custom_clock:
+            try:
+                from app.core.redis_bus import get_redis
+
+                r = get_redis()
+                if r is not None:
+                    r.delete(f"qai:cache:mom_token:{hashlib.sha256(key.encode('utf-8')).hexdigest()}")
+            except Exception:
+                pass
 
     def clear(self) -> None:
         with self._lock:

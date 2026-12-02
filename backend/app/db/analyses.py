@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from app.db.engine import add_missing_columns, db_identity
 from app.db.predictions import connect
 
 
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS quality_analyses (
     result_json TEXT NOT NULL,
     source TEXT,
     source_label TEXT,
+    owner_user_id TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_qa_created ON quality_analyses(created_at DESC);
@@ -32,24 +34,31 @@ _INIT_PATHS: set[str] = set()
 _INIT_LOCK = __import__("threading").Lock()
 
 
-def _ensure(conn: sqlite3.Connection) -> None:
-    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+def _ensure(conn: Any) -> None:
+    key = db_identity(conn)
     if key in _INIT_PATHS:
         return
     with _INIT_LOCK:
         if key not in _INIT_PATHS:
             conn.executescript(ANALYSIS_SCHEMA)
+            add_missing_columns(conn, "quality_analyses", [("owner_user_id", "TEXT")])
             _INIT_PATHS.add(key)
 
 
-def save_analysis(result: dict[str, Any], *, source: str, source_label: str) -> dict[str, Any]:
+def save_analysis(
+    result: dict[str, Any],
+    *,
+    source: str,
+    source_label: str,
+    owner_user_id: str | None = None,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     conn = connect()
     try:
         _ensure(conn)
         cur = conn.execute(
-            """INSERT INTO quality_analyses(scenario, case_id, task, start_time, end_time, filters_json, result_json, source, source_label, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO quality_analyses(scenario, case_id, task, start_time, end_time, filters_json, result_json, source, source_label, owner_user_id, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 result.get("scenario"),
                 result.get("case_id"),
@@ -60,6 +69,7 @@ def save_analysis(result: dict[str, Any], *, source: str, source_label: str) -> 
                 json.dumps(result, ensure_ascii=False, default=str),
                 source,
                 source_label,
+                owner_user_id,
                 now,
             ),
         )
@@ -69,6 +79,7 @@ def save_analysis(result: dict[str, Any], *, source: str, source_label: str) -> 
         result["created_at"] = now
         result["source"] = source
         result["source_label"] = source_label
+        result["owner_user_id"] = owner_user_id
         return result
     finally:
         conn.close()
@@ -86,6 +97,7 @@ def get_analysis(analysis_id: int) -> dict[str, Any] | None:
         data["created_at"] = row["created_at"]
         data["source"] = row["source"]
         data["source_label"] = row["source_label"]
+        data["owner_user_id"] = row["owner_user_id"]
         return data
     finally:
         conn.close()

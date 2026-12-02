@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { createMemory, deleteMemory, listMemories, updateMemory } from '../api/client'
+import { hasPerm } from '../stores/auth'
 import PageHeader from '../components/ui/PageHeader.vue'
 import FilterBar from '../components/ui/FilterBar.vue'
 import DataTable from '../components/ui/DataTable.vue'
@@ -38,6 +39,7 @@ const form = reactive({
   content: '',
   category: 'preference',
   scenario: 'led',
+  scope: 'personal' as 'personal' | 'team',
   ttl_days: null as number | null,
 })
 
@@ -80,6 +82,7 @@ function openCreate() {
   form.content = ''
   form.category = 'preference'
   form.scenario = 'led'
+  form.scope = 'personal'
   form.ttl_days = null
   formError.value = ''
   dialogOpen.value = true
@@ -90,6 +93,7 @@ function openEdit(row: any) {
   form.content = row.content || ''
   form.category = row.category || 'preference'
   form.scenario = row.scenario || 'general'
+  form.scope = row.scope === 'personal' ? 'personal' : 'team'
   form.ttl_days = null
   formError.value = ''
   dialogOpen.value = true
@@ -109,6 +113,7 @@ async function submitForm() {
         content,
         category: form.category,
         scenario: form.scenario,
+        scope: form.scope,
         ...(form.ttl_days ? { ttl_days: form.ttl_days } : {}),
       })
     } else {
@@ -116,6 +121,7 @@ async function submitForm() {
         content,
         category: form.category,
         scenario: form.scenario,
+        scope: form.scope,
         ttl_days: form.ttl_days || null,
       })
     }
@@ -204,6 +210,14 @@ onMounted(load)
           />
         </template>
       </el-table-column>
+      <el-table-column label="作用域" width="92" align="center">
+        <template #default="{ row }">
+          <StatusBadge
+            :status="row.scope === 'personal' ? 'info' : 'ok'"
+            :label="row.scope_label || (row.scope === 'personal' ? '个人私有' : '团队共享')"
+          />
+        </template>
+      </el-table-column>
       <el-table-column label="场景" width="92">
         <template #default="{ row }">{{ row.scenario_label || '通用' }}</template>
       </el-table-column>
@@ -238,6 +252,16 @@ onMounted(load)
             <el-option label="分析偏好（如默认关注某型号、按机台优先对比）" value="preference" />
             <el-option label="产线背景（如某机台本周停机检修、试产中）" value="line_context" />
             <el-option label="核实结论（人工确认过的阶段性结论）" value="verified_note" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="可见范围（防偏好串台）">
+          <el-select v-model="form.scope" style="width: 100%">
+            <el-option label="个人私有（仅对我自己的对话生效）" value="personal" />
+            <el-option
+              label="团队共享（同场景全员自动召回，适合客观产线事实/经验）"
+              value="team"
+              :disabled="!hasPerm('memory:team_write')"
+            />
           </el-select>
         </el-form-item>
         <el-form-item label="适用场景">

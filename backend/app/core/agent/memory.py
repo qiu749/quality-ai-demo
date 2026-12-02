@@ -437,13 +437,22 @@ def save_long_term_memory(
     source: str = "agent",
     source_conversation_id: str | None = None,
     ttl_days: int | None = None,
+    scope: str | None = None,
+    owner_user_id: str | None = None,
+    created_by: str | None = None,
 ) -> dict[str, Any]:
-    """写入或去重更新一条跨会话长期记忆。"""
+    """写入或去重更新一条跨会话长期记忆（支持个人私有/团队共享隔离）。"""
     clean = (content or "").strip()[:600]
     if not clean:
         raise ValueError("记忆内容不能为空")
     cat = category if category in conv_store.MEMORY_CATEGORY_LABELS else "preference"
     sc = scenario if scenario in conv_store.MEMORY_SCENARIO_LABELS else "general"
+    norm_scope = (
+        scope.strip().lower()
+        if scope in {"personal", "team"}
+        else ("personal" if owner_user_id and cat == "preference" else "team")
+    )
+    eff_owner = owner_user_id if norm_scope == "personal" else None
     expires_at: str | None = None
     if ttl_days is not None:
         try:
@@ -456,10 +465,12 @@ def save_long_term_memory(
     vec = _safe_embed(clean, is_query=False)
     blob = _vec_to_blob(vec)
 
-    # 去重：同一场景+分类下，若字面高度重合或向量余弦 >= 0.88，则更新原条目而不是重复堆叠
+    # 去重：同一归属作用域 + 场景 + 分类下，若字面高度重合或向量余弦 >= 0.88，则更新原条目而不是重复堆叠
     existing = conv_store.list_memories(
         category=cat,
         scenario=sc,
+        scope=norm_scope,
+        visible_to_user_id=eff_owner,
         include_disabled=False,
         include_expired=False,
         include_embedding=True,
@@ -501,6 +512,9 @@ def save_long_term_memory(
         embedding=blob,
         enabled=True,
         expires_at=expires_at,
+        scope=norm_scope,
+        owner_user_id=eff_owner,
+        created_by=created_by,
     )
     return {"action": "created", "memory": created}
 
@@ -511,8 +525,10 @@ def retrieve_long_term_memories(
     scenario: str,
     limit: int = 6,
     touch: bool = True,
+    user_id: str | None = None,
+    team_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """混合召回跨会话长期记忆：
+    """混合召回跨会话长期记忆（支持个人私有 + 团队共享隔离；定时巡检 team_only=True 仅召回团队记忆）：
     1. 当前场景/通用的 preference（分析偏好）优先保底召回（最多 3 条）；
     2. 其余条目按【精确编号/实体词命中（强权重）+ 中文领域词命中 + 可选本地 BGE 向量相似度】综合排序。
     """
@@ -520,6 +536,8 @@ def retrieve_long_term_memories(
     scopes = [sc, "general"] if sc != "general" else ["general"]
     candidates = conv_store.list_memories(
         scenarios=scopes,
+        visible_to_user_id=user_id,
+        team_only=team_only,
         include_disabled=False,
         include_expired=False,
         include_embedding=True,
@@ -745,6 +763,8 @@ def extract_post_turn_memories(
     scenario: str = "led",
     conversation_id: str | None = None,
     tool_names: list[str] | None = None,
+    owner_user_id: str | None = None,
+    created_by: str | None = None,
 ) -> list[dict[str, Any]]:
     """同步执行单次 Post-turn 隐式记忆提取并去重落库。"""
     if not _should_run_post_turn_extraction(user_text, tool_names=tool_names):
@@ -780,6 +800,7 @@ def extract_post_turn_memories(
     saved: list[dict[str, Any]] = []
     for item in items:
         try:
+            # 隐式自动提取永远写入个人私有记忆（当存在登录用户时），杜绝污染团队共享记忆
             res = save_long_term_memory(
                 content=item["content"],
                 category=item["category"],
@@ -787,6 +808,9 @@ def extract_post_turn_memories(
                 source="auto_extract",
                 source_conversation_id=conversation_id,
                 ttl_days=item.get("ttl_days"),
+                scope="personal" if owner_user_id else "team",
+                owner_user_id=owner_user_id,
+                created_by=created_by,
             )
             if res.get("memory"):
                 saved.append(res["memory"])
@@ -802,6 +826,8 @@ def maybe_extract_memories_after_turn(
     scenario: str = "led",
     conversation_id: str | None = None,
     tool_names: list[str] | None = None,
+    owner_user_id: str | None = None,
+    created_by: str | None = None,
     background: bool = True,
 ) -> list[dict[str, Any]]:
     """分析/对话完成后按需异步补提取用户夹带的隐式偏好或产线背景，不阻塞主回复。"""
@@ -814,6 +840,8 @@ def maybe_extract_memories_after_turn(
             scenario=scenario,
             conversation_id=conversation_id,
             tool_names=tool_names,
+            owner_user_id=owner_user_id,
+            created_by=created_by,
         )
 
     def _bg() -> None:
@@ -824,6 +852,8 @@ def maybe_extract_memories_after_turn(
                 scenario=scenario,
                 conversation_id=conversation_id,
                 tool_names=tool_names,
+                owner_user_id=owner_user_id,
+                created_by=created_by,
             )
         except Exception:
             logger.exception("后台 Post-turn 记忆提取异常")

@@ -14,6 +14,10 @@ import ScheduleDetailView from './views/ScheduleDetailView.vue'
 import KnowledgeView from './views/KnowledgeView.vue'
 import MemoriesView from './views/MemoriesView.vue'
 import SkillsView from './views/SkillsView.vue'
+import LoginView from './views/LoginView.vue'
+import AdminView from './views/AdminView.vue'
+import { api } from './api/client'
+import { authEnabled, authenticated, currentUser, initAuth } from './stores/auth'
 import './style.css'
 import './styles/tokens.css'
 import './styles/shell.css'
@@ -34,8 +38,38 @@ const router = createRouter({
     { path: '/knowledge/:id', name: 'knowledge-detail', component: KnowledgeView, props: true },
     { path: '/memories', name: 'memories', component: MemoriesView },
     { path: '/skills', name: 'skills', component: SkillsView },
+    { path: '/login', name: 'login', component: LoginView },
+    { path: '/admin', name: 'admin', component: AdminView },
   ],
 })
+
+router.beforeEach(async (to) => {
+  await initAuth()
+  if (authEnabled.value) {
+    if (!authenticated.value && to.path !== '/login') {
+      return { path: '/login', query: { redirect: to.fullPath } }
+    }
+    if (authenticated.value && currentUser.value?.must_change_password && to.path !== '/login') {
+      return { path: '/login' }
+    }
+    if (authenticated.value && !currentUser.value?.must_change_password && to.path === '/login') {
+      return { path: '/' }
+    }
+  }
+  return true
+})
+
+api.interceptors.response.use(
+  (resp) => resp,
+  (err) => {
+    if (err?.response?.status === 401 && authEnabled.value && router.currentRoute.value.path !== '/login') {
+      authenticated.value = false
+      currentUser.value = null
+      router.replace({ path: '/login', query: { redirect: router.currentRoute.value.fullPath } })
+    }
+    return Promise.reject(err)
+  },
+)
 
 const app = createApp(App)
 app.use(router)

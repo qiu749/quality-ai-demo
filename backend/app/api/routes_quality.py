@@ -5,13 +5,20 @@ import copy
 import json
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.api.envelope import fail, ok
 from app.config import get_settings
 from app.constants import COPILOT_DISCLAIMER, QUALITY_YIELD_NOTE, SCENARIO_LED, SCENARIO_SMT, normalize_scenario
+from app.core.auth import (
+    PERM_ANALYSIS_RUN,
+    AuthUser,
+    ensure_scenario_access,
+    get_current_user,
+    require_perm,
+)
 from app.core.agent.analyze import run_analysis
 from app.core.quality.cases import get_case, list_cases
 from app.core.quality.loader import (
@@ -312,11 +319,31 @@ def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
     }
 
 
+def _assert_job_owner(job: dict[str, Any] | None, user: AuthUser) -> dict[str, Any]:
+    if not job:
+        raise HTTPException(status_code=404, detail="分析任务不存在")
+    if user.auth_enabled and not user.is_admin:
+        owner = job.get("owner_user_id")
+        if owner and owner != user.id:
+            raise HTTPException(status_code=403, detail="无权访问他人的分析任务")
+    return job
+
+
 @router.post("/agent/analyze")
-def analyze(req: AnalyzeRequest):
+def analyze(req: AnalyzeRequest, user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
     prepared = _analyze_request_payload(req)
     if not isinstance(prepared, dict) or "scenario" not in prepared:
         return prepared
+    ensure_scenario_access(user, prepared["scenario"])
+    if user.auth_enabled:
+        if prepared.get("conversation_id"):
+            from app.db import copilot as conv_store
+
+            conv = conv_store.get_conversation(prepared["conversation_id"])
+            if conv and not user.is_admin and conv.get("owner_user_id") not in {None, user.id}:
+                return fail("无权在他人会话中发起分析", status_code=403)
+        prepared["owner_user_id"] = user.id
+        prepared["user_context"] = user.as_public_dict()
     if req.async_mode:
         job = start_job(prepared)
         if prepared.get("assistant_message_id") and job.get("job_id"):
@@ -336,6 +363,7 @@ def analyze(req: AnalyzeRequest):
         thread_id=prepared.get("thread_id"),
         conversation_id=prepared.get("conversation_id"),
         skill_name=prepared.get("skill_name"),
+        user_context=prepared.get("user_context"),
     )
     if result.get("response_type") == "chat":
         if prepared.get("conversation_id"):
@@ -378,7 +406,12 @@ def analyze(req: AnalyzeRequest):
             source = call["source"]
             label = call.get("source_label") or label
             break
-    saved = save_analysis(result, source=source, source_label=label)
+    saved = save_analysis(
+        result,
+        source=source,
+        source_label=label,
+        owner_user_id=user.id if user.auth_enabled else None,
+    )
     if prepared.get("conversation_id"):
         from app.core.agent.intent import maybe_update_conversation_title
         from app.db import copilot as conv_store
@@ -419,15 +452,23 @@ def analyze(req: AnalyzeRequest):
 
 
 @router.get("/analyses")
-def analyses(limit: int = 20):
-    return ok({"records": list_analyses(limit=limit)}, disclaimer=COPILOT_DISCLAIMER)
+def analyses(limit: int = 20, user: AuthUser = Depends(get_current_user)):
+    rows = list_analyses(limit=limit)
+    if user.auth_enabled and not user.is_admin:
+        rows = [r for r in rows if user.can_access_scenario(r.get("scenario"))]
+    return ok({"records": rows}, disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.get("/analyses/{analysis_id}")
-def analysis_detail(analysis_id: int):
+def analysis_detail(analysis_id: int, user: AuthUser = Depends(get_current_user)):
     row = get_analysis(analysis_id)
     if not row:
         return fail("分析记录不存在", status_code=404)
+    ensure_scenario_access(user, row.get("scenario"))
+    if user.auth_enabled and not user.is_admin:
+        owner = row.get("owner_user_id")
+        if owner and owner != user.id:
+            return fail("无权查看他人的私有分析报告", status_code=403)
     return ok(
         row,
         extra={"data_source": row.get("source"), "data_source_label": row.get("source_label")},
@@ -436,17 +477,17 @@ def analysis_detail(analysis_id: int):
 
 
 @router.get("/agent/jobs/{job_id}")
-def analysis_job(job_id: str):
-    job = get_job(job_id)
-    if not job:
-        return fail("分析任务不存在", status_code=404)
+def analysis_job(job_id: str, user: AuthUser = Depends(get_current_user)):
+    job = _assert_job_owner(get_job(job_id), user)
     return ok(job, message=job.get("progress", {}).get("message") or job["status"], disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.get("/agent/jobs/{job_id}/stream")
-async def analysis_job_stream(job_id: str, request: Request, after: int = 0):
-    if not get_job_obj(job_id):
+async def analysis_job_stream(job_id: str, request: Request, after: int = 0, user: AuthUser = Depends(get_current_user)):
+    job = get_job(job_id)
+    if not job:
         return fail("分析任务不存在", status_code=404)
+    _assert_job_owner(job, user)
     last_id_hdr = request.headers.get("last-event-id")
     seq = after
     if last_id_hdr and str(last_id_hdr).isdigit():
@@ -490,7 +531,8 @@ class JobRespondRequest(BaseModel):
 
 
 @router.post("/agent/jobs/{job_id}/respond")
-def analysis_job_respond(job_id: str, req: JobRespondRequest):
+def analysis_job_respond(job_id: str, req: JobRespondRequest, user: AuthUser = Depends(get_current_user)):
+    _assert_job_owner(get_job(job_id), user)
     job, err = respond_job(job_id, req.model_dump())
     if job is None:
         return fail(err or "分析任务不存在", status_code=404)
@@ -500,7 +542,8 @@ def analysis_job_respond(job_id: str, req: JobRespondRequest):
 
 
 @router.post("/agent/jobs/{job_id}/cancel")
-def analysis_job_cancel(job_id: str):
+def analysis_job_cancel(job_id: str, user: AuthUser = Depends(get_current_user)):
+    _assert_job_owner(get_job(job_id), user)
     job = cancel_job(job_id)
     if not job:
         return fail("分析任务不存在", status_code=404)
@@ -508,7 +551,8 @@ def analysis_job_cancel(job_id: str):
 
 
 @router.post("/agent/jobs/{job_id}/retry")
-def analysis_job_retry(job_id: str):
+def analysis_job_retry(job_id: str, user: AuthUser = Depends(get_current_user)):
+    _assert_job_owner(get_job(job_id), user)
     job = retry_job(job_id)
     if not job:
         return fail("分析任务不存在", status_code=404)

@@ -6,13 +6,15 @@ import AppSidebar from './components/app/AppSidebar.vue'
 import { activeModule, moduleFromPath, sidebarCollapsed } from './stores/ui'
 
 const route = useRoute()
+const isLogin = computed(() => route.path === '/login')
 const isChat = computed(() => moduleFromPath(route.path) === 'analysis')
 
 watch(() => route.path, (p) => { activeModule.value = moduleFromPath(p) }, { immediate: true })
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'is-collapsed': sidebarCollapsed }">
+  <router-view v-if="isLogin" />
+  <div v-else class="app-shell" :class="{ 'is-collapsed': sidebarCollapsed }">
     <AppHeader />
     <div class="app-body">
       <AppSidebar />

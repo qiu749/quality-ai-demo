@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-from fastapi import APIRouter, File, Form, Header, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.api.envelope import fail, ok
 from app.config import get_settings
 from app.constants import COPILOT_DISCLAIMER
+from app.core.auth import (
+    PERM_SKILL_SCRIPTS_ADMIN,
+    PERM_SKILL_USE,
+    PERM_SKILL_WRITE_SOP,
+    AuthUser,
+    record_audit,
+    require_perm,
+)
 from app.core.agent.skills import (
     MAX_SKILL_BYTES,
     SkillValidationError,
@@ -91,6 +99,7 @@ def list_skills_api(
     source: str | None = None,
     include_disabled: bool = True,
     q: str | None = None,
+    _user: AuthUser = Depends(require_perm(PERM_SKILL_USE)),
 ):
     ensure_skills_seeded()
     records = store.list_skills(
@@ -111,7 +120,7 @@ def list_skills_api(
 
 
 @router.get("/skills/{name}")
-def get_skill_api(name: str):
+def get_skill_api(name: str, _user: AuthUser = Depends(require_perm(PERM_SKILL_USE))):
     ensure_skills_seeded()
     item = store.get_skill(name, include_content=True)
     if not item:
@@ -120,7 +129,7 @@ def get_skill_api(name: str):
 
 
 @router.get("/skills/{name}/export")
-def export_skill_api(name: str):
+def export_skill_api(name: str, _user: AuthUser = Depends(require_perm(PERM_SKILL_USE))):
     ensure_skills_seeded()
     item = store.get_skill(name, include_content=True)
     if not item:
@@ -133,7 +142,11 @@ def export_skill_api(name: str):
 
 
 @router.post("/skills")
-def create_skill_api(req: SkillCreateRequest):
+def create_skill_api(
+    req: SkillCreateRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
+):
     try:
         if req.content_md and req.content_md.strip():
             saved = install_skill_from_markdown(
@@ -202,16 +215,25 @@ async def preview_skill_url_api(req: SkillUrlRequest):
 
 
 @router.post("/skills/install/url")
-async def install_skill_url_api(req: SkillUrlRequest):
+async def install_skill_url_api(
+    req: SkillUrlRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
+):
     try:
         saved = await asyncio.to_thread(install_skill_from_url, req.url, overwrite=req.overwrite)
     except SkillValidationError as exc:
         return fail(str(exc), status_code=400)
+    if user.auth_enabled:
+        record_audit(user, action="skill.install_url", resource_type="skill", resource_id=saved.get("name"), request=request)
     return ok(saved, message=f"已从链接安装技能「{saved['title']}」", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/skills/preview/upload")
-async def preview_skill_upload_api(file: UploadFile = File(...)):
+async def preview_skill_upload_api(
+    file: UploadFile = File(...),
+    _user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
+):
     filename = file.filename or "SKILL.md"
     try:
         raw = await _read_upload_limited(file)
@@ -259,12 +281,16 @@ def _check_admin_token(x_admin_token: str | None) -> str | None:
 
 @router.post("/skills/install/upload")
 async def install_skill_upload_api(
+    request: Request,
     file: UploadFile = File(...),
     overwrite: bool = Form(False),
     allow_scripts: bool = Form(False),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
 ):
     if allow_scripts:
+        if user.auth_enabled and not user.has_perm(PERM_SKILL_SCRIPTS_ADMIN):
+            return fail("仅系统管理员可授权安装包含可执行脚本的技能包", status_code=403)
         err = _check_admin_token(x_admin_token)
         if err:
             return fail(err, status_code=403)
@@ -297,7 +323,9 @@ async def install_skill_upload_api(
 @router.post("/skills/{name}/revoke-scripts")
 def revoke_skill_scripts_api(
     name: str,
+    request: Request,
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    user: AuthUser = Depends(require_perm(PERM_SKILL_SCRIPTS_ADMIN)),
 ):
     err = _check_admin_token(x_admin_token)
     if err:
@@ -305,11 +333,16 @@ def revoke_skill_scripts_api(
     updated = revoke_skill_scripts(name)
     if not updated:
         return fail("技能不存在", status_code=404)
+    if user.auth_enabled:
+        record_audit(user, action="skill.revoke_scripts", resource_type="skill", resource_id=name, request=request)
     return ok(updated, message=f"已撤销技能「{updated['title']}」的脚本授权并清理脚本文件", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/skills/generate")
-async def generate_skill_api(req: SkillGenerateRequest):
+async def generate_skill_api(
+    req: SkillGenerateRequest,
+    _user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
+):
     try:
         draft = await asyncio.to_thread(generate_skill_draft, goal=req.goal, scenario=req.scenario)
     except SkillValidationError as exc:
@@ -318,20 +351,29 @@ async def generate_skill_api(req: SkillGenerateRequest):
 
 
 @router.patch("/skills/{name}")
-def update_skill_api(name: str, req: SkillUpdateRequest):
+def update_skill_api(
+    name: str,
+    req: SkillUpdateRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
+):
     try:
         updated = update_user_skill(name, req.model_dump(exclude_none=True))
     except SkillValidationError as exc:
         return fail(str(exc), status_code=400)
     if not updated:
         return fail("技能不存在", status_code=404)
+    if user.auth_enabled:
+        record_audit(user, action="skill.update", resource_type="skill", resource_id=name, request=request)
     return ok(updated, message=f"已更新技能「{updated['title']}」", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.delete("/skills/{name}")
 def delete_skill_api(
     name: str,
+    request: Request,
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    user: AuthUser = Depends(require_perm(PERM_SKILL_WRITE_SOP)),
 ):
     err = _check_admin_token(x_admin_token)
     if err:
@@ -342,4 +384,6 @@ def delete_skill_api(
         return fail(str(exc), status_code=400)
     if not removed:
         return fail("技能不存在", status_code=404)
+    if user.auth_enabled:
+        record_audit(user, action="skill.delete", resource_type="skill", resource_id=name, request=request)
     return ok({"deleted": name}, message="已删除技能", disclaimer=COPILOT_DISCLAIMER)

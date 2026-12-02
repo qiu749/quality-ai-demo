@@ -1,10 +1,17 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from app.api.envelope import ok
 from app.config import get_settings
 from app.constants import EVIDENCE_DISCLAIMER, MODEL_TRAINING_DISCLAIMER, NO_COLOR_TEMP_MODEL, SCENARIOS
+from app.core.auth import (
+    PERM_TRACES_READ_ALL,
+    PERM_TRACES_READ_SELF,
+    PERM_TRACES_READ_TEAM,
+    AuthUser,
+    require_perm,
+)
 from app.core.ml.registry import load_eval_report, model_dir
 from app.core.providers.base import get_provider
 from app.core.providers.http_cache import get_http_cache, get_token_cache
@@ -49,6 +56,13 @@ def health():
             "no_color_temp_model": NO_COLOR_TEMP_MODEL,
             "model_disclaimer": MODEL_TRAINING_DISCLAIMER,
             "cache": cache_info,
+            "deployment": {
+                "auth_mode": settings.auth_mode,
+                "auth_enabled": settings.auth_enabled,
+                "storage_backend": "postgres" if settings.is_postgres else "sqlite",
+                "job_broker": settings.effective_broker,
+                "scheduler_enabled": settings.run_scheduler,
+            },
             "llm": {
                 "configured": bool(settings.llm_api_key and settings.llm_base_url and settings.llm_model),
                 "model": settings.llm_model or "",
@@ -82,12 +96,22 @@ def scenarios():
 
 
 @router.get("/traces")
-def agent_traces(limit: int = 50, scenario: str | None = None):
+def agent_traces(
+    limit: int = 50,
+    scenario: str | None = None,
+    user: AuthUser = Depends(require_perm(PERM_TRACES_READ_SELF)),
+):
     from app.db import copilot as copilot_store
 
+    records = copilot_store.list_agent_traces(limit=limit, scenario=scenario)
+    if user.auth_enabled and not user.has_perm(PERM_TRACES_READ_ALL):
+        if user.has_perm(PERM_TRACES_READ_TEAM):
+            records = [r for r in records if user.can_access_scenario(r.get("scenario"))]
+        else:
+            records = [r for r in records if r.get("user_id") == user.id]
     return ok(
         {
-            "records": copilot_store.list_agent_traces(limit=limit, scenario=scenario),
+            "records": records,
             "summary": copilot_store.agent_trace_summary(scenario=scenario),
         }
     )
