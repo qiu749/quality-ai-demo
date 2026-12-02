@@ -69,9 +69,9 @@ async function onRetrain() {
   if (training.value || !canTrain.value) return
   training.value = true
   error.value = ''
-  feedback.value = '正在从真实 MOM 拉取最新历史抽检数据并重新训练 3 项独立模型（约 15–30 秒）…'
+  feedback.value = '正在从真实 MOM 拉取最新历史抽检数据并重新训练 3 项独立模型（约 30–60 秒）…'
   try {
-    const res = await trainMLModels({ refresh_snapshot: true, pages_per_process: 25 })
+    const res = await trainMLModels({ refresh_snapshot: true, pages_per_process: 35 })
     if (!res.ok) {
       error.value = res.message || '训练失败'
       feedback.value = ''
@@ -148,6 +148,18 @@ onMounted(() => {
 
           <div class="mc-kpis">
             <div>
+              <strong>{{ card.metrics?.low_margin_accuracy_pct ?? '—' }}%</strong>
+              <span>预警准确率（查准 {{ card.metrics?.low_margin_precision_pct ?? '—' }}%）</span>
+            </div>
+            <div>
+              <strong>{{ card.metrics?.fmin_mape_pct ?? '—' }}%</strong>
+              <span>平均误差 MAPE（±15%命中 {{ card.metrics?.fmin_within_15_pct ?? '—' }}%）</span>
+            </div>
+            <div>
+              <strong>{{ ((card.metrics?.p15_coverage || 0) * 100).toFixed(1) }}%</strong>
+              <span>P15 下界守住率（目标~85%）</span>
+            </div>
+            <div>
               <strong>{{ card.metrics?.fmin_r2 }}</strong>
               <span>最弱点 R²（基线 {{ card.metrics?.baseline_fmin_r2 }}）</span>
             </div>
@@ -156,8 +168,8 @@ onMounted(() => {
               <span>最弱点 MAE（{{ card.metrics?.fmin_mae_gain_pct >= 0 ? '+' : '' }}{{ card.metrics?.fmin_mae_gain_pct }}%）</span>
             </div>
             <div>
-              <strong>{{ ((card.metrics?.p15_coverage || 0) * 100).toFixed(1) }}%</strong>
-              <span>P15 下界覆盖率（理想~85%）</span>
+              <strong>{{ card.metrics?.top20_hit_rate_pct ?? '—' }}%</strong>
+              <span>Top20% 高风险抓中率</span>
             </div>
           </div>
 

@@ -91,6 +91,37 @@ def parse_wire_family(raw: Any) -> str:
     return m.group(1).upper() if m else s[:12].upper()
 
 
+def parse_package_geometry(part_model: Any) -> tuple[str, str, float, float, float]:
+    """从产品型号（如 FM-4012WS-...、FM-P3528WNS-...、FM-DP7020WS-...）解析系列与封装尺寸(mm / mm²)。"""
+    if not part_model:
+        return "UNKNOWN", "UNKNOWN", float("nan"), float("nan"), float("nan")
+    s = str(part_model).strip().upper()
+    series = s.split("-", 1)[0][:8] if "-" in s else s[:4]
+    # 匹配常见 4 位 LED 封装尺寸编码（如 1608, 1808, 2835, 3014, 3030, 3528, 4012, 5050, 7020）
+    # 位于型号前半段（前两段内），避免误匹配尾部批次数字
+    head = "-".join(s.split("-")[:2])
+    m = re.search(r"(?<!\d)([1-9]\d)([0-5]\d)(?!\d)", head)
+    if m:
+        l_mm = int(m.group(1)) / 10.0
+        w_mm = int(m.group(2)) / 10.0
+        if 0.6 <= l_mm <= 9.0 and 0.4 <= w_mm <= 9.0:
+            code = f"{m.group(1)}{m.group(2)}"
+            return series, code, l_mm, w_mm, round(l_mm * w_mm, 2)
+    return series, "OTHER", float("nan"), float("nan"), float("nan")
+
+
+def normalize_primary_equip(machine_name: Any, produce_desc: Any) -> str:
+    m = str(machine_name or "").strip()
+    if m:
+        return m
+    p = str(produce_desc or "").strip().strip(",")
+    if not p:
+        return "UNKNOWN"
+    # 多机位逗号列表如 "G20#,G13#," 取主工位
+    first = [seg.strip() for seg in p.split(",") if seg.strip()]
+    return first[0] if first else "UNKNOWN"
+
+
 def parse_spec_lower_limit(test_standard: Any, min_ok_value: Any) -> float:
     """优先从更精细的 test_standard 提取真实规格下限，缺失时回退 min_ok_value。"""
     if test_standard:
@@ -123,7 +154,8 @@ def snapshot_path() -> Path:
 
 def fetch_real_mom_snapshot(
     *,
-    pages_per_process: int = 25,
+    pages_per_process: int = 35,
+    pb_pages: int | None = None,
     page_size: int = 100,
     provider=None,
     save_cache: bool = True,
@@ -137,9 +169,11 @@ def fetch_real_mom_snapshot(
     seen: set[str] = set()
     records: list[dict[str, Any]] = []
     totals: dict[str, int] = {}
+    wb_limit = max(1, int(pages_per_process))
+    pb_limit = max(1, int(pb_pages if pb_pages is not None else max(pages_per_process, 55)))
 
-    for ptype, label in ((1, "WB"), (2, "PB")):
-        for page in range(1, max(1, int(pages_per_process)) + 1):
+    for ptype, label, max_p in ((1, "WB", wb_limit), (2, "PB", pb_limit)):
+        for page in range(1, max_p + 1):
             res = prov.list_pull_force(process_type=ptype, current=page, size=page_size)
             if not res.connected:
                 if page == 1 and not records:
@@ -209,15 +243,23 @@ def build_feature_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
     df["wire_um"] = df["wire_spec"].apply(parse_wire_diameter_um)
     df["wire_family"] = df["wire_spec"].apply(parse_wire_family)
 
-    # 统一设备标识：优先 machine_name，BS5KG 等场景回退 produce_desc
-    m_clean = df["machine_name"].fillna("").astype(str).str.strip()
+    # 统一设备标识：优先 machine_name，BS5KG 等场景归一化 produce_desc 主工位
     p_clean = df["produce_desc"].fillna("").astype(str).str.strip()
-    df["equip_id"] = np.where(m_clean != "", m_clean, np.where(p_clean != "", p_clean, "UNKNOWN"))
+    df["equip_id"] = [normalize_primary_equip(m, p) for m, p in zip(df["machine_name"], df["produce_desc"])]
     df["part_model_clean"] = df["part_model"].fillna("").astype(str).str.strip().replace("", "UNKNOWN")
     df["produce_desc_clean"] = p_clean.replace("", "UNKNOWN")
     df["wire_spec_clean"] = df["wire_spec"].fillna("").astype(str).str.strip().replace("", "NONE")
     df["oven_clean"] = df["oven_desc"].fillna("").astype(str).str.strip().replace("", "NONE")
+    df["wo_no_clean"] = df["wo_no"].fillna("").astype(str).str.strip().replace("", "NONE")
     df["check_item_clean"] = df["check_item"].fillna("").astype(str).str.strip()
+
+    # 解析物理封装尺寸与系列（使新/小样本料号也能按封装面积泛化）
+    geom = [parse_package_geometry(pm) for pm in df["part_model_clean"]]
+    df["prod_series"] = [g[0] for g in geom]
+    df["pkg_code"] = [g[1] for g in geom]
+    df["pkg_len_mm"] = [g[2] for g in geom]
+    df["pkg_wid_mm"] = [g[3] for g in geom]
+    df["pkg_area_mm2"] = [g[4] for g in geom]
 
     df = df.dropna(subset=["ts", "force_val", "f_min", "spec_low"]).copy()
     df = df[df["spec_low"] > 0].sort_values("ts").reset_index(drop=True)
@@ -236,6 +278,7 @@ def build_feature_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
     for grp_cols, prefix in (
         (["equip_id", "check_item_clean"], "eq"),
         (["part_model_clean", "check_item_clean"], "pm"),
+        (["wo_no_clean", "check_item_clean"], "wo"),
     ):
         g = df.groupby(grp_cols, sort=False)
         df[f"{prefix}_prev_force"] = g["force_val"].shift(1)
@@ -249,6 +292,14 @@ def build_feature_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
         df[f"{prefix}_r5_std"] = g["force_val"].transform(lambda s: s.shift(1).rolling(5, min_periods=2).std()).fillna(0.0)
         df[f"{prefix}_r5_margin"] = g["margin_ratio"].transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
         df[f"{prefix}_delta_force"] = df[f"{prefix}_prev_force"] - df[f"{prefix}_r10_force"]
+
+    # 机台因果 EWMA（对缓慢漂移最敏感）
+    df["eq_ewma_f_min"] = df.groupby(["equip_id", "check_item_clean"], sort=False)["f_min"].transform(
+        lambda s: s.shift(1).ewm(alpha=0.3, min_periods=1).mean()
+    )
+    df["eq_ewma_margin"] = df.groupby(["equip_id", "check_item_clean"], sort=False)["margin_ratio"].transform(
+        lambda s: s.shift(1).ewm(alpha=0.3, min_periods=1).mean()
+    )
 
     # 距离该机台上一卡检验的小时差
     prev_ts = df.groupby(["equip_id", "check_item_clean"], sort=False)["ts"].shift(1)

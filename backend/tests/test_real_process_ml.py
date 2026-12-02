@@ -14,7 +14,9 @@ from app.config import Settings
 from app.core.ml import process_ml, real_dataset
 from app.core.ml.real_dataset import (
     build_feature_frame,
+    normalize_primary_equip,
     parse_force_values,
+    parse_package_geometry,
     parse_spec_lower_limit,
     parse_wire_diameter_um,
     sanitize_record,
@@ -81,6 +83,52 @@ def test_physical_feature_parsers_and_sanitization():
     assert "barcode" not in clean
     assert clean["force"] == 10.5
 
+    # 封装几何尺寸解析与主工位归一化
+    series, pkg, length, width, area = parse_package_geometry("FM-DP7020WS-460W-S55-12(Y)")
+    assert series == "FM"
+    assert pkg == "7020"
+    assert length == pytest.approx(7.0)
+    assert width == pytest.approx(2.0)
+    assert area == pytest.approx(14.0)
+
+    s2, pkg2, l2, w2, a2 = parse_package_geometry("FM-4012WS-320W-11")
+    assert pkg2 == "4012"
+    assert l2 == pytest.approx(4.0)
+    assert w2 == pytest.approx(1.2)
+    assert a2 == pytest.approx(4.8)
+
+    s3, pkg3, l3, w3, a3 = parse_package_geometry("UNKNOWN")
+    assert pkg3 == "OTHER"
+    assert np.isnan(a3)
+
+    assert normalize_primary_equip("", "G20#,G13#,") == "G20#"
+    assert normalize_primary_equip("WB-08", "G20#,") == "WB-08"
+
+
+def test_shrunk_group_baseline_falls_back_to_package_code():
+    import pandas as pd
+
+    train_df = pd.DataFrame(
+        {
+            "part_model_clean": ["FM-4012WS-A"] * 10 + ["FM-7020WS-B"] * 10,
+            "spec_group": ["FM-4012WS-A|BS5KG|NONE"] * 10 + ["FM-7020WS-B|BS5KG|NONE"] * 10,
+            "pkg_code": ["4012"] * 10 + ["7020"] * 10,
+        }
+    )
+    y = np.array([300.0] * 10 + [1200.0] * 10)
+    base = process_ml.ShrunkGroupBaseline(prior_strength=2.0).fit(train_df, y)
+
+    unseen_df = pd.DataFrame(
+        {
+            "part_model_clean": ["FM-4012WS-NEW", "FM-7020WS-NEW"],
+            "spec_group": ["FM-4012WS-NEW|BS5KG|NONE", "FM-7020WS-NEW|BS5KG|NONE"],
+            "pkg_code": ["4012", "7020"],
+        }
+    )
+    preds = base.predict(unseen_df)
+    # 未见过的 7020 料号必须借用 7020 封装层基线，显著高于未见过的 4012 料号
+    assert preds[1] > preds[0] + 400.0
+
 
 def test_causal_features_have_no_future_leakage():
     recs = _make_realistic_records(30)
@@ -119,7 +167,12 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
         m = summary["models"][item]["metrics"]
         assert m["fmin_r2"] > 0.0
         assert 0.5 <= m["p15_coverage"] <= 1.0
+        assert m["fmin_mape_pct"] >= 0.0
+        assert 0.0 <= m["low_margin_accuracy_pct"] <= 100.0
+        assert 0.0 <= m["top20_hit_rate_pct"] <= 100.0
         assert len(summary["models"][item]["feature_importances"]) > 0
+    bs5_art = process_ml._load_artifact("BS5KG")
+    assert bs5_art is not None and bs5_art["use_log_target"] is True
 
     fc = process_ml.run_live_ml_forecast(records=recs, check_item="WP100g", top_k=10)
     assert fc["trained"] is True

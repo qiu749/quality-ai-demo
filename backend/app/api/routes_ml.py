@@ -27,7 +27,7 @@ router = APIRouter(tags=["ml"])
 
 class MLTrainRequest(BaseModel):
     refresh_snapshot: bool = True
-    pages_per_process: int = Field(default=25, ge=5, le=60)
+    pages_per_process: int = Field(default=35, ge=5, le=80)
 
 
 @router.get("/ml/status")

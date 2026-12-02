@@ -36,10 +36,12 @@ from app.core.ml.real_dataset import (
     load_cached_snapshot,
 )
 
-MODEL_VERSION = "real-process-ml-v1"
+MODEL_VERSION = "real-process-ml-v2"
 
 CAT_FEATURES = [
     "part_model_clean",
+    "prod_series",
+    "pkg_code",
     "equip_id",
     "produce_desc_clean",
     "wire_family",
@@ -50,6 +52,9 @@ CAT_FEATURES = [
 NUM_FEATURES = [
     "spec_low",
     "wire_um",
+    "pkg_len_mm",
+    "pkg_wid_mm",
+    "pkg_area_mm2",
     "f_n",
     "hour",
     "dow",
@@ -64,6 +69,8 @@ NUM_FEATURES = [
     "eq_r5_std",
     "eq_r5_margin",
     "eq_delta_force",
+    "eq_ewma_f_min",
+    "eq_ewma_margin",
     "eq_hours_since_prev",
     "pm_prev_force",
     "pm_prev_f_min",
@@ -71,10 +78,20 @@ NUM_FEATURES = [
     "pm_r5_f_min",
     "pm_r5_std",
     "pm_r5_margin",
+    "wo_prev_force",
+    "wo_prev_f_min",
+    "wo_r5_force",
+    "wo_r5_f_min",
+    "wo_r5_margin",
 ]
 
 FEATURE_LABELS_ZH = {
     "part_model_clean": "产品型号",
+    "prod_series": "产品系列",
+    "pkg_code": "封装尺寸编码",
+    "pkg_len_mm": "封装长度(mm)",
+    "pkg_wid_mm": "封装宽度(mm)",
+    "pkg_area_mm2": "封装面积(mm²)",
     "equip_id": "机台/工位",
     "produce_desc_clean": "工序机位描述",
     "wire_family": "线材系列",
@@ -96,6 +113,8 @@ FEATURE_LABELS_ZH = {
     "eq_r5_std": "本机台近5卡波动",
     "eq_r5_margin": "本机台近5卡裕量均值",
     "eq_delta_force": "本机台短期偏移量(上卡-近10卡)",
+    "eq_ewma_f_min": "本机台最弱点EWMA趋势",
+    "eq_ewma_margin": "本机台裕量EWMA趋势",
     "eq_hours_since_prev": "距本机台上卡间隔(小时)",
     "pm_prev_force": "同型号上卡均值力",
     "pm_prev_f_min": "同型号上卡最弱点",
@@ -103,6 +122,11 @@ FEATURE_LABELS_ZH = {
     "pm_r5_f_min": "同型号近5卡最弱点均值",
     "pm_r5_std": "同型号近5卡波动",
     "pm_r5_margin": "同型号近5卡裕量均值",
+    "wo_prev_force": "同工单上卡均值力",
+    "wo_prev_f_min": "同工单上卡最弱点",
+    "wo_r5_force": "同工单近5卡均力",
+    "wo_r5_f_min": "同工单近5卡最弱点均值",
+    "wo_r5_margin": "同工单近5卡裕量均值",
 }
 
 
@@ -121,26 +145,37 @@ def _summary_path() -> Path:
 
 
 class ShrunkGroupBaseline:
-    """经验贝叶斯收缩的 (型号, 线材) 强基线：小样本型号自动向全局均值收缩，避免过拟合。"""
+    """三层经验贝叶斯层次收缩基线：(型号+线材) -> 型号 -> 封装尺寸(pkg_code) -> 全局均值。
+    未见过的新料号自动回退到同封装尺寸均值，而非盲目回退到全局均值。
+    """
 
-    def __init__(self, prior_strength: float = 5.0) -> None:
+    def __init__(self, prior_strength: float = 4.0) -> None:
         self.prior_strength = float(prior_strength)
         self.global_mean: float = 0.0
-        self.group_means: dict[str, float] = {}
+        self.pkg_means: dict[str, float] = {}
         self.model_means: dict[str, float] = {}
+        self.group_means: dict[str, float] = {}
 
-    def fit(self, df: pd.DataFrame, target_col: str) -> "ShrunkGroupBaseline":
-        y = df[target_col].astype(float)
-        self.global_mean = float(y.mean()) if len(y) else 0.0
-        # 一级：按 part_model 收缩
-        for pm, grp in df.groupby("part_model_clean"):
-            vals = grp[target_col].astype(float)
+    def fit(self, df: pd.DataFrame, target_vals: np.ndarray) -> "ShrunkGroupBaseline":
+        s_y = pd.Series(np.asarray(target_vals, dtype=float), index=df.index)
+        self.global_mean = float(s_y.mean()) if len(s_y) else 0.0
+        # 1级：封装尺寸 pkg_code
+        if "pkg_code" in df.columns:
+            for pkg, idx in df.groupby("pkg_code").groups.items():
+                vals = s_y.loc[idx]
+                n = len(vals)
+                self.pkg_means[str(pkg)] = (float(vals.sum()) + self.prior_strength * self.global_mean) / (n + self.prior_strength)
+        # 2级：产品型号 part_model_clean -> 向封装尺寸收缩
+        for pm, idx in df.groupby("part_model_clean").groups.items():
+            vals = s_y.loc[idx]
+            pkg = str(df.loc[idx[0], "pkg_code"]) if "pkg_code" in df.columns else "OTHER"
+            prior = self.pkg_means.get(pkg, self.global_mean)
             n = len(vals)
-            self.model_means[str(pm)] = (float(vals.sum()) + self.prior_strength * self.global_mean) / (n + self.prior_strength)
-        # 二级：按 (part_model, wire_family) 收缩向一级均值
-        for sg, grp in df.groupby("spec_group"):
-            vals = grp[target_col].astype(float)
-            pm = str(grp["part_model_clean"].iloc[0])
+            self.model_means[str(pm)] = (float(vals.sum()) + self.prior_strength * prior) / (n + self.prior_strength)
+        # 3级：(型号+线材) spec_group -> 向产品型号收缩
+        for sg, idx in df.groupby("spec_group").groups.items():
+            vals = s_y.loc[idx]
+            pm = str(df.loc[idx[0], "part_model_clean"])
             prior = self.model_means.get(pm, self.global_mean)
             n = len(vals)
             self.group_means[str(sg)] = (float(vals.sum()) + self.prior_strength * prior) / (n + self.prior_strength)
@@ -150,11 +185,14 @@ class ShrunkGroupBaseline:
         out = np.empty(len(df), dtype=float)
         sgs = df["spec_group"].astype(str).tolist()
         pms = df["part_model_clean"].astype(str).tolist()
-        for i, (sg, pm) in enumerate(zip(sgs, pms)):
+        pkgs = df["pkg_code"].astype(str).tolist() if "pkg_code" in df.columns else ["OTHER"] * len(df)
+        for i, (sg, pm, pkg) in enumerate(zip(sgs, pms, pkgs)):
             if sg in self.group_means:
                 out[i] = self.group_means[sg]
             elif pm in self.model_means:
                 out[i] = self.model_means[pm]
+            elif pkg in self.pkg_means:
+                out[i] = self.pkg_means[pkg]
             else:
                 out[i] = self.global_mean
         return out
@@ -199,11 +237,21 @@ def _build_hgb(
 
 
 def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """为单个检验项训练并严格按时间验证：均值力值残差模型 + 最弱点残差模型 + P15保守下界分位数模型。"""
+    """为单个检验项训练并严格按时间验证：均值力值残差模型 + 最弱点残差模型 + Conformal P15 下界分位数模型。
+    对高动态跨度(200g~2000g)的 BS5KG 自动启用 log1p 空间建模，直接优化相对误差 MAPE。
+    """
     sub = sub.sort_values("ts").reset_index(drop=True)
     n_total = len(sub)
     if n_total < 80:
         raise ValueError(f"{check_item} 有效样本仅 {n_total} 条，不足最低训练门槛(80条)")
+
+    use_log = check_item == "BS5KG"
+
+    def _fwd(arr: np.ndarray) -> np.ndarray:
+        return np.log1p(np.maximum(arr, 0.0)) if use_log else arr
+
+    def _inv(arr: np.ndarray) -> np.ndarray:
+        return np.expm1(np.clip(arr, 0.0, 12.0)) if use_log else arr
 
     split_idx = int(n_total * 0.8)
     train_df = sub.iloc[:split_idx].copy()
@@ -211,42 +259,68 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
     cat_cols, num_cols = _active_features(train_df)
     feat_cols = cat_cols + num_cols
 
-    # 1) 内部时间验证切分（仅在 train_df 内部，绝不窥视未来 test_df）：
-    #    用于挑选最优残差融合权重 alpha（防止高噪样本过拟合）与 P15 Conformal 校准偏移量 delta
+    # 1) 内部时间验证切分（仅在 train_df 内部，绝不窥视未来 test_df）
     val_cut = int(len(train_df) * 0.78)
     itr_df, iva_df = train_df.iloc[:val_cut], train_df.iloc[val_cut:]
 
-    def _fit_alpha_and_delta(target_col: str) -> tuple[float, float]:
-        ib = ShrunkGroupBaseline(prior_strength=5.0).fit(itr_df, target_col)
+    margin_thresh = float(np.percentile(train_df["margin_ratio"].to_numpy(dtype=float), 20))
+
+    def _fit_alpha_and_delta(target_col: str) -> tuple[float, float, float]:
+        y_itr_t = _fwd(itr_df[target_col].to_numpy(dtype=float))
+        y_iva_raw = iva_df[target_col].to_numpy(dtype=float)
+        y_iva_t = _fwd(y_iva_raw)
+        ib = ShrunkGroupBaseline(prior_strength=4.0).fit(itr_df, y_itr_t)
         itr_b = ib.predict(itr_df)
         iva_b = ib.predict(iva_df)
         im = _build_hgb(cat_cols, num_cols, loss="squared_error")
-        im.fit(itr_df[feat_cols], itr_df[target_col].to_numpy() - itr_b)
+        im.fit(itr_df[feat_cols], y_itr_t - itr_b)
         iva_r = im.predict(iva_df[feat_cols])
-        y_va = iva_df[target_col].to_numpy()
-        best_a, best_mae = 0.0, float(mean_absolute_error(y_va, iva_b))
+        # 在原始物理量纲上按 MAE 挑最优残差权重
+        best_a, best_loss = 0.0, float(mean_absolute_error(y_iva_raw, _inv(iva_b)))
         for a in (0.2, 0.4, 0.6, 0.8, 1.0):
-            mae = float(mean_absolute_error(y_va, iva_b + a * iva_r))
-            if mae < best_mae:
-                best_mae = mae
+            loss_val = float(mean_absolute_error(y_iva_raw, _inv(iva_b + a * iva_r)))
+            if loss_val < best_loss:
+                best_loss = loss_val
                 best_a = a
-        # Conformal P15 校准（仅在 f_min 上计算）
         delta_p15 = 0.0
+        alert_cutoff_p15 = margin_thresh
         if target_col == "f_min":
             iq = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15)
-            iq.fit(itr_df[feat_cols], itr_df[target_col].to_numpy() - itr_b)
-            iva_q = iva_b + iq.predict(iva_df[feat_cols])
-            # 期望 85% 实际值 >= iva_q + delta -> 取 (y_va - iva_q) 的 15% 分位作为校准修正量
-            diffs = y_va - iva_q
+            iq.fit(itr_df[feat_cols], y_itr_t - itr_b)
+            iva_q_t = iva_b + iq.predict(iva_df[feat_cols])
+            diffs = y_iva_t - iva_q_t
             delta_p15 = float(np.percentile(diffs, 15))
-        return best_a, delta_p15
+            # 仅在内部验证集上校准 P15 低裕量报警门限（零未来测试集泄漏）
+            iva_p50 = _inv(iva_b + best_a * iva_r)
+            iva_p15 = np.minimum(iva_p50, _inv(iva_q_t + delta_p15))
+            iva_spec = iva_df["spec_low"].to_numpy(dtype=float)
+            iva_pm15 = (iva_p15 - iva_spec) / np.maximum(iva_spec, 1.0)
+            iva_true = (iva_df["margin_ratio"].to_numpy(dtype=float) <= margin_thresh).astype(int)
+            alert_cutoff_p15 = float(np.percentile(iva_pm15, 22))
+            if iva_true.sum() >= 3 and (1 - iva_true).sum() >= 3:
+                best_f1 = -1.0
+                for q in range(10, 42, 2):
+                    cand = float(np.percentile(iva_pm15, q))
+                    pred_b = (iva_pm15 <= cand).astype(int)
+                    tp_v = int(np.sum((iva_true == 1) & (pred_b == 1)))
+                    fp_v = int(np.sum((iva_true == 0) & (pred_b == 1)))
+                    fn_v = int(np.sum((iva_true == 1) & (pred_b == 0)))
+                    denom = 2 * tp_v + fp_v + fn_v
+                    f1_v = (2.0 * tp_v / denom) if denom > 0 else 0.0
+                    if f1_v > best_f1:
+                        best_f1 = f1_v
+                        alert_cutoff_p15 = cand
+        return best_a, delta_p15, alert_cutoff_p15
 
-    alpha_force, _ = _fit_alpha_and_delta("force_val")
-    alpha_fmin, conformal_p15_delta = _fit_alpha_and_delta("f_min")
+    alpha_force, _, _ = _fit_alpha_and_delta("force_val")
+    alpha_fmin, conformal_p15_delta, alert_cutoff_p15 = _fit_alpha_and_delta("f_min")
 
     # 2) 在全部 train_df 上训练基线与残差模型，并在未来 test_df 上无偏评估
-    base_force = ShrunkGroupBaseline(prior_strength=5.0).fit(train_df, "force_val")
-    base_fmin = ShrunkGroupBaseline(prior_strength=5.0).fit(train_df, "f_min")
+    y_tr_force_t = _fwd(train_df["force_val"].to_numpy(dtype=float))
+    y_tr_fmin_t = _fwd(train_df["f_min"].to_numpy(dtype=float))
+
+    base_force = ShrunkGroupBaseline(prior_strength=4.0).fit(train_df, y_tr_force_t)
+    base_fmin = ShrunkGroupBaseline(prior_strength=4.0).fit(train_df, y_tr_fmin_t)
 
     tr_base_force = base_force.predict(train_df)
     te_base_force = base_force.predict(test_df)
@@ -254,46 +328,63 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
     te_base_fmin = base_fmin.predict(test_df)
 
     reg_force = _build_hgb(cat_cols, num_cols, loss="squared_error")
-    reg_force.fit(train_df[feat_cols], train_df["force_val"].to_numpy() - tr_base_force)
-    pred_force_te = te_base_force + alpha_force * reg_force.predict(test_df[feat_cols])
+    reg_force.fit(train_df[feat_cols], y_tr_force_t - tr_base_force)
+    pred_force_te = _inv(te_base_force + alpha_force * reg_force.predict(test_df[feat_cols]))
+    base_force_te_raw = _inv(te_base_force)
 
     reg_fmin = _build_hgb(cat_cols, num_cols, loss="squared_error")
-    reg_fmin.fit(train_df[feat_cols], train_df["f_min"].to_numpy() - tr_base_fmin)
-    pred_fmin_te = te_base_fmin + alpha_fmin * reg_fmin.predict(test_df[feat_cols])
+    reg_fmin.fit(train_df[feat_cols], y_tr_fmin_t - tr_base_fmin)
+    pred_fmin_te = _inv(te_base_fmin + alpha_fmin * reg_fmin.predict(test_df[feat_cols]))
+    base_fmin_te_raw = _inv(te_base_fmin)
 
-    # Conformal 校准的 P15 保守下界分位数模型（目标：未来留出集覆盖率贴近 85%）
     reg_fmin_p15 = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15)
-    reg_fmin_p15.fit(train_df[feat_cols], train_df["f_min"].to_numpy() - tr_base_fmin)
+    reg_fmin_p15.fit(train_df[feat_cols], y_tr_fmin_t - tr_base_fmin)
     pred_fmin_p15_te = np.minimum(
         pred_fmin_te,
-        te_base_fmin + reg_fmin_p15.predict(test_df[feat_cols]) + conformal_p15_delta,
+        _inv(te_base_fmin + reg_fmin_p15.predict(test_df[feat_cols]) + conformal_p15_delta),
     )
 
-    # 3) 严格未来留出集评估 + 与同型号强基线对比
-    y_force_te = test_df["force_val"].to_numpy()
-    y_fmin_te = test_df["f_min"].to_numpy()
-    spec_te = test_df["spec_low"].to_numpy()
+    # 3) 严格未来留出集评估 + 直观工厂级准确率指标
+    y_force_te = test_df["force_val"].to_numpy(dtype=float)
+    y_fmin_te = test_df["f_min"].to_numpy(dtype=float)
+    spec_te = test_df["spec_low"].to_numpy(dtype=float)
 
     force_r2 = float(r2_score(y_force_te, pred_force_te))
     force_mae = float(mean_absolute_error(y_force_te, pred_force_te))
-    base_force_r2 = float(r2_score(y_force_te, te_base_force))
-    base_force_mae = float(mean_absolute_error(y_force_te, te_base_force))
+    base_force_r2 = float(r2_score(y_force_te, base_force_te_raw))
+    base_force_mae = float(mean_absolute_error(y_force_te, base_force_te_raw))
 
     fmin_r2 = float(r2_score(y_fmin_te, pred_fmin_te))
     fmin_mae = float(mean_absolute_error(y_fmin_te, pred_fmin_te))
-    base_fmin_r2 = float(r2_score(y_fmin_te, te_base_fmin))
-    base_fmin_mae = float(mean_absolute_error(y_fmin_te, te_base_fmin))
+    base_fmin_r2 = float(r2_score(y_fmin_te, base_fmin_te_raw))
+    base_fmin_mae = float(mean_absolute_error(y_fmin_te, base_fmin_te_raw))
+
+    rel_err = np.abs(y_fmin_te - pred_fmin_te) / np.maximum(y_fmin_te, 1e-6)
+    fmin_mape_pct = round(float(np.mean(rel_err) * 100.0), 1)
+    fmin_within_15_pct = round(float(np.mean(rel_err <= 0.15) * 100.0), 1)
 
     p15_coverage = float(np.mean(y_fmin_te >= pred_fmin_p15_te))
+    pred_margin_p50_te = (pred_fmin_te - spec_te) / np.maximum(spec_te, 1.0)
     pred_margin_p15_te = (pred_fmin_p15_te - spec_te) / np.maximum(spec_te, 1.0)
-    actual_margin_te = test_df["margin_ratio"].to_numpy()
-    margin_thresh = float(np.percentile(train_df["margin_ratio"].to_numpy(), 20))
+    actual_margin_te = test_df["margin_ratio"].to_numpy(dtype=float)
     y_low_bin = (actual_margin_te <= margin_thresh).astype(int)
+    # 统一采用 Conformal P15 保守裕量 + 验证集校准门限作为预警分类器
+    y_pred_bin = (pred_margin_p15_te <= alert_cutoff_p15).astype(int)
+
     low_margin_auc: float | None = None
+    low_margin_acc_pct = round(float(np.mean(y_low_bin == y_pred_bin) * 100.0), 1)
+    tp = int(np.sum((y_low_bin == 1) & (y_pred_bin == 1)))
+    fp = int(np.sum((y_low_bin == 0) & (y_pred_bin == 1)))
+    fn = int(np.sum((y_low_bin == 1) & (y_pred_bin == 0)))
+    low_margin_prec_pct = round((tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0, 1)
+    low_margin_rec_pct = round((tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0, 1)
+    k20 = max(1, int(len(y_low_bin) * 0.2))
+    top20_hit_pct = round(float(y_low_bin[np.argsort(pred_margin_p15_te)[:k20]].mean() * 100.0), 1)
+
     if y_low_bin.sum() >= 3 and (1 - y_low_bin).sum() >= 3:
         low_margin_auc = round(float(roc_auc_score(y_low_bin, -pred_margin_p15_te)), 4)
 
-    # 4) 3 折 TimeSeriesSplit 稳健性交叉验证（均值力值）
+    # 4) 3 折 TimeSeriesSplit 稳健性交叉验证
     tscv = TimeSeriesSplit(n_splits=3)
     cv_r2s: list[float] = []
     cv_maes: list[float] = []
@@ -301,18 +392,19 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
         if len(tr_i) < 40 or len(va_i) < 15:
             continue
         f_tr, f_va = sub.iloc[tr_i], sub.iloc[va_i]
-        fb = ShrunkGroupBaseline(prior_strength=5.0).fit(f_tr, "force_val")
+        fy_t = _fwd(f_tr["force_val"].to_numpy(dtype=float))
+        fb = ShrunkGroupBaseline(prior_strength=4.0).fit(f_tr, fy_t)
         fm = _build_hgb(cat_cols, num_cols, loss="squared_error")
-        fm.fit(f_tr[feat_cols], f_tr["force_val"].to_numpy() - fb.predict(f_tr))
-        fp = fb.predict(f_va) + fm.predict(f_va[feat_cols])
-        cv_r2s.append(float(r2_score(f_va["force_val"], fp)))
-        cv_maes.append(float(mean_absolute_error(f_va["force_val"], fp)))
+        fm.fit(f_tr[feat_cols], fy_t - fb.predict(f_tr))
+        fp_pred = _inv(fb.predict(f_va) + alpha_force * fm.predict(f_va[feat_cols]))
+        cv_r2s.append(float(r2_score(f_va["force_val"], fp_pred)))
+        cv_maes.append(float(mean_absolute_error(f_va["force_val"], fp_pred)))
 
-    # 5) 未来留出集上的 Permutation Importance（真实反映哪些特征推动预测）
+    # 5) 未来留出集上的 Permutation Importance
     perm = permutation_importance(
-        reg_force,
+        reg_fmin,
         test_df[feat_cols],
-        y_force_te - te_base_force,
+        _fwd(y_fmin_te) - te_base_fmin,
         n_repeats=5,
         random_state=42,
         scoring="neg_mean_absolute_error",
@@ -327,32 +419,34 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
             }
         )
 
-    # 6) 使用全量历史样本重训最终上线权重（指标仍严格报告上面的未来留出集成绩，绝不虚标）
-    full_base_force = ShrunkGroupBaseline(prior_strength=5.0).fit(sub, "force_val")
-    full_base_fmin = ShrunkGroupBaseline(prior_strength=5.0).fit(sub, "f_min")
+    # 6) 使用全量历史样本重训最终上线权重
+    y_all_force_t = _fwd(sub["force_val"].to_numpy(dtype=float))
+    y_all_fmin_t = _fwd(sub["f_min"].to_numpy(dtype=float))
+    full_base_force = ShrunkGroupBaseline(prior_strength=4.0).fit(sub, y_all_force_t)
+    full_base_fmin = ShrunkGroupBaseline(prior_strength=4.0).fit(sub, y_all_fmin_t)
     full_reg_force = _build_hgb(cat_cols, num_cols, loss="squared_error").fit(
-        sub[feat_cols], sub["force_val"].to_numpy() - full_base_force.predict(sub)
+        sub[feat_cols], y_all_force_t - full_base_force.predict(sub)
     )
     full_reg_fmin = _build_hgb(cat_cols, num_cols, loss="squared_error").fit(
-        sub[feat_cols], sub["f_min"].to_numpy() - full_base_fmin.predict(sub)
+        sub[feat_cols], y_all_fmin_t - full_base_fmin.predict(sub)
     )
     full_reg_p15 = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15).fit(
-        sub[feat_cols], sub["f_min"].to_numpy() - full_base_fmin.predict(sub)
+        sub[feat_cols], y_all_fmin_t - full_base_fmin.predict(sub)
     )
 
-    # 诚实可用性定性
     force_gain = round((base_force_mae - force_mae) / max(base_force_mae, 1e-6) * 100.0, 1)
     fmin_gain = round((base_fmin_mae - fmin_mae) / max(base_fmin_mae, 1e-6) * 100.0, 1)
-    if force_r2 >= 0.65 and (low_margin_auc or 0.0) >= 0.80:
-        verdict = "可投入辅助预警（力值预测与低裕量识别均显著优于同型号基线）"
-    elif force_r2 >= 0.65:
-        verdict = "力值回归有效，但贴线裕量随机噪声偏高，建议结合无监督机台漂移监控联合使用"
+    if (low_margin_auc or 0.0) >= 0.85 and low_margin_acc_pct >= 85.0:
+        verdict = f"可直接用于辅助巡检预警（低裕量准确率 {low_margin_acc_pct}%，Top20% 抓中率 {top20_hit_pct}%，误差 {fmin_mape_pct}%）"
+    elif fmin_r2 >= 0.45 and low_margin_acc_pct >= 80.0:
+        verdict = f"预警准确率较高（{low_margin_acc_pct}%，查准率 {low_margin_prec_pct}%），适合与无监督机台漂移联合使用"
     else:
-        verdict = "样本波动较大，建议仅作参考并主用 EWMA/CUSUM 漂移监控"
+        verdict = f"力值本身误差 {fmin_mape_pct}%，但贴线细微波动偏随机（预警准确率 {low_margin_acc_pct}%），主靠 CUSUM 漂移抓退化机台"
 
     report = {
         "check_item": check_item,
         "label": CHECK_ITEM_LABELS.get(check_item, check_item),
+        "use_log_target": use_log,
         "n_total": n_total,
         "n_train": len(train_df),
         "n_test_future": len(test_df),
@@ -366,23 +460,30 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
             "force_mae_gain_pct": force_gain,
             "fmin_r2": round(fmin_r2, 4),
             "fmin_mae": round(fmin_mae, 3),
+            "fmin_mape_pct": fmin_mape_pct,
+            "fmin_within_15_pct": fmin_within_15_pct,
             "baseline_fmin_r2": round(base_fmin_r2, 4),
             "baseline_fmin_mae": round(base_fmin_mae, 3),
             "fmin_mae_gain_pct": fmin_gain,
             "p15_coverage": round(p15_coverage, 4),
             "low_margin_threshold_pct": round(margin_thresh * 100.0, 1),
             "low_margin_auc": low_margin_auc,
+            "low_margin_accuracy_pct": low_margin_acc_pct,
+            "low_margin_precision_pct": low_margin_prec_pct,
+            "low_margin_recall_pct": low_margin_rec_pct,
+            "top20_hit_rate_pct": top20_hit_pct,
             "tscv_mean_r2": round(float(np.mean(cv_r2s)), 4) if cv_r2s else None,
             "tscv_mean_mae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
         },
         "feature_importances": importances,
         "verdict": verdict,
-        "limitation": "当前无焊线/固晶机台实时工艺参数数采，预测依赖型号/线材物理规格与机台历史因果滚动特征，输出为过程风险辅助参考而非工艺设定值因果推导。",
+        "limitation": "当前无焊线/固晶机台实时工艺参数数采，预测依赖型号封装尺寸/线径物理规格、同工单因果滞后与机台历史滚动特征，输出为过程风险辅助参考而非工艺设定值因果推导。",
     }
 
     artifact = {
         "version": MODEL_VERSION,
         "check_item": check_item,
+        "use_log_target": use_log,
         "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cat_cols": cat_cols,
         "num_cols": num_cols,
@@ -405,7 +506,7 @@ def train_real_process_models(
     *,
     records: list[dict[str, Any]] | None = None,
     refresh_snapshot: bool = True,
-    pages_per_process: int = 25,
+    pages_per_process: int = 35,
     provider=None,
 ) -> dict[str, Any]:
     """拉取/读取真实 MOM 样本，为 WP100g / BS250G / BS5KG 各自独立训练、验证并保存模型包。"""
@@ -628,6 +729,19 @@ def run_live_ml_forecast(
                 next_df["eq_r5_std"] = float(tail5["force_val"].std(ddof=1)) if len(tail5) > 1 else 0.0
                 next_df["eq_r5_margin"] = float(tail5["margin_ratio"].mean())
                 next_df["eq_delta_force"] = latest_force - float(tail10["force_val"].mean())
+                next_df["eq_ewma_f_min"] = float(grp["f_min"].ewm(alpha=0.3, min_periods=1).mean().iloc[-1])
+                next_df["eq_ewma_margin"] = float(grp["margin_ratio"].ewm(alpha=0.3, min_periods=1).mean().iloc[-1])
+                # 同步推进同工单滞后特征
+                wo_id = str(latest_row.get("wo_no_clean") or "NONE")
+                if wo_id != "NONE":
+                    wo_grp = sub[sub["wo_no_clean"] == wo_id].tail(5)
+                    if not wo_grp.empty:
+                        next_df["wo_prev_force"] = float(wo_grp["force_val"].iloc[-1])
+                        next_df["wo_prev_f_min"] = float(wo_grp["f_min"].iloc[-1])
+                        next_df["wo_prev_margin"] = float(wo_grp["margin_ratio"].iloc[-1])
+                        next_df["wo_r5_force"] = float(wo_grp["force_val"].mean())
+                        next_df["wo_r5_f_min"] = float(wo_grp["f_min"].mean())
+                        next_df["wo_r5_margin"] = float(wo_grp["margin_ratio"].mean())
                 for c in fcols:
                     if c not in next_df.columns:
                         next_df[c] = np.nan
@@ -637,12 +751,17 @@ def run_live_ml_forecast(
                 a_f = float(artifact.get("alpha_force", 1.0))
                 a_m = float(artifact.get("alpha_fmin", 1.0))
                 d_p15 = float(artifact.get("conformal_p15_delta", 0.0))
-                pred_force = round(b_f + a_f * float(artifact["reg_force"].predict(next_df[fcols])[0]), 2)
-                pred_fmin = round(b_m + a_m * float(artifact["reg_fmin"].predict(next_df[fcols])[0]), 2)
-                pred_fmin_p15 = round(
-                    min(pred_fmin, b_m + float(artifact["reg_fmin_p15"].predict(next_df[fcols])[0]) + d_p15),
-                    2,
-                )
+                use_log_inf = bool(artifact.get("use_log_target"))
+                raw_f = b_f + a_f * float(artifact["reg_force"].predict(next_df[fcols])[0])
+                raw_m = b_m + a_m * float(artifact["reg_fmin"].predict(next_df[fcols])[0])
+                raw_q = b_m + float(artifact["reg_fmin_p15"].predict(next_df[fcols])[0]) + d_p15
+                if use_log_inf:
+                    raw_f = float(np.expm1(np.clip(raw_f, 0.0, 12.0)))
+                    raw_m = float(np.expm1(np.clip(raw_m, 0.0, 12.0)))
+                    raw_q = float(np.expm1(np.clip(raw_q, 0.0, 12.0)))
+                pred_force = round(raw_f, 2)
+                pred_fmin = round(raw_m, 2)
+                pred_fmin_p15 = round(min(pred_fmin, raw_q), 2)
                 model_used = True
 
             pred_p15_margin_pct = round(((pred_fmin_p15 - spec_low) / max(spec_low, 1.0)) * 100.0, 1)
