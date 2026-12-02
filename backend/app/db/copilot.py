@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS agent_skills (
     content_md TEXT NOT NULL,
     body TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
+    scripts_authorized INTEGER NOT NULL DEFAULT 0,
+    authorized_scripts_json TEXT,
     use_count INTEGER NOT NULL DEFAULT 0,
     last_used_at TEXT,
     created_at TEXT NOT NULL,
@@ -185,6 +187,10 @@ _CONV_MIGRATIONS = [
     ("summary_upto_message_id", "TEXT"),
     ("summary_updated_at", "TEXT"),
 ]
+_SKILL_MIGRATIONS = [
+    ("scripts_authorized", "INTEGER NOT NULL DEFAULT 0"),
+    ("authorized_scripts_json", "TEXT"),
+]
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -203,6 +209,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _add_missing_columns(conn, "scheduled_task_runs", _RUN_MIGRATIONS)
     _add_missing_columns(conn, "risk_events", _RISK_MIGRATIONS)
     _add_missing_columns(conn, "conversations", _CONV_MIGRATIONS)
+    _add_missing_columns(conn, "agent_skills", _SKILL_MIGRATIONS)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_client_req ON conversations(client_request_id)")
 
 
@@ -1590,6 +1597,7 @@ SKILL_SOURCE_LABELS = {
 def _public_skill(row: dict[str, Any], *, include_content: bool = True) -> dict[str, Any]:
     item = dict(row)
     item["enabled"] = bool(item.get("enabled", 1))
+    item["scripts_authorized"] = bool(item.get("scripts_authorized", 0))
     item["deletable"] = item.get("source") != "builtin"
     item["source_label"] = SKILL_SOURCE_LABELS.get(str(item.get("source") or ""), "自建技能")
     item["scenario_label"] = MEMORY_SCENARIO_LABELS.get(str(item.get("scenario") or ""), "通用")
@@ -1601,6 +1609,10 @@ def _public_skill(row: dict[str, Any], *, include_content: bool = True) -> dict[
         item["recommended_tools"] = json.loads(item.pop("recommended_tools_json", None) or "[]")
     except Exception:
         item["recommended_tools"] = []
+    try:
+        item["authorized_scripts"] = json.loads(item.pop("authorized_scripts_json", None) or "[]")
+    except Exception:
+        item["authorized_scripts"] = []
     if not include_content:
         item.pop("content_md", None)
         item.pop("body", None)
@@ -1622,6 +1634,8 @@ def upsert_skill(
     content_md: str,
     body: str,
     enabled: bool = True,
+    scripts_authorized: bool = False,
+    authorized_scripts: list[str] | None = None,
     preserve_state_if_exists: bool = False,
 ) -> dict[str, Any]:
     now = _now()
@@ -1629,17 +1643,21 @@ def upsert_skill(
     src = source if source in SKILL_SOURCE_LABELS else "created"
     trig_json = json.dumps(list(triggers or []), ensure_ascii=False)
     tools_json = json.dumps(list(recommended_tools or []), ensure_ascii=False)
+    scripts_json = json.dumps(list(authorized_scripts or []), ensure_ascii=False)
     conn = connect()
     try:
         _ensure(conn)
         existing = conn.execute("SELECT * FROM agent_skills WHERE name = ?", (name,)).fetchone()
         if existing:
             keep_enabled = int(existing["enabled"]) if preserve_state_if_exists else (1 if enabled else 0)
+            keep_scripts_auth = int(existing["scripts_authorized"] or 0) if preserve_state_if_exists else (1 if scripts_authorized else 0)
+            keep_scripts_json = existing["authorized_scripts_json"] if preserve_state_if_exists else scripts_json
             conn.execute(
                 """UPDATE agent_skills
                    SET title = ?, description = ?, scenario = ?, triggers_json = ?,
                        recommended_tools_json = ?, version = ?, source = ?, source_ref = ?,
-                       file_path = ?, content_md = ?, body = ?, enabled = ?, updated_at = ?
+                       file_path = ?, content_md = ?, body = ?, enabled = ?,
+                       scripts_authorized = ?, authorized_scripts_json = ?, updated_at = ?
                    WHERE name = ?""",
                 (
                     title.strip()[:80],
@@ -1654,6 +1672,8 @@ def upsert_skill(
                     content_md,
                     body,
                     keep_enabled,
+                    keep_scripts_auth,
+                    keep_scripts_json,
                     now,
                     name,
                 ),
@@ -1663,8 +1683,9 @@ def upsert_skill(
                 """INSERT INTO agent_skills(
                        name, title, description, scenario, triggers_json, recommended_tools_json,
                        version, source, source_ref, file_path, content_md, body, enabled,
+                       scripts_authorized, authorized_scripts_json,
                        use_count, last_used_at, created_at, updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?)""",
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?)""",
                 (
                     name,
                     title.strip()[:80],
@@ -1679,6 +1700,8 @@ def upsert_skill(
                     content_md,
                     body,
                     1 if enabled else 0,
+                    1 if scripts_authorized else 0,
+                    scripts_json,
                     now,
                     now,
                 ),
@@ -1754,6 +1777,8 @@ def update_skill_fields(name: str, payload: dict[str, Any]) -> dict[str, Any] | 
         "content_md",
         "body",
         "enabled",
+        "scripts_authorized",
+        "authorized_scripts",
     }
     values: dict[str, Any] = {}
     for k in allowed:
@@ -1764,8 +1789,10 @@ def update_skill_fields(name: str, payload: dict[str, Any]) -> dict[str, Any] | 
             values["triggers_json"] = json.dumps(list(v or []), ensure_ascii=False)
         elif k == "recommended_tools":
             values["recommended_tools_json"] = json.dumps(list(v or []), ensure_ascii=False)
-        elif k == "enabled":
-            values["enabled"] = 1 if v else 0
+        elif k == "authorized_scripts":
+            values["authorized_scripts_json"] = json.dumps(list(v or []), ensure_ascii=False)
+        elif k in {"enabled", "scripts_authorized"}:
+            values[k] = 1 if v else 0
         elif k == "scenario":
             if v in MEMORY_SCENARIO_LABELS:
                 values["scenario"] = v

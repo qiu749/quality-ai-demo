@@ -164,6 +164,7 @@ export const TOOL_LABELS: Record<string, string> = {
   analyze_measurement_process: '测量值过程分析',
   ask_user_clarification: '人工澄清确认',
   propose_scheduled_patrol: '审批创建巡检任务',
+  run_skill_script: '审批执行技能脚本',
   save_memory: '写入长期记忆',
   search_historical_risks: '查询历史风险台账',
   load_skill: '加载分析技能 SOP',
@@ -367,11 +368,17 @@ export async function previewSkillUpload(file: File) {
   return data
 }
 
-export async function installSkillUpload(file: File, overwrite = false) {
+export async function installSkillUpload(file: File, overwrite = false, allowScripts = false) {
   const form = new FormData()
   form.append('file', file)
   form.append('overwrite', String(overwrite))
+  form.append('allow_scripts', String(allowScripts))
   const { data } = await api.post<Envelope<any>>('/skills/install/upload', form)
+  return data
+}
+
+export async function revokeSkillScripts(name: string) {
+  const { data } = await api.post<Envelope<any>>(`/skills/${encodeURIComponent(name)}/revoke-scripts`)
   return data
 }
 

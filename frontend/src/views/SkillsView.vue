@@ -11,6 +11,7 @@ import {
   previewSkillMarkdown,
   previewSkillUpload,
   previewSkillUrl,
+  revokeSkillScripts,
   TOOL_LABELS,
   updateSkill,
 } from '../api/client'
@@ -77,6 +78,7 @@ const fileInputRef = ref<HTMLInputElement | null>(null)
 const installUrl = ref('')
 const pasteMd = ref('')
 const installOverwrite = ref(false)
+const installAllowScripts = ref(false)
 const previewLoading = ref(false)
 const installSubmitting = ref(false)
 const installError = ref('')
@@ -260,6 +262,7 @@ function openInstall() {
   installUrl.value = ''
   pasteMd.value = ''
   installOverwrite.value = false
+  installAllowScripts.value = false
   installError.value = ''
   previewData.value = null
   installOpen.value = true
@@ -268,6 +271,7 @@ function openInstall() {
 function onTabChange() {
   installError.value = ''
   previewData.value = null
+  installAllowScripts.value = false
 }
 
 async function onPickFile(ev: Event) {
@@ -275,6 +279,7 @@ async function onPickFile(ev: Event) {
   const f = input.files?.[0] || null
   uploadFile.value = f
   previewData.value = null
+  installAllowScripts.value = false
   installError.value = ''
   if (!f) return
   previewLoading.value = true
@@ -285,6 +290,15 @@ async function onPickFile(ev: Event) {
     installError.value = e?.response?.data?.message || e?.message || '解析上传文件失败'
   } finally {
     previewLoading.value = false
+  }
+}
+
+async function handleRevokeScripts(row: any) {
+  try {
+    await revokeSkillScripts(row.name)
+    await load()
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '撤销脚本授权失败'
   }
 }
 
@@ -327,7 +341,7 @@ async function confirmInstall() {
         installError.value = '请先选择 .md 或 .zip 文件'
         return
       }
-      await installSkillUpload(uploadFile.value, installOverwrite.value)
+      await installSkillUpload(uploadFile.value, installOverwrite.value, installAllowScripts.value)
     } else if (installTab.value === 'url') {
       await installSkillUrl(installUrl.value.trim(), installOverwrite.value)
     } else {
@@ -387,9 +401,16 @@ onMounted(load)
       <el-table-column label="技能名称" min-width="240">
         <template #default="{ row }">
           <div class="skill-name-cell">
-            <button class="text-action" style="text-align:left" type="button" @click.stop="openEdit(row, false)">
-              {{ row.title }}
-            </button>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button class="text-action" style="text-align:left" type="button" @click.stop="openEdit(row, false)">
+                {{ row.title }}
+              </button>
+              <StatusBadge
+                v-if="row.scripts_authorized && row.authorized_scripts?.length"
+                status="warn"
+                :label="`含 ${row.authorized_scripts.length} 个授权脚本`"
+              />
+            </div>
             <code class="skill-slug">{{ row.name }}</code>
             <p class="skill-desc">{{ row.description }}</p>
           </div>
@@ -418,6 +439,12 @@ onMounted(load)
           <el-button v-if="row.source === 'builtin'" link type="primary" @click.stop="openEdit(row, true)">复制改造</el-button>
           <el-button link type="info" @click.stop="toggleEnabled(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
           <el-button link type="info" @click.stop="exportSkill(row)">导出</el-button>
+          <el-button
+            v-if="row.scripts_authorized"
+            link
+            type="warning"
+            @click.stop="handleRevokeScripts(row)"
+          >撤销脚本授权</el-button>
           <el-button v-if="row.deletable" link type="danger" @click.stop="confirmName = row.name">删除</el-button>
         </template>
       </el-table-column>
@@ -510,7 +537,7 @@ onMounted(load)
     <el-dialog v-model="installOpen" title="安装技能（兼容标准 SKILL.md / ZIP）" width="640px">
       <el-tabs v-model="installTab" @tab-change="onTabChange">
         <el-tab-pane label="上传 .md / .zip" name="upload">
-          <p class="install-hint">支持标准 `SKILL.md` 文件或包含 `SKILL.md`（及可选 `references/`）的 `.zip` 技能包（≤ 2MB）。为确保内网安全，压缩包内的脚本文件将被自动忽略。</p>
+          <p class="install-hint">支持标准 `SKILL.md` 文件或包含 `SKILL.md`（及可选 `references/`、`scripts/`）的 `.zip` 技能包（≤ 2MB）。如压缩包含脚本文件，默认安全忽略；您也可在下方审阅脚本源码后选择显式授权保留（运行时仍需逐次人工审批）。</p>
           <input ref="fileInputRef" type="file" accept=".md,.markdown,.zip" @change="onPickFile" />
         </el-tab-pane>
 
@@ -551,7 +578,27 @@ onMounted(load)
         <p v-if="previewData.reference_files?.length" class="preview-meta">
           随包参考文档：{{ previewData.reference_files.join('、') }}
         </p>
-        <div v-for="(w, idx) in (previewData.warnings || [])" :key="idx" class="preview-warn">{{ w }}</div>
+
+        <div v-if="previewData.script_files?.length" class="script-auth-box" data-qa="skill-script-auth">
+          <div class="script-auth-head">
+            <strong>检测到 {{ previewData.script_files.length }} 个脚本文件（需授权确认）</strong>
+            <span>默认安全策略将忽略脚本，仅安装 SOP 指令；若确认来源可信，请审阅源码后勾选授权。</span>
+          </div>
+          <details v-for="sf in previewData.script_files" :key="sf.path" class="script-item">
+            <summary>
+              <code>{{ sf.path }}</code>
+              <span class="script-size">({{ sf.size }} B)</span>
+            </summary>
+            <pre class="script-code">{{ sf.preview }}</pre>
+          </details>
+          <el-checkbox v-model="installAllowScripts" data-qa="skill-allow-scripts">
+            我已审阅上述脚本内容，授权保留脚本文件（安装时不执行，调用运行时仍需逐次人工审批）
+          </el-checkbox>
+        </div>
+
+        <template v-else>
+          <div v-for="(w, idx) in (previewData.warnings || [])" :key="idx" class="preview-warn">{{ w }}</div>
+        </template>
         <div v-if="previewData.is_builtin" class="preview-warn">
           与内置技能同名，不能直接覆盖。请修改 SKILL.md 中的 name 后再安装。
         </div>
@@ -599,5 +646,12 @@ onMounted(load)
 .preview-desc { margin: 0 0 6px; font-size: 13px; color: var(--ink); }
 .preview-meta { margin: 0 0 4px; font-size: 12px; color: var(--muted); }
 .preview-warn { margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: #fef3c7; color: #92400e; font-size: 12px; }
+.script-auth-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #fffbeb; border: 1px solid #f5d08a; }
+.script-auth-head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; font-size: 12px; color: #92400e; }
+.script-auth-head strong { font-size: 13px; color: #78350f; }
+.script-item { margin-bottom: 6px; font-size: 12px; }
+.script-item summary { cursor: pointer; color: var(--ink); display: flex; align-items: center; gap: 6px; }
+.script-size { color: var(--muted); font-size: 11px; }
+.script-code { margin: 6px 0 4px; max-height: 150px; overflow: auto; padding: 8px 10px; border-radius: 6px; background: #0f172a; color: #e2e8f0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 .preview-body { margin: 10px 0 0; max-height: 200px; overflow: auto; font-size: 12px; line-height: 1.55; white-space: pre-wrap; color: #344054; background: #fff; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); }
 </style>

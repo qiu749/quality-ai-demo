@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
 import shutil
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -208,7 +211,12 @@ def ensure_skills_seeded() -> None:
         sync_builtin_skills()
 
 
-def _write_user_skill_files(name: str, content_md: str, references: dict[str, str] | None = None) -> Path:
+def _write_user_skill_files(
+    name: str,
+    content_md: str,
+    references: dict[str, str] | None = None,
+    scripts: dict[str, bytes] | None = None,
+) -> Path:
     base = user_skills_dir().resolve()
     target_dir = (base / name).resolve()
     if base not in target_dir.parents:
@@ -226,6 +234,22 @@ def _write_user_skill_files(name: str, content_md: str, references: dict[str, st
             ref_file = (ref_root / safe_rel).resolve()
             if ref_root in ref_file.parents:
                 ref_file.write_text(ref_text, encoding="utf-8")
+    scripts_root = (target_dir / "scripts").resolve()
+    if scripts:
+        scripts_root.mkdir(parents=True, exist_ok=True)
+        for s_name, s_bytes in scripts.items():
+            safe_name = Path(s_name).name
+            if not safe_name:
+                continue
+            s_file = (scripts_root / safe_name).resolve()
+            if scripts_root in s_file.parents:
+                s_file.write_bytes(s_bytes)
+                try:
+                    os.chmod(s_file, 0o644)
+                except OSError:
+                    pass
+    elif scripts is not None and scripts_root.is_dir():
+        shutil.rmtree(scripts_root, ignore_errors=True)
     return skill_file
 
 
@@ -237,6 +261,8 @@ def install_skill_from_markdown(
     fallback_name: str = "",
     overwrite: bool = False,
     references: dict[str, str] | None = None,
+    scripts: dict[str, bytes] | None = None,
+    scripts_authorized: bool = False,
 ) -> dict[str, Any]:
     ensure_skills_seeded()
     parsed = parse_skill_markdown(raw_md, fallback_name=fallback_name)
@@ -248,7 +274,13 @@ def install_skill_from_markdown(
         if not overwrite:
             raise SkillValidationError(f"技能「{name}」已存在，请勾选「覆盖同名技能」或更换 name")
 
-    skill_file = _write_user_skill_files(name, parsed["content_md"], references=references)
+    auth_script_names = sorted(scripts.keys()) if (scripts_authorized and scripts) else []
+    skill_file = _write_user_skill_files(
+        name,
+        parsed["content_md"],
+        references=references,
+        scripts=(scripts if scripts_authorized else {}),
+    )
     saved = conv_store.upsert_skill(
         name=name,
         title=parsed["title"],
@@ -263,13 +295,15 @@ def install_skill_from_markdown(
         content_md=parsed["content_md"],
         body=parsed["body"],
         enabled=True,
+        scripts_authorized=bool(scripts_authorized and auth_script_names),
+        authorized_scripts=auth_script_names,
         preserve_state_if_exists=False,
     )
     return saved
 
 
 def inspect_skill_zip(raw_bytes: bytes, *, filename: str = "skill.zip") -> dict[str, Any]:
-    """安全解析 .zip 技能包：防 Zip-Slip、限体积、忽略可执行脚本并返回安全提示。"""
+    """安全解析 .zip 技能包：防 Zip-Slip、限体积，并提取脚本列表与只读预览供人工授权确认。"""
     if len(raw_bytes) > MAX_SKILL_BYTES:
         raise SkillValidationError("压缩包体积超过 2MB 上限")
     try:
@@ -279,6 +313,8 @@ def inspect_skill_zip(raw_bytes: bytes, *, filename: str = "skill.zip") -> dict[
 
     warnings: list[str] = []
     references: dict[str, str] = {}
+    script_files: list[dict[str, Any]] = []
+    scripts_map: dict[str, bytes] = {}
     skill_md_raw: str | None = None
     skill_folder_hint = ""
     total_uncompressed = 0
@@ -299,7 +335,25 @@ def inspect_skill_zip(raw_bytes: bytes, *, filename: str = "skill.zip") -> dict[
 
             ext = Path(parts[-1]).suffix.lower()
             if ext in SCRIPT_EXTENSIONS:
-                warnings.append(f"安全策略已忽略脚本文件：{member}（本系统 Skill 仅加载 SOP 指令，不执行外部脚本）")
+                raw_script = zf.read(info)
+                safe_name = parts[-1]
+                # 同名冲突时加前缀避免静默覆盖
+                if safe_name in scripts_map:
+                    safe_name = f"{len(scripts_map) + 1}_{safe_name}"
+                scripts_map[safe_name] = raw_script
+                preview_txt = raw_script.decode("utf-8", errors="replace")[:2000]
+                script_files.append(
+                    {
+                        "name": safe_name,
+                        "path": member,
+                        "size": len(raw_script),
+                        "ext": ext,
+                        "preview": preview_txt,
+                    }
+                )
+                warnings.append(
+                    f"检测到脚本文件：{member}（默认忽略；若确认可信，可审阅源码后勾选授权保留，运行时仍需人工逐次审批）"
+                )
                 continue
 
             if parts[-1].lower() == "skill.md" and skill_md_raw is None:
@@ -319,13 +373,22 @@ def inspect_skill_zip(raw_bytes: bytes, *, filename: str = "skill.zip") -> dict[
     return {
         "parsed": parsed,
         "references": references,
+        "script_files": script_files,
+        "scripts_map": scripts_map,
         "warnings": warnings,
     }
 
 
-def install_skill_from_zip(raw_bytes: bytes, *, filename: str = "skill.zip", overwrite: bool = False) -> dict[str, Any]:
+def install_skill_from_zip(
+    raw_bytes: bytes,
+    *,
+    filename: str = "skill.zip",
+    overwrite: bool = False,
+    allow_scripts: bool = False,
+) -> dict[str, Any]:
     inspected = inspect_skill_zip(raw_bytes, filename=filename)
     parsed = inspected["parsed"]
+    scripts_map = inspected["scripts_map"] if allow_scripts else {}
     saved = install_skill_from_markdown(
         parsed["content_md"],
         source="installed_zip",
@@ -333,10 +396,131 @@ def install_skill_from_zip(raw_bytes: bytes, *, filename: str = "skill.zip", ove
         fallback_name=parsed["name"],
         overwrite=overwrite,
         references=inspected["references"],
+        scripts=scripts_map,
+        scripts_authorized=bool(allow_scripts and scripts_map),
     )
-    saved["warnings"] = inspected["warnings"]
+    if allow_scripts and scripts_map:
+        saved["warnings"] = [
+            f"已获人工授权保留 {len(scripts_map)} 个脚本文件（未自动执行，调用时需人工审批）"
+        ]
+    else:
+        saved["warnings"] = inspected["warnings"]
     saved["reference_files"] = sorted(inspected["references"].keys())
     return saved
+
+
+def revoke_skill_scripts(name: str) -> dict[str, Any] | None:
+    """撤销某技能的脚本授权并删除已存放的 scripts/ 目录。"""
+    ensure_skills_seeded()
+    existing = conv_store.get_skill(name)
+    if not existing:
+        return None
+    base = user_skills_dir().resolve()
+    scripts_dir = (base / name / "scripts").resolve()
+    if base in scripts_dir.parents and scripts_dir.is_dir():
+        shutil.rmtree(scripts_dir, ignore_errors=True)
+    return conv_store.update_skill_fields(
+        name,
+        {"scripts_authorized": False, "authorized_scripts": []},
+    )
+
+
+def get_authorized_script_preview(skill_name: str, script_name: str) -> dict[str, Any]:
+    """校验技能与脚本已获安装授权并返回只读预览（供运行时 HITL 审批卡片展示）。"""
+    ensure_skills_seeded()
+    clean_skill = (skill_name or "").strip().lower()
+    clean_script = Path(script_name or "").name
+    skill = conv_store.get_skill(clean_skill)
+    if not skill or not skill.get("enabled"):
+        raise SkillValidationError(f"技能「{clean_skill}」不存在或已停用")
+    if not skill.get("scripts_authorized"):
+        raise SkillValidationError(f"技能「{clean_skill}」未开启脚本授权")
+    auth_list = list(skill.get("authorized_scripts") or [])
+    if clean_script not in auth_list:
+        raise SkillValidationError(f"脚本「{clean_script}」不在技能「{clean_skill}」的已授权脚本列表中")
+    base = user_skills_dir().resolve()
+    s_file = (base / clean_skill / "scripts" / clean_script).resolve()
+    scripts_root = (base / clean_skill / "scripts").resolve()
+    if scripts_root not in s_file.parents or not s_file.is_file():
+        raise SkillValidationError(f"授权脚本文件不存在：{clean_script}")
+    raw = s_file.read_bytes()
+    return {
+        "skill_name": clean_skill,
+        "skill_title": skill.get("title") or clean_skill,
+        "script_name": clean_script,
+        "path": str(s_file),
+        "size": len(raw),
+        "preview": raw.decode("utf-8", errors="replace")[:2500],
+    }
+
+
+def _sanitized_subprocess_env() -> dict[str, str]:
+    """剔除所有敏感凭据（MOM 密码、LLM 密钥、Token 等），避免脚本子进程泄露机密。"""
+    deny_keywords = ("PASSWORD", "SECRET", "TOKEN", "API_KEY", "KEY", "AUTH", "COOKIE", "CREDENTIAL", "MOM_LOGIN")
+    safe: dict[str, str] = {}
+    for k, v in os.environ.items():
+        up = k.upper()
+        if any(w in up for w in deny_keywords):
+            continue
+        safe[k] = v
+    return safe
+
+
+def run_authorized_skill_script(
+    skill_name: str,
+    script_name: str,
+    *,
+    args: list[str] | None = None,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    """在人工 HITL 批准后，隔离执行已授权的技能脚本（限超时、脱敏环境、限定工作目录）。"""
+    info = get_authorized_script_preview(skill_name, script_name)
+    s_file = Path(info["path"])
+    ext = s_file.suffix.lower()
+    clean_args = [str(a)[:200] for a in (args or [])[:12]]
+
+    if ext == ".py":
+        cmd = [sys.executable, str(s_file), *clean_args]
+    elif ext in {".sh", ".bash", ".zsh"}:
+        cmd = ["/bin/sh", str(s_file), *clean_args]
+    elif ext == ".js":
+        cmd = ["node", str(s_file), *clean_args]
+    else:
+        raise SkillValidationError(f"暂不支持直接执行 {ext} 类型脚本（仅支持 .py / .sh / .js）")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(s_file.parent.parent),
+            env=_sanitized_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, min(float(timeout_sec), 30.0)),
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": (proc.stdout or "")[:4000],
+            "stderr": (proc.stderr or "")[:2000],
+            "message": f"脚本 {script_name} 执行完成（退出码 {proc.returncode}）",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "",
+            "message": f"脚本 {script_name} 执行超时（>{int(timeout_sec)}秒）已强制终止",
+        }
+    except FileNotFoundError as exc:
+        return {
+            "ok": False,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": str(exc),
+            "message": f"本机缺少对应脚本解释器：{exc}",
+        }
 
 
 def fetch_skill_from_url(url: str) -> dict[str, Any]:
@@ -572,14 +756,17 @@ def load_skill_for_agent(name: str) -> dict[str, Any]:
             "message": f"未找到已启用的技能「{clean}」，请直接按通用质量分析规范继续。",
         }
     conv_store.touch_skill_used(skill["name"])
+    auth_scripts = list(skill.get("authorized_scripts") or []) if skill.get("scripts_authorized") else []
     return {
         "ok": True,
         "name": skill["name"],
         "title": skill["title"],
         "scenario": skill["scenario"],
         "recommended_tools": skill.get("recommended_tools") or [],
+        "authorized_scripts": auth_scripts,
         "instructions": skill.get("body") or "",
-        "message": f"已加载技能「{skill['title']}」，请严格遵循其中的执行步骤与口径规范。",
+        "message": f"已加载技能「{skill['title']}」，请严格遵循其中的执行步骤与口径规范。"
+        + (f"（该技能含已授权脚本：{', '.join(auth_scripts)}，如需执行必须调用 run_skill_script 并经人工审批）" if auth_scripts else ""),
     }
 
 
@@ -589,9 +776,11 @@ def format_explicit_skill_for_prompt(name: str) -> tuple[dict[str, Any] | None, 
     if not res.get("ok"):
         return None, ""
     tools_hint = "、".join(res.get("recommended_tools") or [])
+    scripts_hint = "、".join(res.get("authorized_scripts") or [])
     block = (
         f"[用户已显式指定启用技能：{res['title']}（`{res['name']}`）]\n"
         + (f"推荐工具：{tools_hint}\n" if tools_hint else "")
+        + (f"已授权可执行脚本（调用 run_skill_script 前需经人工审批）：{scripts_hint}\n" if scripts_hint else "")
         + f"{res['instructions']}"
     )
     meta = {"name": res["name"], "title": res["title"]}

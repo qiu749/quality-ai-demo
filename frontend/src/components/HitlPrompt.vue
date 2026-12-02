@@ -35,10 +35,36 @@ const isApproval = computed(() => props.interaction.kind === 'approval')
 const options = computed(() => props.interaction.options || [])
 const allowFreeText = computed(() => !isApproval.value && props.interaction.allow_free_text !== false)
 
+const approveLabel = computed(() => {
+  const hit = options.value.find((o) => o.id === 'approve')
+  return hit?.label || '确认执行'
+})
+
+const rejectLabel = computed(() => {
+  const hit = options.value.find((o) => o.id === 'reject')
+  return hit?.label || '拒绝'
+})
+
+const scriptPreview = computed(() => {
+  const p = props.interaction.payload
+  if (!isApproval.value || !p || p.action_type !== 'run_skill_script') return ''
+  return String(p.script_preview || '')
+})
+
 const planSummary = computed(() => {
   const p = props.interaction.payload
   if (!isApproval.value || !p || typeof p !== 'object') return []
   const rows: Array<{ label: string; value: string }> = []
+  if (p.action_type === 'run_skill_script') {
+    if (p.skill_title || p.skill_name) rows.push({ label: '所属技能', value: String(p.skill_title || p.skill_name) })
+    if (p.script_name) rows.push({ label: '脚本文件', value: String(p.script_name) })
+    rows.push({
+      label: '执行参数',
+      value: Array.isArray(p.args) && p.args.length ? p.args.join(' ') : '（无）',
+    })
+    rows.push({ label: '运行隔离', value: '脱敏环境变量（不含 MOM/LLM 密钥），超时 15 秒' })
+    return rows
+  }
   if (p.name) rows.push({ label: '任务名称', value: String(p.name) })
   if (p.scenario) rows.push({ label: '业务场景', value: p.scenario === 'smt' ? 'SMT 演示' : 'LED 封装' })
   if (p.frequency) {
@@ -99,24 +125,29 @@ function submitFreeText() {
     </dl>
     <p v-else-if="interaction.context" class="hitl-context">{{ interaction.context }}</p>
 
+    <details v-if="scriptPreview" class="hitl-script-box" open>
+      <summary>脚本源码预览（请审阅后再决定是否授权执行）</summary>
+      <pre class="hitl-script-pre">{{ scriptPreview }}</pre>
+    </details>
+
     <div v-if="isApproval" class="hitl-actions">
       <button
         type="button"
         class="hitl-btn primary"
         :disabled="submitting"
         data-qa="hitl-approve"
-        @click="emit('respond', { decision: 'approve', selected_option: '确认创建巡检任务' })"
+        @click="emit('respond', { decision: 'approve', selected_option: approveLabel })"
       >
-        {{ submitting ? '正在提交…' : '确认创建巡检任务' }}
+        {{ submitting ? '正在提交…' : approveLabel }}
       </button>
       <button
         type="button"
         class="hitl-btn secondary"
         :disabled="submitting"
         data-qa="hitl-reject"
-        @click="emit('respond', { decision: 'reject', selected_option: '暂不创建' })"
+        @click="emit('respond', { decision: 'reject', selected_option: rejectLabel })"
       >
-        暂不创建
+        {{ rejectLabel }}
       </button>
     </div>
 

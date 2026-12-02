@@ -22,6 +22,7 @@ from app.core.agent.skills import (
     install_skill_from_zip,
     parse_skill_markdown,
     render_skill_markdown,
+    revoke_skill_scripts,
     update_user_skill,
 )
 from app.db import copilot as store
@@ -217,6 +218,7 @@ async def preview_skill_upload_api(file: UploadFile = File(...)):
             parsed = inspected["parsed"]
             warnings = inspected["warnings"]
             refs = sorted(inspected["references"].keys())
+            script_files = inspected["script_files"]
         else:
             parsed = parse_skill_markdown(
                 raw.decode("utf-8", errors="replace"),
@@ -224,6 +226,7 @@ async def preview_skill_upload_api(file: UploadFile = File(...)):
             )
             warnings = []
             refs = []
+            script_files = []
         existing = store.get_skill(parsed["name"])
     except SkillValidationError as exc:
         return fail(str(exc), status_code=400)
@@ -235,6 +238,7 @@ async def preview_skill_upload_api(file: UploadFile = File(...)):
             "is_builtin": bool(existing and existing.get("source") == "builtin"),
             "warnings": warnings,
             "reference_files": refs,
+            "script_files": script_files,
         },
         disclaimer=COPILOT_DISCLAIMER,
     )
@@ -244,12 +248,19 @@ async def preview_skill_upload_api(file: UploadFile = File(...)):
 async def install_skill_upload_api(
     file: UploadFile = File(...),
     overwrite: bool = Form(False),
+    allow_scripts: bool = Form(False),
 ):
     filename = file.filename or "SKILL.md"
     try:
         raw = await _read_upload_limited(file)
         if filename.lower().endswith(".zip"):
-            saved = await asyncio.to_thread(install_skill_from_zip, raw, filename=filename, overwrite=overwrite)
+            saved = await asyncio.to_thread(
+                install_skill_from_zip,
+                raw,
+                filename=filename,
+                overwrite=overwrite,
+                allow_scripts=allow_scripts,
+            )
         else:
             text = raw.decode("utf-8", errors="replace")
             fallback = "" if filename.lower() == "skill.md" else filename.rsplit(".", 1)[0]
@@ -263,6 +274,14 @@ async def install_skill_upload_api(
     except SkillValidationError as exc:
         return fail(str(exc), status_code=400)
     return ok(saved, message=f"已安装技能「{saved['title']}」", disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/skills/{name}/revoke-scripts")
+def revoke_skill_scripts_api(name: str):
+    updated = revoke_skill_scripts(name)
+    if not updated:
+        return fail("技能不存在", status_code=404)
+    return ok(updated, message=f"已撤销技能「{updated['title']}」的脚本授权并清理脚本文件", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/skills/generate")

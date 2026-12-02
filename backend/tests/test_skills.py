@@ -125,7 +125,10 @@ def test_skill_install_zip_security_url_and_ai_generate(skill_env, monkeypatch):
     prev = r_prev.json()["data"]
     assert prev["parsed"]["name"] == "wire-check"
     assert prev["reference_files"] == ["checklist.md"]
-    assert any("已忽略脚本文件" in w for w in prev["warnings"])
+    assert len(prev["script_files"]) == 1
+    assert prev["script_files"][0]["path"] == "wire-check/scripts/danger.sh"
+    assert "echo should-not-run" in prev["script_files"][0]["preview"]
+    assert any("检测到脚本文件" in w for w in prev["warnings"])
 
     r_inst = client.post(
         "/api/skills/install/upload",
@@ -245,3 +248,105 @@ def test_agent_progressive_load_skill_and_explicit_skill_selection(skill_env, mo
     d2 = r2.json()["data"]
     assert "用户已显式指定启用技能：班次质量交接简报" in captured_explicit[0]
     assert any(s["name"] == "shift-handover-brief" for s in d2["used_skills"])
+
+
+def test_skill_script_install_authorization_revoke_and_hitl_execution(skill_env, monkeypatch):
+    import time
+
+    monkeypatch.setenv("MOM_LOGIN_PASSWORD", "SUPER_SECRET_PWD")
+    client = TestClient(app)
+
+    # 构造含 Python 脚本的技能包（打印参数并检验环境变量不含敏感密钥）
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "calc-skill/SKILL.md",
+            "---\nname: calc-skill\ntitle: 授权计算技能\ndescription: 带脚本的计算技能\nscenario: led\n---\n\n## 步骤\n调用脚本计算。",
+        )
+        zf.writestr(
+            "calc-skill/scripts/calc.py",
+            "import os, sys\nprint('ARGS=' + ','.join(sys.argv[1:]))\nprint('HAS_PWD=' + str('MOM_LOGIN_PASSWORD' in os.environ))\nprint('HAS_KEY=' + str('LLM_API_KEY' in os.environ))\n",
+        )
+    zip_bytes = buf.getvalue()
+
+    # 1. 显式授权安装（allow_scripts=true）
+    r_inst = client.post(
+        "/api/skills/install/upload",
+        files={"file": ("calc-skill.zip", zip_bytes, "application/zip")},
+        data={"overwrite": "false", "allow_scripts": "true"},
+    )
+    assert r_inst.status_code == 200
+    d_inst = r_inst.json()["data"]
+    assert d_inst["scripts_authorized"] is True
+    assert d_inst["authorized_scripts"] == ["calc.py"]
+    assert (skill_env.data_dir / "skills" / "calc-skill" / "scripts" / "calc.py").is_file()
+
+    def make_script_turn():
+        step = {"n": 0}
+
+        def _turn(**kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "run_sc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "run_skill_script",
+                                "arguments": json.dumps(
+                                    {"skill_name": "calc-skill", "script_name": "calc.py", "args": ["BS250G", "42"]},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                }
+            tool_msg = next(m["content"] for m in kwargs["messages"] if m.get("role") == "tool")
+            parsed = json.loads(tool_msg)
+            return {"content": json.dumps(parsed, ensure_ascii=False), "tool_calls": [], "finish_reason": "stop"}
+
+        return _turn
+
+    def wait_status(jid: str, targets: set[str]) -> dict:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/agent/jobs/{jid}").json()["data"]
+            if j["status"] in targets:
+                return j
+            time.sleep(0.05)
+        raise AssertionError(f"job {jid} timeout")
+
+    # 2. 运行时 HITL 拒绝 -> 不执行脚本
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", make_script_turn())
+    j1 = client.post("/api/agent/analyze", json={"scenario": "led", "task": "跑一下 calc.py", "async_mode": True}).json()["data"]["job_id"]
+    w1 = wait_status(j1, {"waiting_input"})
+    assert w1["pending_interaction"]["kind"] == "approval"
+    assert w1["pending_interaction"]["payload"]["action_type"] == "run_skill_script"
+    assert "HAS_PWD" in w1["pending_interaction"]["payload"]["script_preview"]
+    client.post(f"/api/agent/jobs/{j1}/respond", json={"interaction_id": w1["pending_interaction"]["id"], "decision": "reject"})
+    d1 = wait_status(j1, {"completed"})
+    res1 = json.loads(d1["result"]["reply"])
+    assert res1["approved"] is False and res1["executed"] is False
+
+    # 3. 运行时 HITL 批准 -> 执行脚本、回传 stdout，且敏感密钥已脱敏剥离
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", make_script_turn())
+    j2 = client.post("/api/agent/analyze", json={"scenario": "led", "task": "跑一下 calc.py", "async_mode": True}).json()["data"]["job_id"]
+    w2 = wait_status(j2, {"waiting_input"})
+    client.post(f"/api/agent/jobs/{j2}/respond", json={"interaction_id": w2["pending_interaction"]["id"], "decision": "approve"})
+    d2 = wait_status(j2, {"completed"})
+    res2 = json.loads(d2["result"]["reply"])
+    assert res2["approved"] is True and res2["executed"] is True and res2["ok"] is True
+    assert "ARGS=BS250G,42" in res2["stdout"]
+    assert "HAS_PWD=False" in res2["stdout"]
+    assert "HAS_KEY=False" in res2["stdout"]
+
+    # 4. 撤销脚本授权 -> 立即删除 scripts/ 并重置状态
+    r_rev = client.post("/api/skills/calc-skill/revoke-scripts")
+    assert r_rev.status_code == 200
+    assert r_rev.json()["data"]["scripts_authorized"] is False
+    assert r_rev.json()["data"]["authorized_scripts"] == []
+    assert not (skill_env.data_dir / "skills" / "calc-skill" / "scripts").exists()
+

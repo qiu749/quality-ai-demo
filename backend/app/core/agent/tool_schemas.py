@@ -260,9 +260,30 @@ HITL_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_skill_script",
+            "description": "请求执行某个已获安装授权的技能脚本（Human-in-the-Loop 高风险操作）。调用后会暂停并向用户展示脚本源码预览与参数，仅在用户明确点击「授权并执行脚本」后才会在脱敏环境下运行。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "description": "已安装且已授权脚本的技能 slug 名称"},
+                    "script_name": {"type": "string", "description": "要执行的脚本文件名，如 calc.py 或 check.sh"},
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选的命令行参数列表",
+                    },
+                    "reason": {"type": "string", "description": "向用户说明为何需要执行该脚本"},
+                },
+                "required": ["skill_name", "script_name"],
+            },
+        },
+    },
 ]
 
-HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol"})
+HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol", "run_skill_script"})
 
 MEMORY_READ_TOOLS: list[dict[str, Any]] = [
     {

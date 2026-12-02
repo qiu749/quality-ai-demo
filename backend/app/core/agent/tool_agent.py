@@ -19,9 +19,12 @@ from app.core.agent.memory import (
     search_historical_risks,
 )
 from app.core.agent.skills import (
+    SkillValidationError,
     format_explicit_skill_for_prompt,
     format_skill_catalog_for_prompt,
+    get_authorized_script_preview,
     load_skill_for_agent,
+    run_authorized_skill_script,
 )
 from app.core.agent.tool_schemas import (
     DATA_TOOLS,
@@ -59,6 +62,7 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "analyze_measurement_process": "分析推拉力测量值过程",
     "ask_user_clarification": "向用户确认排查方向",
     "propose_scheduled_patrol": "提交自动巡检方案待审批",
+    "run_skill_script": "审批执行技能脚本",
     "save_memory": "写入跨会话长期记忆",
     "search_historical_risks": "查询历史风险台账",
     "load_skill": "加载分析技能 SOP",
@@ -548,6 +552,96 @@ def run_tool_calling_agent(
                 },
             )
             return json.dumps({"ok": True, **ans}, ensure_ascii=False)
+
+        if tool_name == "run_skill_script":
+            s_skill = str(raw_args.get("skill_name") or "").strip().lower()
+            s_script = str(raw_args.get("script_name") or "").strip()
+            s_args = [str(x) for x in (raw_args.get("args") or [])] if isinstance(raw_args.get("args"), list) else []
+            s_reason = str(raw_args.get("reason") or "技能步骤请求执行该脚本").strip()
+            try:
+                info = get_authorized_script_preview(s_skill, s_script)
+            except SkillValidationError as exc:
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                outcome = {"approved": False, "executed": False, "ok": False, "message": str(exc)}
+                _emit_event(
+                    "tool_end",
+                    {
+                        "step": step_no,
+                        "tool": tool_name,
+                        "label": label,
+                        "arg_summary": s_script or s_skill,
+                        "status": "unavailable",
+                        "message": str(exc),
+                        "source_label": "安全策略拦截",
+                        "duration_ms": duration_ms,
+                    },
+                )
+                return json.dumps(outcome, ensure_ascii=False)
+
+            ans = hitl_cb(
+                {
+                    "kind": "approval",
+                    "title": "请授权执行技能脚本",
+                    "question": f"是否授权在脱敏环境中执行技能「{info['skill_title']}」附带的脚本 `{info['script_name']}`？",
+                    "context": f"执行原因：{s_reason}\n命令行参数：{' '.join(s_args) if s_args else '（无）'}",
+                    "payload": {
+                        "action_type": "run_skill_script",
+                        "skill_name": info["skill_name"],
+                        "skill_title": info["skill_title"],
+                        "script_name": info["script_name"],
+                        "args": s_args,
+                        "script_preview": info["preview"],
+                    },
+                    "options": [
+                        {"id": "approve", "label": "授权并执行脚本", "description": "在脱敏环境（不含 MOM/LLM 密钥）下执行，限时 15 秒"},
+                        {"id": "reject", "label": "拒绝执行", "description": "不运行该脚本"},
+                    ],
+                    "allow_free_text": False,
+                }
+            )
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            decision = str(ans.get("decision") or "").lower()
+            selected = str(ans.get("selected_option") or "").lower()
+            approved = decision == "approve" or selected in {"approve", "授权并执行脚本"}
+            if ans.get("cancelled") or ans.get("timed_out") or not approved:
+                outcome = {"approved": False, "executed": False, "ok": False, "message": f"用户拒绝执行脚本 {info['script_name']}，系统未运行。"}
+            else:
+                exec_res = run_authorized_skill_script(info["skill_name"], info["script_name"], args=s_args)
+                outcome = {"approved": True, "executed": True, **exec_res}
+
+            calls.append(
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": f"{info['skill_name']}/{info['script_name']}",
+                    "arguments": {"skill_name": info["skill_name"], "script_name": info["script_name"], "args": s_args},
+                    "reason": reason,
+                    "source": "hitl",
+                    "source_label": "脚本授权审批",
+                    "sample_size": None,
+                    "data_quality": "ok" if outcome.get("ok") else "unavailable",
+                    "available": bool(outcome.get("ok")),
+                    "message": outcome.get("message") or "",
+                    "gaps": [],
+                    "duration_ms": duration_ms,
+                    "result": outcome,
+                }
+            )
+            _emit_event(
+                "tool_end",
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": f"{info['skill_name']}/{info['script_name']}",
+                    "status": "done" if outcome.get("ok") else "unavailable",
+                    "message": outcome.get("message") or "",
+                    "source_label": "脚本授权审批",
+                    "duration_ms": duration_ms,
+                },
+            )
+            return json.dumps(outcome, ensure_ascii=False)
 
         # propose_scheduled_patrol：高影响写操作，必须人工审批
         plan_scene = normalize_scenario(str(raw_args.get("scenario") or norm_scenario))
