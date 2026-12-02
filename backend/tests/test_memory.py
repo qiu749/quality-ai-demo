@@ -321,3 +321,59 @@ def test_1m_context_window_config_health_and_overflow_fallback(memory_env, monke
     assert calls["n"] == 2
     assert "自动压缩" in (resp.json()["data"].get("reply") or "")
 
+
+def test_post_turn_memory_extractor_captures_implicit_and_blocks_guesses(memory_env, monkeypatch):
+    from app.core.agent.memory import _parse_extracted_items, extract_post_turn_memories
+    from app.db import copilot as conv_store
+
+    # 1) 防污染解析器测试：过滤问句和猜测口吻，为 line_context 自动补 7 天 TTL
+    parsed = _parse_extracted_items(
+        json.dumps(
+            [
+                {"category": "line_context", "scenario": "led", "content": "WB-04 机台本周停机检修，排查时排除", "ttl_days": None},
+                {"category": "verified_note", "scenario": "led", "content": "可能是劈刀磨损导致推力偏低？", "ttl_days": None},
+                {"category": "preference", "scenario": "led", "content": "怀疑是胶材过期引起波动", "ttl_days": None},
+            ],
+            ensure_ascii=False,
+        )
+    )
+    assert len(parsed) == 1
+    assert parsed[0]["category"] == "line_context"
+    assert parsed[0]["ttl_days"] == 7
+
+    # 2) 当轮未调用 save_memory 且包含隐式产线背景线索 -> Post-turn 自动提取落库，source=auto_extract
+    monkeypatch.setattr(
+        "app.core.agent.memory.chat_completion",
+        lambda **kw: json.dumps(
+            [{"category": "line_context", "scenario": "led", "content": "WB-04 机台本周停机维护，不参与设备对标", "ttl_days": 7}],
+            ensure_ascii=False,
+        ),
+    )
+    saved = extract_post_turn_memories(
+        user_text="顺便说一下 WB-04 这周停机维护，帮我分析一下近期 LED 推拉力质量。",
+        assistant_text="已完成分析。",
+        scenario="led",
+        tool_names=["get_yield_summary", "analyze_measurement_process"],
+    )
+    assert len(saved) == 1
+    assert saved[0]["source"] == "auto_extract"
+    assert saved[0]["source_label"] == "后台自动提取"
+    assert saved[0]["expires_at"] is not None
+
+    # 3) 若当轮 Agent 已主动调用 save_memory -> 跳过后台重复提取
+    skipped = extract_post_turn_memories(
+        user_text="记住以后优先看 BS250G",
+        scenario="led",
+        tool_names=["save_memory"],
+    )
+    assert skipped == []
+
+    # 4) 纯查数提问无任何偏好/产线线索 -> 不触发提取 LLM
+    called = {"n": 0}
+    monkeypatch.setattr("app.core.agent.memory.chat_completion", lambda **kw: (called.__setitem__("n", called["n"] + 1) or "[]"))
+    none_saved = extract_post_turn_memories(user_text="近7天抽检合格率是多少？", scenario="led", tool_names=["get_yield_summary"])
+    assert none_saved == []
+    assert called["n"] == 0
+    assert len(conv_store.list_memories()) == 1
+
+

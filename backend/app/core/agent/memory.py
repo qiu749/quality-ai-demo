@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -557,3 +559,168 @@ def format_active_risks_for_prompt(scenario: str, *, limit: int = 5) -> str:
         src = r.get("evidence_source") or ""
         lines.append(f"- [{st}/{sev}风险 · 已出现{cnt}次] {title}（对象：{obj}；来源：{src}）")
     return "\n".join(lines)
+
+
+# ---------- Post-turn 异步隐式记忆提取器（防漏记 + 严防幻觉污染） ----------
+
+# 仅当用户原话中出现偏好/产线状态/已核实结论的线索词时才触发后台提取，避免纯查数/寒暄浪费 Token 与误提取
+_EXTRACTION_CUE_RE = re.compile(
+    r"(记住|记一下|备注|以后|平时|默认|优先|重点看|习惯|只看|排除|忽略|"
+    r"停机|检修|维修|保养|换线|试产|新换|刚换|已确认|已经确认|核实了|核实过|现场情况|补充一下|顺便说)",
+)
+
+# 明显是纯疑问/猜测且无陈述性偏好时，提取提示词会拒绝写入
+_POST_TURN_EXTRACT_PROMPT = (
+    "你是工业质量分析助手的长期记忆审核提取器。请从「用户原话」中判断是否包含值得跨会话保存的长期记忆。\n"
+    "严格规则（宁缺毋滥）：\n"
+    "1. 只提取以下 3 类明确陈述：\n"
+    "   - preference：用户明确表达的长期分析偏好/输出习惯（如“以后默认优先看 BS250G”“每次帮我按设备对比”）。\n"
+    "   - line_context：用户陈述的明确产线背景/设备状态（如“WB-03 这周停机检修”“新换了一批金线试产”），此类必须设置合理 ttl_days（如 7 或 14）。\n"
+    "   - verified_note：用户明确宣布已在现场核实确认的结论（如“现场确认 WB-01 是来料批次问题”）。\n"
+    "2. **严禁提取**：\n"
+    "   - 未经核实的猜测或提问（如“是不是劈刀磨损了？”“可能是胶水问题吗？”）；\n"
+    "   - 助手的推理结论或本轮临时统计数字（如合格率、样本数）；\n"
+    "   - 一次性查询指令（如“帮我查近7天良率”）。\n"
+    "3. 严格只输出 JSON 数组，没有可提取内容时输出 `[]`。每项格式：\n"
+    '   `[{"category": "preference|line_context|verified_note", "scenario": "led|smt|general", "content": "简洁明确的中文陈述(10-80字)", "ttl_days": null或整数}]`\n'
+    "4. 绝不输出任何解释文字或 Markdown 代码围栏。"
+)
+
+
+def _should_run_post_turn_extraction(user_text: str, *, tool_names: list[str] | None = None) -> bool:
+    clean = (user_text or "").strip()
+    if len(clean) < 6:
+        return False
+    # 若当轮 Agent 已经显式调用了 save_memory，避免重复提取
+    if tool_names and "save_memory" in tool_names:
+        return False
+    return bool(_EXTRACTION_CUE_RE.search(clean))
+
+
+def _parse_extracted_items(raw_text: str) -> list[dict[str, Any]]:
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    text = re.sub(r"^```(?:json)?\s*\n?|\n?```\s*$", "", text, flags=re.I).strip()
+    m = re.search(r"\[[\s\S]*\]", text)
+    if not m:
+        return []
+    try:
+        arr = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(arr, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in arr[:3]:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "").strip()
+        cat = str(item.get("category") or "").strip()
+        if not content or len(content) < 6 or cat not in conv_store.MEMORY_CATEGORY_LABELS:
+            continue
+        # 防污染兜底：拒收问句或明显推测口吻
+        if content.endswith(("?", "？")) or any(w in content for w in ("是不是", "可能因为", "猜测", "怀疑是")):
+            continue
+        sc = str(item.get("scenario") or "general").strip().lower()
+        if sc not in conv_store.MEMORY_SCENARIO_LABELS:
+            sc = "general"
+        ttl = item.get("ttl_days")
+        if cat == "line_context" and ttl is None:
+            ttl = 7
+        out.append({"category": cat, "scenario": sc, "content": content[:200], "ttl_days": ttl})
+    return out
+
+
+def extract_post_turn_memories(
+    *,
+    user_text: str,
+    assistant_text: str = "",
+    scenario: str = "led",
+    conversation_id: str | None = None,
+    tool_names: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """同步执行单次 Post-turn 隐式记忆提取并去重落库。"""
+    if not _should_run_post_turn_extraction(user_text, tool_names=tool_names):
+        return []
+    settings = get_settings()
+    if not (settings.llm_api_key and settings.llm_base_url and settings.llm_model):
+        return []
+
+    prompt = (
+        f"当前业务场景：{scenario}\n"
+        f"用户原话：{user_text[:1000]}\n"
+        f"助手回复摘要（仅辅助理解上下文，严禁把助手推测写入记忆）：{(assistant_text or '')[:400]}\n"
+        "请判断用户原话中是否有应长期保存的记忆，严格输出 JSON 数组："
+    )
+    try:
+        raw = chat_completion(
+            base_url=settings.llm_base_url,
+            api_key=settings.llm_api_key,
+            model=settings.llm_model,
+            messages=[
+                {"role": "system", "content": _POST_TURN_EXTRACT_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=500,
+            timeout=25.0,
+        )
+    except (LLMClientError, Exception) as exc:  # noqa: BLE001
+        logger.info("Post-turn 记忆提取跳过：%s", exc)
+        return []
+
+    items = _parse_extracted_items(raw)
+    saved: list[dict[str, Any]] = []
+    for item in items:
+        try:
+            res = save_long_term_memory(
+                content=item["content"],
+                category=item["category"],
+                scenario=item["scenario"] if item["scenario"] != "general" else (scenario if scenario in {"led", "smt"} else "general"),
+                source="auto_extract",
+                source_conversation_id=conversation_id,
+                ttl_days=item.get("ttl_days"),
+            )
+            if res.get("memory"):
+                saved.append(res["memory"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Post-turn 记忆保存失败：%s", exc)
+    return saved
+
+
+def maybe_extract_memories_after_turn(
+    *,
+    user_text: str,
+    assistant_text: str = "",
+    scenario: str = "led",
+    conversation_id: str | None = None,
+    tool_names: list[str] | None = None,
+    background: bool = True,
+) -> list[dict[str, Any]]:
+    """分析/对话完成后按需异步补提取用户夹带的隐式偏好或产线背景，不阻塞主回复。"""
+    if not _should_run_post_turn_extraction(user_text, tool_names=tool_names):
+        return []
+    if not background:
+        return extract_post_turn_memories(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            scenario=scenario,
+            conversation_id=conversation_id,
+            tool_names=tool_names,
+        )
+
+    def _bg() -> None:
+        try:
+            extract_post_turn_memories(
+                user_text=user_text,
+                assistant_text=assistant_text,
+                scenario=scenario,
+                conversation_id=conversation_id,
+                tool_names=tool_names,
+            )
+        except Exception:
+            logger.exception("后台 Post-turn 记忆提取异常")
+
+    threading.Thread(target=_bg, name="mem-extract", daemon=True).start()
+    return []

@@ -487,14 +487,16 @@ def search_knowledge(
         vec = max(0.0, float(vec_scores.get(chunk.chunk_id) or 0.0))
         kn = (kw / max_kw) if max_kw else 0.0
         hybrid = 0.45 * kn + 0.55 * vec
-        keep = chunk.always or kw > 1.5 or vec >= 0.48 or (hybrid >= 0.42 and vec >= 0.38)
+        # 只要正文命中任意精确关键词（单次正文命中得分 1.2 >= 1.1）即应保留，避免唯一型号/编号查不到
+        kw_hit = kw >= 1.1 if not chunk.always else kw > 1.5
+        keep = chunk.always or kw_hit or vec >= 0.48 or (hybrid >= 0.42 and vec >= 0.38)
         if not keep:
             continue
-        if kw > 1.5 and vec >= 0.48:
+        if kw_hit and vec >= 0.48:
             match = "hybrid"
-        elif vec >= 0.48 and kw <= 1.5:
+        elif vec >= 0.48 and not kw_hit:
             match = "semantic"
-        elif kw > 1.5:
+        elif kw_hit:
             match = "keyword"
         elif chunk.always:
             match = "always"

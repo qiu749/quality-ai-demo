@@ -356,6 +356,16 @@ def analyze(req: AnalyzeRequest):
                 response_type="chat",
                 background=False,
             )
+        from app.core.agent.memory import maybe_extract_memories_after_turn
+
+        maybe_extract_memories_after_turn(
+            user_text=str(prepared.get("raw_task") or prepared.get("task") or ""),
+            assistant_text=str(result.get("reply") or ""),
+            scenario=prepared["scenario"],
+            conversation_id=prepared.get("conversation_id"),
+            tool_names=list(result.get("tool_names") or []),
+            background=True,
+        )
         return ok(
             result,
             message="回复完成",
@@ -390,6 +400,16 @@ def analyze(req: AnalyzeRequest):
             preferred_title=str((((saved.get("report") or {}).get("header") or {}).get("name")) or ""),
             background=False,
         )
+    from app.core.agent.memory import maybe_extract_memories_after_turn
+
+    maybe_extract_memories_after_turn(
+        user_text=str(prepared.get("raw_task") or prepared.get("task") or ""),
+        assistant_text=str(saved.get("diagnosis") or ""),
+        scenario=prepared["scenario"],
+        conversation_id=prepared.get("conversation_id"),
+        tool_names=list(saved.get("tool_names") or []),
+        background=True,
+    )
     return ok(
         saved,
         message="分析完成" if not saved.get("degraded") else saved.get("degrade_reason") or "已降级",

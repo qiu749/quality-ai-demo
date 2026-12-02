@@ -1345,6 +1345,12 @@ MEMORY_SCENARIO_LABELS = {
     "general": "通用",
 }
 
+MEMORY_SOURCE_LABELS = {
+    "agent": "对话显式记住",
+    "auto_extract": "后台自动提取",
+    "user": "手动添加",
+}
+
 
 def _public_memory(row: dict[str, Any], *, include_embedding: bool = False) -> dict[str, Any]:
     item = dict(row)
@@ -1353,6 +1359,7 @@ def _public_memory(row: dict[str, Any], *, include_embedding: bool = False) -> d
     item["enabled"] = bool(item.get("enabled", 1))
     item["category_label"] = MEMORY_CATEGORY_LABELS.get(str(item.get("category") or ""), "分析偏好")
     item["scenario_label"] = MEMORY_SCENARIO_LABELS.get(str(item.get("scenario") or ""), "通用")
+    item["source_label"] = MEMORY_SOURCE_LABELS.get(str(item.get("source") or ""), "对话记住")
     exp = item.get("expires_at")
     item["expired"] = bool(exp and str(exp) <= _now())
     try:

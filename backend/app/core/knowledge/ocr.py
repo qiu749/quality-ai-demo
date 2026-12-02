@@ -67,30 +67,60 @@ def ocr_pixmap_array(image: np.ndarray) -> str:
         return ""
     txts = getattr(result, "txts", None) or ()
     boxes = getattr(result, "boxes", None)
-    pairs: list[tuple[float, float, str]] = []
+    img_w = float(image.shape[1]) if image.ndim >= 2 else 0.0
+    items: list[tuple[float, float, float, str]] = []
     for i, txt in enumerate(txts):
         if not txt:
             continue
-        y0, x0 = 0.0, 0.0
+        y0, x0, x1 = 0.0, 0.0, 0.0
         if boxes is not None and i < len(boxes):
             try:
                 box = boxes[i]
                 ys = [float(p[1]) for p in box]
                 xs = [float(p[0]) for p in box]
-                y0, x0 = min(ys), min(xs)
+                y0, x0, x1 = min(ys), min(xs), max(xs)
             except Exception:
                 pass
-        pairs.append((y0, x0, str(txt)))
-    pairs.sort(key=lambda t: (round(t[0] / 16) * 16, t[1]))
-    text = "\n".join(p[2] for p in pairs)
+        items.append((y0, x0, x1, str(txt)))
+
+    ordered = _sort_ocr_reading_order(items, img_w)
+    text = "\n".join(p[3] for p in ordered)
     return _glue_ocr_tokens(text)
 
 
-def ocr_pdf_page(page: Any, *, scale: float = 2.0) -> str:
-    """渲染 PDF 页为图像后在本机识别。不调用外部 OCR 接口。"""
+def _sort_ocr_reading_order(
+    items: list[tuple[float, float, float, str]],
+    img_w: float,
+) -> list[tuple[float, float, float, str]]:
+    """支持单栏与双栏扫描页的阅读顺序排序，防止双栏文字左右错行拼接。"""
+    if len(items) < 4 or img_w <= 100:
+        return sorted(items, key=lambda t: (round(t[0] / 16) * 16, t[1]))
+    mid = img_w * 0.5
+    left = [it for it in items if it[2] <= mid + img_w * 0.04]
+    right = [it for it in items if it[1] >= mid - img_w * 0.04 and it not in left]
+    spanning = [it for it in items if it not in left and it not in right]
+    # 若左右两栏各有至少 2 个独立文本块，且横跨中线的块很少（例如仅顶部大标题），按“页眉横跨 -> 左栏 -> 右栏”排序
+    if len(left) >= 2 and len(right) >= 2 and len(spanning) <= max(2, len(items) // 5):
+        top_y = min(min(it[0] for it in left), min(it[0] for it in right))
+        header = sorted([it for it in spanning if it[0] <= top_y + 24], key=lambda t: (round(t[0] / 16) * 16, t[1]))
+        footer = sorted([it for it in spanning if it[0] > top_y + 24], key=lambda t: (round(t[0] / 16) * 16, t[1]))
+        left_sorted = sorted(left, key=lambda t: (round(t[0] / 16) * 16, t[1]))
+        right_sorted = sorted(right, key=lambda t: (round(t[0] / 16) * 16, t[1]))
+        return header + left_sorted + right_sorted + footer
+    return sorted(items, key=lambda t: (round(t[0] / 16) * 16, t[1]))
+
+
+def ocr_pdf_page(page: Any, *, scale: float = 2.0, max_side_px: int = 2400) -> str:
+    """渲染 PDF 页为图像后在本机识别（按最长边限幅防超大图纸 OOM）。不调用外部 OCR 接口。"""
     import pymupdf
 
-    matrix = pymupdf.Matrix(scale, scale)
+    rect = getattr(page, "rect", None)
+    eff_scale = float(scale)
+    if rect is not None:
+        longest = max(float(rect.width or 0), float(rect.height or 0), 1.0)
+        if longest * eff_scale > max_side_px:
+            eff_scale = max(0.25, max_side_px / longest)
+    matrix = pymupdf.Matrix(eff_scale, eff_scale)
     pix = page.get_pixmap(matrix=matrix, alpha=False)
     if pix.n == 1:
         arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
@@ -103,17 +133,18 @@ def ocr_pdf_page(page: Any, *, scale: float = 2.0) -> str:
 
 
 def compact_qai_codes(text: str) -> str:
-    """把被 OCR 拆成单字的 QAI 标记粘成连续码。"""
+    """把被 OCR 拆成单字的 QAI-XXXX 标记粘成连续码，不误伤普通英文句子。"""
     if not text:
         return ""
 
     def glue(match: re.Match[str]) -> str:
-        compact = re.sub(r"[^A-Za-z0-9-]", "", match.group(0))
+        raw_m = match.group(0)
+        trail = raw_m[len(raw_m.rstrip()):]
+        compact = re.sub(r"[^A-Za-z0-9-]", "", raw_m)
         compact = re.sub(r"-{2,}", "-", compact)
-        # 同时保留去连字符形式，便于和查询对齐：原样连字符版优先
-        return compact.upper() if compact.upper().startswith("QAI") else match.group(0)
+        return (compact.upper() + trail) if compact.upper().startswith("QAI-") else raw_m
 
-    text = re.sub(r"Q(?:\s*A\s*I)(?:[\s\-A-Za-z0-9]+)", glue, text, flags=re.I)
+    text = re.sub(r"Q\s*A\s*I\s*-\s*(?:[A-Za-z0-9]\s*){2,24}(?:-\s*(?:[A-Za-z0-9]\s*){1,16})*", glue, text, flags=re.I)
     return text
 
 

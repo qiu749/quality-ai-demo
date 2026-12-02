@@ -128,15 +128,21 @@ def parse_pdf_to_dir(content: bytes, dest: Path, *, original_name: str = "origin
     try:
         doc = pymupdf.open(stream=content, filetype="pdf")
     except Exception as exc:
+        original.unlink(missing_ok=True)
         raise ValueError("无法打开该 PDF，文件可能已损坏") from exc
 
     try:
-        if doc.is_encrypted and not doc.is_unlocked:
-            raise ValueError("该 PDF 已加密，无法解析")
+        if doc.is_encrypted and getattr(doc, "needs_pass", False):
+            # 仅设权限限制（空用户密码）的工厂受保护 SOP 允许自动解锁只读解析；真正设打开密码的加密文件明确拒绝
+            if not doc.authenticate(""):
+                original.unlink(missing_ok=True)
+                raise ValueError("该 PDF 已加密，无法解析")
         page_count = int(doc.page_count or 0)
         if page_count < 1:
+            original.unlink(missing_ok=True)
             raise ValueError("PDF 没有有效页面")
         if page_count > MAX_PDF_PAGES:
+            original.unlink(missing_ok=True)
             raise ValueError(f"PDF 不能超过 {MAX_PDF_PAGES} 页（当前 {page_count} 页）")
 
         pages_dir = dest / "pages"
@@ -161,7 +167,12 @@ def parse_pdf_to_dir(content: bytes, dest: Path, *, original_name: str = "origin
             page_no = i + 1
             raw = normalize_extracted_text(page.get_text("text") or "")
             md_text = normalize_extracted_text(md_pages.get(page_no, "") or "")
-            digital = md_text or raw
+            # 复杂双栏/旋转页偶发 pymupdf4llm 漏字：若基础文本层显著长于版面 Markdown，优先保留完整基础文本层
+            if md_text and _text_len(raw) > max(LOW_TEXT_CHARS, int(_text_len(md_text) * 2.2)):
+                digital = raw
+                warnings.append(f"第 {page_no} 页版面引擎漏字，已自动回退完整文本层")
+            else:
+                digital = md_text or raw
             used_ocr = False
             ocr_text = ""
             if _text_insufficient(digital):
@@ -248,7 +259,11 @@ def parse_pdf_to_dir(content: bytes, dest: Path, *, original_name: str = "origin
 
         title = _title_hint(content_md, original_name)
         status = "ok"
-        if ocr_skipped and not any(p.get("char_count", 0) > LOW_TEXT_CHARS for p in pages_meta):
+        total_body_chars = sum(int(p.get("char_count") or 0) for p in pages_meta)
+        if total_body_chars == 0 and not tables and not figures:
+            status = "partial"
+            warnings.append("未提取到有效正文、表格或插图，可能是空白页或无法识别的扫描件")
+        elif ocr_skipped and not any(p.get("char_count", 0) > LOW_TEXT_CHARS for p in pages_meta):
             status = "partial"
         elif warnings and not content_md:
             status = "partial"
@@ -397,7 +412,8 @@ def _extract_tables(doc: Any) -> list[dict[str, Any]]:
             continue
         for tab in found.tables:
             try:
-                md = (tab.to_markdown() or "").strip()
+                rows = tab.extract() if hasattr(tab, "extract") else None
+                md = _matrix_to_markdown(rows) if rows else (tab.to_markdown() or "").strip()
             except Exception:
                 md = _matrix_to_markdown(tab.extract() if hasattr(tab, "extract") else [])
             md = normalize_extracted_text(md)
@@ -449,7 +465,10 @@ def _extract_figures(doc: Any, figures_dir: Path, tables: list[dict[str, Any]]) 
                 continue
             try:
                 pix = pymupdf.Pixmap(doc, xref)
-                if pix.n >= 5 or (pix.alpha and pix.n > 3):
+                if pix.colorspace is None:
+                    # 跳过透明蒙版 / 模板掩码图，避免 Pixmap(csRGB) 崩溃
+                    continue
+                if pix.n >= 5 or (pix.alpha and pix.n > 3) or pix.colorspace.n not in {1, 3}:
                     pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
                 if pix.width < MIN_FIGURE_SIDE or pix.height < MIN_FIGURE_SIDE:
                     continue
@@ -472,10 +491,16 @@ def _extract_figures(doc: Any, figures_dir: Path, tables: list[dict[str, Any]]) 
     return figures
 
 
-def _save_page_preview(page: Any, dest: Path) -> None:
+def _save_page_preview(page: Any, dest: Path, *, max_side_px: int = 1600) -> None:
     import pymupdf
 
-    matrix = pymupdf.Matrix(PAGE_PREVIEW_SCALE, PAGE_PREVIEW_SCALE)
+    rect = getattr(page, "rect", None)
+    scale = float(PAGE_PREVIEW_SCALE)
+    if rect is not None:
+        longest = max(float(rect.width or 0), float(rect.height or 0), 1.0)
+        if longest * scale > max_side_px:
+            scale = max(0.2, max_side_px / longest)
+    matrix = pymupdf.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=matrix, alpha=False)
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -591,10 +616,17 @@ def _table_summary(md: str, caption: str, limit: int = 180) -> str:
 def _matrix_to_markdown(rows: list[Any]) -> str:
     cleaned: list[list[str]] = []
     for row in rows or []:
-        cleaned.append([normalize_extracted_text(str(c or "")).replace("\n", " ") for c in row])
+        cells = [
+            normalize_extracted_text(str(c or "")).replace("\n", " ").replace("|", "\\|")
+            for c in (row or [])
+        ]
+        if any(cells):
+            cleaned.append(cells)
     if not cleaned:
         return ""
     width = max(len(r) for r in cleaned)
+    if width < 1:
+        return ""
     cleaned = [r + [""] * (width - len(r)) for r in cleaned]
     header, rest = cleaned[0], cleaned[1:]
     lines = [

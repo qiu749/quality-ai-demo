@@ -429,3 +429,13 @@ def _after_job(job: AnalysisJob) -> None:
             preferred_title=str(header_name or "") if not is_chat else None,
             background=True,
         )
+        from app.core.agent.memory import maybe_extract_memories_after_turn
+
+        maybe_extract_memories_after_turn(
+            user_text=str(request.get("raw_task") or request.get("task") or ""),
+            assistant_text=str((result.get("diagnosis") if not is_chat else result.get("reply")) or assistant_text),
+            scenario=str(request.get("scenario") or "led"),
+            conversation_id=conversation_id,
+            tool_names=list(result.get("tool_names") or []),
+            background=True,
+        )

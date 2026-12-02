@@ -190,7 +190,10 @@ onMounted(load)
     <DataTable v-else :rows="records" :loading="loading" data-qa="memories-table">
       <el-table-column prop="content" label="记忆内容" min-width="240">
         <template #default="{ row }">
-          <span :class="{ 'mem-muted': !row.enabled || row.expired }">{{ row.content }}</span>
+          <div>
+            <span :class="{ 'mem-muted': !row.enabled || row.expired }">{{ row.content }}</span>
+            <span v-if="row.source_label" class="mem-source">{{ row.source_label }}</span>
+          </div>
         </template>
       </el-table-column>
       <el-table-column label="分类" width="96" align="center">
@@ -279,4 +282,5 @@ onMounted(load)
 
 <style scoped>
 .mem-muted { color: var(--muted); text-decoration: line-through; }
+.mem-source { display: inline-block; margin-left: 6px; font-size: 11px; color: var(--muted); background: var(--soft); padding: 1px 6px; border-radius: 5px; }
 </style>
