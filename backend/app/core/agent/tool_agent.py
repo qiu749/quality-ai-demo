@@ -66,7 +66,37 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "save_memory": "写入跨会话长期记忆",
     "search_historical_risks": "查询历史风险台账",
     "load_skill": "加载分析技能 SOP",
+    "predict_quality_ml": "运行真实 MOM 机器学习预测与漂移预警",
 }
+
+ML_TOOL_NAMES = frozenset({"predict_quality_ml"})
+ML_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "predict_quality_ml",
+            "description": (
+                "调用基于真实 MOM 历史数据训练的分检验项残差/分位数机器学习模型（WP100g / BS250G / BS5KG）"
+                "以及无监督机台 EWMA/CUSUM/IsolationForest 漂移监控，预测各机台下一卡最弱点保守下界(P15)、"
+                "综合风险评分、漂移斜率与预计逼近规格下限天数。适用于「预测哪台机台风险最高」「看看模型预测/漂移预警」等问题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "check_item": {
+                        "type": "string",
+                        "enum": ["WP100g", "BS250G", "BS5KG"],
+                        "description": "可选：只看指定检验项；不填则综合返回全部三项的高风险机台 Top 榜单。",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "返回的高风险机台条数，默认 8。",
+                    },
+                },
+            },
+        },
+    }
+]
 
 _GROUP_ZH = {
     "equipment": "按设备",
@@ -1035,6 +1065,91 @@ def run_tool_calling_agent(
         )
         return json.dumps(res_skill, ensure_ascii=False)
 
+    def _execute_ml_tool(raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        step_no = len(calls) + 1
+        req_item = str(raw_args.get("check_item") or "").strip() or None
+        req_top = max(1, min(int(raw_args.get("top_k") or 8), 20))
+        label = _tool_label("predict_quality_ml")
+        arg_summary = f"{req_item or '全部三项'} · Top {req_top}"
+        t0 = time.monotonic()
+        _emit_event(
+            "tool_start",
+            {
+                "step": step_no,
+                "tool": "predict_quality_ml",
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "round": round_no,
+                "reason": reason,
+            },
+        )
+        try:
+            from app.core.ml.process_ml import run_live_ml_forecast
+
+            fc = run_live_ml_forecast(check_item=req_item, top_k=req_top)
+            recs = fc.get("records") or []
+            compact_models = {}
+            for k, v in ((fc.get("summary") or {}).get("models") or {}).items():
+                compact_models[k] = {
+                    "n_total": v.get("n_total"),
+                    "metrics": v.get("metrics"),
+                    "verdict": v.get("verdict"),
+                }
+            outcome = {
+                "ok": True,
+                "trained": fc.get("trained"),
+                "total_machines": fc.get("total_machines"),
+                "high_risk_count": fc.get("high_risk_count"),
+                "medium_risk_count": fc.get("medium_risk_count"),
+                "top_alerts": recs,
+                "model_eval": compact_models,
+                "disclaimer": "预测基于真实 MOM 历史抽检特征与机台因果漂移计算，仅供参考，不含机台数采参数因果推导。",
+            }
+            msg = f"监控 {fc.get('total_machines', 0)} 台次，识别高风险预警 {fc.get('high_risk_count', 0)} 台、关注漂移 {fc.get('medium_risk_count', 0)} 台"
+            avail = True
+            sample_size = fc.get("total_machines")
+        except Exception as exc:  # noqa: BLE001
+            outcome = {"ok": False, "message": f"机器学习预测调用失败：{exc}"}
+            msg = outcome["message"]
+            avail = False
+            sample_size = 0
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        calls.append(
+            {
+                "step": step_no,
+                "tool": "predict_quality_ml",
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "reason": reason,
+                "source": "real_ml",
+                "source_label": "真实 MOM 预测与漂移模型",
+                "sample_size": sample_size,
+                "data_quality": "ok" if avail else "unavailable",
+                "available": avail,
+                "message": msg,
+                "gaps": [],
+                "duration_ms": duration_ms,
+                "result": outcome,
+            }
+        )
+        _emit_event(
+            "tool_end",
+            {
+                "step": step_no,
+                "tool": "predict_quality_ml",
+                "label": label,
+                "arg_summary": arg_summary,
+                "status": "done" if avail else "unavailable",
+                "message": msg,
+                "source_label": "真实 MOM 预测与漂移模型",
+                "sample_size": sample_size,
+                "duration_ms": duration_ms,
+            },
+        )
+        return json.dumps(outcome, ensure_ascii=False, default=str)
+
     filtered_hitl_tools: list[dict[str, Any]] = []
     if callable(hitl_cb):
         for t in HITL_TOOLS:
@@ -1047,6 +1162,7 @@ def run_tool_calling_agent(
 
     active_tools = (
         OPENAI_TOOLS
+        + (ML_TOOLS if norm_scenario == "led" else [])
         + SKILL_TOOLS
         + MEMORY_READ_TOOLS
         + (MEMORY_WRITE_TOOLS if allow_memory_write else [])
@@ -1164,6 +1280,21 @@ def run_tool_calling_agent(
                 fn = tc.get("function") or {}
                 tool_name = str(fn.get("name") or "").strip()
                 raw_args = parse_tool_arguments(fn.get("arguments"))
+
+                if tool_name in ML_TOOL_NAMES:
+                    ml_out = _execute_ml_tool(
+                        raw_args,
+                        reason=f"第 {round_idx + 1} 轮调用真实 MOM 机器学习预测与漂移模型",
+                        round_no=round_idx + 1,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": ml_out,
+                        }
+                    )
+                    continue
 
                 if tool_name in SKILL_TOOL_NAMES:
                     skill_out = _execute_skill_tool(

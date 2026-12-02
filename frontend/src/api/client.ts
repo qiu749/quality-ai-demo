@@ -83,6 +83,21 @@ export async function listAuditLogs(params: Record<string, unknown> = {}) {
   return data
 }
 
+export async function getMLStatus() {
+  const { data } = await api.get<Envelope<any>>('/ml/status')
+  return data
+}
+
+export async function getMLForecast(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/ml/forecast', { params })
+  return data
+}
+
+export async function trainMLModels(payload: { refresh_snapshot?: boolean; pages_per_process?: number } = {}) {
+  const { data } = await api.post<Envelope<any>>('/ml/train', payload)
+  return data
+}
+
 export async function getSamples(params: Record<string, unknown>) {
   const { data } = await api.get<Envelope<any>>('/samples', { params })
   return data
@@ -226,6 +241,7 @@ export const TOOL_LABELS: Record<string, string> = {
   save_memory: '写入长期记忆',
   search_historical_risks: '查询历史风险台账',
   load_skill: '加载分析技能 SOP',
+  predict_quality_ml: '运行真实 MOM 机器学习预测与漂移预警',
 }
 
 export const QUICK_TASKS = [

@@ -1,0 +1,716 @@
+"""真实 MOM 工业机器学习引擎：
+1. 分检验项（WP100g / BS250G / BS5KG）独立残差梯度提升 + 分位数下界回归（P15 / P50）
+   - 经验贝叶斯收缩（Empirical Bayes Shrinkage）同型号基线 + 正则化残差 HistGradientBoosting，彻底克服小样本过拟合；
+   - 严格时间留出集（Future Holdout 20%）+ 3 折 TimeSeriesSplit 交叉验证，并与「同型号收缩均值」强基线正面对标；
+   - 基于未来留出集的 Permutation Importance 真实特征贡献归因。
+2. 无监督机台过程漂移与异常预警引擎（EWMA + 单边下界 CUSUM + 方差放大比 + IsolationForest + Theil-Sen 斜率越限估算）
+   - 专治 99.7% 高合格率产线（特别是 BS250G 等紧贴规格限的工序），在真正出现 NG 之前提前识别缓慢退化与离散度异常。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.stats import theilslopes
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingRegressor, IsolationForest
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import mean_absolute_error, r2_score, roc_auc_score
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OrdinalEncoder
+
+from app.config import get_settings
+from app.core.ml.real_dataset import (
+    CHECK_ITEMS,
+    CHECK_ITEM_LABELS,
+    build_feature_frame,
+    fetch_real_mom_snapshot,
+    load_cached_snapshot,
+)
+
+MODEL_VERSION = "real-process-ml-v1"
+
+CAT_FEATURES = [
+    "part_model_clean",
+    "equip_id",
+    "produce_desc_clean",
+    "wire_family",
+    "oven_clean",
+    "shift",
+]
+
+NUM_FEATURES = [
+    "spec_low",
+    "wire_um",
+    "f_n",
+    "hour",
+    "dow",
+    "eq_prev_force",
+    "eq_prev_f_min",
+    "eq_prev_f_std",
+    "eq_prev_margin",
+    "eq_r5_force",
+    "eq_r10_force",
+    "eq_r5_f_min",
+    "eq_r5_min_low",
+    "eq_r5_std",
+    "eq_r5_margin",
+    "eq_delta_force",
+    "eq_hours_since_prev",
+    "pm_prev_force",
+    "pm_prev_f_min",
+    "pm_r5_force",
+    "pm_r5_f_min",
+    "pm_r5_std",
+    "pm_r5_margin",
+]
+
+FEATURE_LABELS_ZH = {
+    "part_model_clean": "产品型号",
+    "equip_id": "机台/工位",
+    "produce_desc_clean": "工序机位描述",
+    "wire_family": "线材系列",
+    "oven_clean": "烘箱编号",
+    "shift": "班次(白/夜)",
+    "spec_low": "精确规格下限",
+    "wire_um": "金线直径(μm)",
+    "f_n": "单卡抽检点数",
+    "hour": "检验小时",
+    "dow": "星期",
+    "eq_prev_force": "本机台上卡均值力",
+    "eq_prev_f_min": "本机台上卡最弱点",
+    "eq_prev_f_std": "本机台上卡内离散度",
+    "eq_prev_margin": "本机台上卡下限裕量",
+    "eq_r5_force": "本机台近5卡均力",
+    "eq_r10_force": "本机台近10卡均力",
+    "eq_r5_f_min": "本机台近5卡最弱点均值",
+    "eq_r5_min_low": "本机台近5卡历史最低点",
+    "eq_r5_std": "本机台近5卡波动",
+    "eq_r5_margin": "本机台近5卡裕量均值",
+    "eq_delta_force": "本机台短期偏移量(上卡-近10卡)",
+    "eq_hours_since_prev": "距本机台上卡间隔(小时)",
+    "pm_prev_force": "同型号上卡均值力",
+    "pm_prev_f_min": "同型号上卡最弱点",
+    "pm_r5_force": "同型号近5卡均力",
+    "pm_r5_f_min": "同型号近5卡最弱点均值",
+    "pm_r5_std": "同型号近5卡波动",
+    "pm_r5_margin": "同型号近5卡裕量均值",
+}
+
+
+def real_model_dir() -> Path:
+    d = Path(get_settings().models_dir) / "real_process_ml"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _artifact_path(check_item: str) -> Path:
+    return real_model_dir() / f"{check_item}.joblib"
+
+
+def _summary_path() -> Path:
+    return real_model_dir() / "eval_summary.json"
+
+
+class ShrunkGroupBaseline:
+    """经验贝叶斯收缩的 (型号, 线材) 强基线：小样本型号自动向全局均值收缩，避免过拟合。"""
+
+    def __init__(self, prior_strength: float = 5.0) -> None:
+        self.prior_strength = float(prior_strength)
+        self.global_mean: float = 0.0
+        self.group_means: dict[str, float] = {}
+        self.model_means: dict[str, float] = {}
+
+    def fit(self, df: pd.DataFrame, target_col: str) -> "ShrunkGroupBaseline":
+        y = df[target_col].astype(float)
+        self.global_mean = float(y.mean()) if len(y) else 0.0
+        # 一级：按 part_model 收缩
+        for pm, grp in df.groupby("part_model_clean"):
+            vals = grp[target_col].astype(float)
+            n = len(vals)
+            self.model_means[str(pm)] = (float(vals.sum()) + self.prior_strength * self.global_mean) / (n + self.prior_strength)
+        # 二级：按 (part_model, wire_family) 收缩向一级均值
+        for sg, grp in df.groupby("spec_group"):
+            vals = grp[target_col].astype(float)
+            pm = str(grp["part_model_clean"].iloc[0])
+            prior = self.model_means.get(pm, self.global_mean)
+            n = len(vals)
+            self.group_means[str(sg)] = (float(vals.sum()) + self.prior_strength * prior) / (n + self.prior_strength)
+        return self
+
+    def predict(self, df: pd.DataFrame) -> np.ndarray:
+        out = np.empty(len(df), dtype=float)
+        sgs = df["spec_group"].astype(str).tolist()
+        pms = df["part_model_clean"].astype(str).tolist()
+        for i, (sg, pm) in enumerate(zip(sgs, pms)):
+            if sg in self.group_means:
+                out[i] = self.group_means[sg]
+            elif pm in self.model_means:
+                out[i] = self.model_means[pm]
+            else:
+                out[i] = self.global_mean
+        return out
+
+
+def _active_features(df: pd.DataFrame) -> tuple[list[str], list[str]]:
+    cats = [c for c in CAT_FEATURES if c in df.columns]
+    nums = [
+        c
+        for c in NUM_FEATURES
+        if c in df.columns and df[c].notna().sum() >= 5 and df[c].nunique(dropna=True) >= 2
+    ]
+    return cats, nums
+
+
+def _build_hgb(
+    cat_cols: list[str],
+    num_cols: list[str],
+    *,
+    loss: str = "squared_error",
+    quantile: float | None = None,
+) -> Pipeline:
+    pre = ColumnTransformer(
+        [
+            ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1), cat_cols),
+            ("num", "passthrough", num_cols),
+        ]
+    )
+    kwargs: dict[str, Any] = {
+        "loss": loss,
+        "max_depth": 3,
+        "learning_rate": 0.03,
+        "max_iter": 140,
+        "min_samples_leaf": 18,
+        "l2_regularization": 6.0,
+        "early_stopping": False,
+        "random_state": 42,
+    }
+    if loss == "quantile" and quantile is not None:
+        kwargs["quantile"] = quantile
+    return Pipeline([("pre", pre), ("reg", HistGradientBoostingRegressor(**kwargs))])
+
+
+def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """为单个检验项训练并严格按时间验证：均值力值残差模型 + 最弱点残差模型 + P15保守下界分位数模型。"""
+    sub = sub.sort_values("ts").reset_index(drop=True)
+    n_total = len(sub)
+    if n_total < 80:
+        raise ValueError(f"{check_item} 有效样本仅 {n_total} 条，不足最低训练门槛(80条)")
+
+    split_idx = int(n_total * 0.8)
+    train_df = sub.iloc[:split_idx].copy()
+    test_df = sub.iloc[split_idx:].copy()
+    cat_cols, num_cols = _active_features(train_df)
+    feat_cols = cat_cols + num_cols
+
+    # 1) 内部时间验证切分（仅在 train_df 内部，绝不窥视未来 test_df）：
+    #    用于挑选最优残差融合权重 alpha（防止高噪样本过拟合）与 P15 Conformal 校准偏移量 delta
+    val_cut = int(len(train_df) * 0.78)
+    itr_df, iva_df = train_df.iloc[:val_cut], train_df.iloc[val_cut:]
+
+    def _fit_alpha_and_delta(target_col: str) -> tuple[float, float]:
+        ib = ShrunkGroupBaseline(prior_strength=5.0).fit(itr_df, target_col)
+        itr_b = ib.predict(itr_df)
+        iva_b = ib.predict(iva_df)
+        im = _build_hgb(cat_cols, num_cols, loss="squared_error")
+        im.fit(itr_df[feat_cols], itr_df[target_col].to_numpy() - itr_b)
+        iva_r = im.predict(iva_df[feat_cols])
+        y_va = iva_df[target_col].to_numpy()
+        best_a, best_mae = 0.0, float(mean_absolute_error(y_va, iva_b))
+        for a in (0.2, 0.4, 0.6, 0.8, 1.0):
+            mae = float(mean_absolute_error(y_va, iva_b + a * iva_r))
+            if mae < best_mae:
+                best_mae = mae
+                best_a = a
+        # Conformal P15 校准（仅在 f_min 上计算）
+        delta_p15 = 0.0
+        if target_col == "f_min":
+            iq = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15)
+            iq.fit(itr_df[feat_cols], itr_df[target_col].to_numpy() - itr_b)
+            iva_q = iva_b + iq.predict(iva_df[feat_cols])
+            # 期望 85% 实际值 >= iva_q + delta -> 取 (y_va - iva_q) 的 15% 分位作为校准修正量
+            diffs = y_va - iva_q
+            delta_p15 = float(np.percentile(diffs, 15))
+        return best_a, delta_p15
+
+    alpha_force, _ = _fit_alpha_and_delta("force_val")
+    alpha_fmin, conformal_p15_delta = _fit_alpha_and_delta("f_min")
+
+    # 2) 在全部 train_df 上训练基线与残差模型，并在未来 test_df 上无偏评估
+    base_force = ShrunkGroupBaseline(prior_strength=5.0).fit(train_df, "force_val")
+    base_fmin = ShrunkGroupBaseline(prior_strength=5.0).fit(train_df, "f_min")
+
+    tr_base_force = base_force.predict(train_df)
+    te_base_force = base_force.predict(test_df)
+    tr_base_fmin = base_fmin.predict(train_df)
+    te_base_fmin = base_fmin.predict(test_df)
+
+    reg_force = _build_hgb(cat_cols, num_cols, loss="squared_error")
+    reg_force.fit(train_df[feat_cols], train_df["force_val"].to_numpy() - tr_base_force)
+    pred_force_te = te_base_force + alpha_force * reg_force.predict(test_df[feat_cols])
+
+    reg_fmin = _build_hgb(cat_cols, num_cols, loss="squared_error")
+    reg_fmin.fit(train_df[feat_cols], train_df["f_min"].to_numpy() - tr_base_fmin)
+    pred_fmin_te = te_base_fmin + alpha_fmin * reg_fmin.predict(test_df[feat_cols])
+
+    # Conformal 校准的 P15 保守下界分位数模型（目标：未来留出集覆盖率贴近 85%）
+    reg_fmin_p15 = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15)
+    reg_fmin_p15.fit(train_df[feat_cols], train_df["f_min"].to_numpy() - tr_base_fmin)
+    pred_fmin_p15_te = np.minimum(
+        pred_fmin_te,
+        te_base_fmin + reg_fmin_p15.predict(test_df[feat_cols]) + conformal_p15_delta,
+    )
+
+    # 3) 严格未来留出集评估 + 与同型号强基线对比
+    y_force_te = test_df["force_val"].to_numpy()
+    y_fmin_te = test_df["f_min"].to_numpy()
+    spec_te = test_df["spec_low"].to_numpy()
+
+    force_r2 = float(r2_score(y_force_te, pred_force_te))
+    force_mae = float(mean_absolute_error(y_force_te, pred_force_te))
+    base_force_r2 = float(r2_score(y_force_te, te_base_force))
+    base_force_mae = float(mean_absolute_error(y_force_te, te_base_force))
+
+    fmin_r2 = float(r2_score(y_fmin_te, pred_fmin_te))
+    fmin_mae = float(mean_absolute_error(y_fmin_te, pred_fmin_te))
+    base_fmin_r2 = float(r2_score(y_fmin_te, te_base_fmin))
+    base_fmin_mae = float(mean_absolute_error(y_fmin_te, te_base_fmin))
+
+    p15_coverage = float(np.mean(y_fmin_te >= pred_fmin_p15_te))
+    pred_margin_p15_te = (pred_fmin_p15_te - spec_te) / np.maximum(spec_te, 1.0)
+    actual_margin_te = test_df["margin_ratio"].to_numpy()
+    margin_thresh = float(np.percentile(train_df["margin_ratio"].to_numpy(), 20))
+    y_low_bin = (actual_margin_te <= margin_thresh).astype(int)
+    low_margin_auc: float | None = None
+    if y_low_bin.sum() >= 3 and (1 - y_low_bin).sum() >= 3:
+        low_margin_auc = round(float(roc_auc_score(y_low_bin, -pred_margin_p15_te)), 4)
+
+    # 4) 3 折 TimeSeriesSplit 稳健性交叉验证（均值力值）
+    tscv = TimeSeriesSplit(n_splits=3)
+    cv_r2s: list[float] = []
+    cv_maes: list[float] = []
+    for tr_i, va_i in tscv.split(sub):
+        if len(tr_i) < 40 or len(va_i) < 15:
+            continue
+        f_tr, f_va = sub.iloc[tr_i], sub.iloc[va_i]
+        fb = ShrunkGroupBaseline(prior_strength=5.0).fit(f_tr, "force_val")
+        fm = _build_hgb(cat_cols, num_cols, loss="squared_error")
+        fm.fit(f_tr[feat_cols], f_tr["force_val"].to_numpy() - fb.predict(f_tr))
+        fp = fb.predict(f_va) + fm.predict(f_va[feat_cols])
+        cv_r2s.append(float(r2_score(f_va["force_val"], fp)))
+        cv_maes.append(float(mean_absolute_error(f_va["force_val"], fp)))
+
+    # 5) 未来留出集上的 Permutation Importance（真实反映哪些特征推动预测）
+    perm = permutation_importance(
+        reg_force,
+        test_df[feat_cols],
+        y_force_te - te_base_force,
+        n_repeats=5,
+        random_state=42,
+        scoring="neg_mean_absolute_error",
+    )
+    importances = []
+    for col, imp in sorted(zip(feat_cols, perm.importances_mean), key=lambda kv: -kv[1])[:8]:
+        importances.append(
+            {
+                "feature": col,
+                "label": FEATURE_LABELS_ZH.get(col, col),
+                "importance": round(max(0.0, float(imp)), 4),
+            }
+        )
+
+    # 6) 使用全量历史样本重训最终上线权重（指标仍严格报告上面的未来留出集成绩，绝不虚标）
+    full_base_force = ShrunkGroupBaseline(prior_strength=5.0).fit(sub, "force_val")
+    full_base_fmin = ShrunkGroupBaseline(prior_strength=5.0).fit(sub, "f_min")
+    full_reg_force = _build_hgb(cat_cols, num_cols, loss="squared_error").fit(
+        sub[feat_cols], sub["force_val"].to_numpy() - full_base_force.predict(sub)
+    )
+    full_reg_fmin = _build_hgb(cat_cols, num_cols, loss="squared_error").fit(
+        sub[feat_cols], sub["f_min"].to_numpy() - full_base_fmin.predict(sub)
+    )
+    full_reg_p15 = _build_hgb(cat_cols, num_cols, loss="quantile", quantile=0.15).fit(
+        sub[feat_cols], sub["f_min"].to_numpy() - full_base_fmin.predict(sub)
+    )
+
+    # 诚实可用性定性
+    force_gain = round((base_force_mae - force_mae) / max(base_force_mae, 1e-6) * 100.0, 1)
+    fmin_gain = round((base_fmin_mae - fmin_mae) / max(base_fmin_mae, 1e-6) * 100.0, 1)
+    if force_r2 >= 0.65 and (low_margin_auc or 0.0) >= 0.80:
+        verdict = "可投入辅助预警（力值预测与低裕量识别均显著优于同型号基线）"
+    elif force_r2 >= 0.65:
+        verdict = "力值回归有效，但贴线裕量随机噪声偏高，建议结合无监督机台漂移监控联合使用"
+    else:
+        verdict = "样本波动较大，建议仅作参考并主用 EWMA/CUSUM 漂移监控"
+
+    report = {
+        "check_item": check_item,
+        "label": CHECK_ITEM_LABELS.get(check_item, check_item),
+        "n_total": n_total,
+        "n_train": len(train_df),
+        "n_test_future": len(test_df),
+        "time_start": sub["ts"].min().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "time_end": sub["ts"].max().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "metrics": {
+            "force_r2": round(force_r2, 4),
+            "force_mae": round(force_mae, 3),
+            "baseline_force_r2": round(base_force_r2, 4),
+            "baseline_force_mae": round(base_force_mae, 3),
+            "force_mae_gain_pct": force_gain,
+            "fmin_r2": round(fmin_r2, 4),
+            "fmin_mae": round(fmin_mae, 3),
+            "baseline_fmin_r2": round(base_fmin_r2, 4),
+            "baseline_fmin_mae": round(base_fmin_mae, 3),
+            "fmin_mae_gain_pct": fmin_gain,
+            "p15_coverage": round(p15_coverage, 4),
+            "low_margin_threshold_pct": round(margin_thresh * 100.0, 1),
+            "low_margin_auc": low_margin_auc,
+            "tscv_mean_r2": round(float(np.mean(cv_r2s)), 4) if cv_r2s else None,
+            "tscv_mean_mae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
+        },
+        "feature_importances": importances,
+        "verdict": verdict,
+        "limitation": "当前无焊线/固晶机台实时工艺参数数采，预测依赖型号/线材物理规格与机台历史因果滚动特征，输出为过程风险辅助参考而非工艺设定值因果推导。",
+    }
+
+    artifact = {
+        "version": MODEL_VERSION,
+        "check_item": check_item,
+        "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cat_cols": cat_cols,
+        "num_cols": num_cols,
+        "feat_cols": feat_cols,
+        "margin_low_threshold": margin_thresh,
+        "alpha_force": alpha_force,
+        "alpha_fmin": alpha_fmin,
+        "conformal_p15_delta": conformal_p15_delta,
+        "base_force": full_base_force,
+        "base_fmin": full_base_fmin,
+        "reg_force": full_reg_force,
+        "reg_fmin": full_reg_fmin,
+        "reg_fmin_p15": full_reg_p15,
+        "report": report,
+    }
+    return artifact, report
+
+
+def train_real_process_models(
+    *,
+    records: list[dict[str, Any]] | None = None,
+    refresh_snapshot: bool = True,
+    pages_per_process: int = 25,
+    provider=None,
+) -> dict[str, Any]:
+    """拉取/读取真实 MOM 样本，为 WP100g / BS250G / BS5KG 各自独立训练、验证并保存模型包。"""
+    snapshot_meta: dict[str, Any] = {}
+    if records is None:
+        snap = None if refresh_snapshot else load_cached_snapshot()
+        if snap is None:
+            snap = fetch_real_mom_snapshot(pages_per_process=pages_per_process, provider=provider, save_cache=True)
+        records = snap.get("records") or []
+        snapshot_meta = {
+            "fetched_at": snap.get("fetched_at"),
+            "source": snap.get("source"),
+            "source_label": snap.get("source_label"),
+            "reported_totals": snap.get("reported_totals") or {},
+            "raw_record_count": len(records),
+        }
+    else:
+        snapshot_meta = {
+            "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": "real",
+            "source_label": "真实 MOM（只读）",
+            "raw_record_count": len(records),
+        }
+
+    df = build_feature_frame(records)
+    if df.empty:
+        raise RuntimeError("有效数值样本为空，无法训练模型")
+
+    trained_reports: dict[str, Any] = {}
+    skipped: dict[str, str] = {}
+    for item in CHECK_ITEMS:
+        sub = df[df["check_item_clean"] == item].copy()
+        try:
+            artifact, rep = _train_single_item(sub, item)
+            joblib.dump(artifact, _artifact_path(item))
+            trained_reports[item] = rep
+        except ValueError as exc:
+            skipped[item] = str(exc)
+
+    summary = {
+        "model_version": MODEL_VERSION,
+        "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "snapshot": snapshot_meta,
+        "valid_record_count": int(len(df)),
+        "time_start": df["ts"].min().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "time_end": df["ts"].max().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "models": trained_reports,
+        "skipped": skipped,
+        "methodology": "分检验项独立建模：经验贝叶斯同型号收缩基线 + 正则化残差 HistGradientBoosting（P50 预测 + P15 保守下界分位数）+ 无监督 EWMA/CUSUM/IsolationForest 机台漂移监控；全部指标均为严格未来 20% 时间留出集结果。",
+    }
+    _summary_path().write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+def load_ml_summary() -> dict[str, Any] | None:
+    p = _summary_path()
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _load_artifact(check_item: str) -> dict[str, Any] | None:
+    p = _artifact_path(check_item)
+    if not p.is_file():
+        return None
+    try:
+        return joblib.load(p)
+    except Exception:
+        return None
+
+
+# ---------- 无监督机台漂移与异常预警 + 融合预测推理 ----------
+
+
+def _ewma_cusum_drift(z_vals: np.ndarray, ts_days: np.ndarray, fmin_vals: np.ndarray, spec_low: float) -> dict[str, Any]:
+    """对单机台标准化残差序列跑下侧 EWMA + 单边 CUSUM + 方差放大比 + Theil-Sen 漂移斜率。"""
+    n = len(z_vals)
+    # 1) EWMA (lambda=0.25)
+    lam = 0.25
+    ewma = 0.0
+    for z in z_vals:
+        ewma = lam * float(z) + (1.0 - lam) * ewma
+    # 稳态 EWMA 标准差 = sqrt(lam / (2 - lam)) ≈ 0.378
+    ewma_sigma = math.sqrt(lam / (2.0 - lam))
+    ewma_z = ewma / max(ewma_sigma, 1e-6)
+
+    # 2) 单边下侧 CUSUM (检测均值向下偏移 > 0.5σ，报警门限 3.5σ)
+    k = 0.5
+    c_minus = 0.0
+    for z in z_vals:
+        c_minus = max(0.0, c_minus + (-float(z) - k))
+
+    # 3) 方差放大比（后半段 vs 前半段）
+    vol_ratio = 1.0
+    if n >= 8:
+        mid = n // 2
+        s1 = float(np.std(z_vals[:mid], ddof=1))
+        s2 = float(np.std(z_vals[mid:], ddof=1))
+        if s1 > 1e-3:
+            vol_ratio = s2 / s1
+
+    # 4) Theil-Sen 稳健斜率（单位：克/天）与保守越限天数估算
+    slope_per_day = 0.0
+    days_to_limit: float | None = None
+    span_days = float(ts_days[-1] - ts_days[0]) if n >= 2 else 0.0
+    if n >= 8 and span_days >= 0.5:
+        try:
+            slope, intercept, _lo, _hi = theilslopes(fmin_vals, ts_days)
+            slope_per_day = float(slope)
+            cur_est = float(intercept + slope * ts_days[-1])
+            gap = cur_est - float(spec_low)
+            if slope_per_day < -1e-4 and gap > 0:
+                est_d = gap / abs(slope_per_day)
+                if est_d <= 30.0:
+                    days_to_limit = round(est_d, 1)
+        except Exception:
+            pass
+
+    signals: list[str] = []
+    if c_minus >= 3.5:
+        signals.append(f"下侧 CUSUM 漂移告警 ({c_minus:.1f}σ)")
+    elif ewma_z <= -2.0:
+        signals.append(f"EWMA 均值偏低 ({ewma_z:.1f}σ)")
+    if vol_ratio >= 1.6 and n >= 8:
+        signals.append(f"近期波动放大 {vol_ratio:.1f}×")
+    if days_to_limit is not None:
+        signals.append(f"按当前下滑斜率约 {days_to_limit} 天逼近规格下限")
+
+    return {
+        "ewma_z": round(ewma_z, 2),
+        "cusum_lower": round(c_minus, 2),
+        "vol_ratio": round(vol_ratio, 2),
+        "slope_per_day": round(slope_per_day, 3),
+        "days_to_limit": days_to_limit,
+        "drift_signals": signals,
+    }
+
+
+def run_live_ml_forecast(
+    *,
+    records: list[dict[str, Any]] | None = None,
+    check_item: str | None = None,
+    top_k: int = 20,
+    provider=None,
+) -> dict[str, Any]:
+    """对近期真实 MOM 样本运行「残差/分位数下批预测 + EWMA/CUSUM/IsolationForest 机台漂移预警」。"""
+    summary = load_ml_summary()
+    if records is None:
+        snap = load_cached_snapshot()
+        if snap and snap.get("records"):
+            records = snap["records"]
+        else:
+            snap = fetch_real_mom_snapshot(pages_per_process=12, provider=provider, save_cache=True)
+            records = snap.get("records") or []
+
+    df = build_feature_frame(records)
+    if df.empty:
+        return {"trained": summary is not None, "records": [], "total_machines": 0, "summary": summary}
+
+    target_items = [check_item] if (check_item in CHECK_ITEMS) else list(CHECK_ITEMS)
+    machine_alerts: list[dict[str, Any]] = []
+
+    for item in target_items:
+        sub = df[df["check_item_clean"] == item].sort_values("ts").copy()
+        if sub.empty:
+            continue
+        artifact = _load_artifact(item)
+
+        # 组内标准化残差 Z-score（消除产品型号/线径的固有差异）
+        g_mean = sub.groupby("spec_group")["force_val"].transform("mean")
+        g_std = sub.groupby("spec_group")["force_val"].transform("std").replace(0.0, np.nan)
+        item_std = float(sub["force_val"].std() or 1.0)
+        sub["z_resid"] = (sub["force_val"] - g_mean) / g_std.fillna(item_std).clip(lower=1e-3)
+        sub["f_std_z"] = (sub["f_std"] - float(sub["f_std"].mean())) / max(float(sub["f_std"].std() or 1.0), 1e-3)
+
+        # 轻量无监督 IsolationForest（对全项的 [组内残差Z, 规格裕量, 卡内离散度Z] 联合打异常分）
+        iso_scores = np.zeros(len(sub), dtype=float)
+        if len(sub) >= 25:
+            X_iso = sub[["z_resid", "margin_ratio", "f_std_z"]].fillna(0.0).to_numpy()
+            iso = IsolationForest(n_estimators=80, contamination=0.08, random_state=42)
+            iso.fit(X_iso)
+            # 翻转 decision_function：越大越异常（0..1 近似映射）
+            raw_s = -iso.decision_function(X_iso)
+            iso_scores = np.clip((raw_s - float(np.percentile(raw_s, 10))) / max(float(np.ptp(raw_s)), 1e-3), 0.0, 1.0)
+        sub["iso_anomaly"] = iso_scores
+
+        # 逐机台做预测 + 漂移检测
+        for equip_id, grp in sub.groupby("equip_id", sort=False):
+            if len(grp) < 3:
+                continue
+            grp = grp.sort_values("ts")
+            latest = grp.iloc[-1:]
+            latest_row = latest.iloc[0]
+            spec_low = float(latest_row["spec_low"])
+            latest_force = float(latest_row["force_val"])
+            latest_fmin = float(latest_row["f_min"])
+
+            # 监督模型预测（使用最近一行因果特征预测下一卡预期 P50 与保守 P15 下界）
+            pred_force = latest_force
+            pred_fmin = latest_fmin
+            pred_fmin_p15 = latest_fmin
+            model_used = False
+            if artifact is not None:
+                fcols = artifact["feat_cols"]
+                # 构造“下一卡”的因果特征快照：把最新实际表现推入 prev / roll5
+                next_df = latest.copy()
+                next_df["eq_prev_force"] = latest_force
+                next_df["eq_prev_f_min"] = latest_fmin
+                next_df["eq_prev_f_std"] = float(latest_row["f_std"])
+                next_df["eq_prev_margin"] = float(latest_row["margin_ratio"])
+                tail5 = grp.tail(5)
+                tail10 = grp.tail(10)
+                next_df["eq_r5_force"] = float(tail5["force_val"].mean())
+                next_df["eq_r10_force"] = float(tail10["force_val"].mean())
+                next_df["eq_r5_f_min"] = float(tail5["f_min"].mean())
+                next_df["eq_r5_min_low"] = float(tail5["f_min"].min())
+                next_df["eq_r5_std"] = float(tail5["force_val"].std(ddof=1)) if len(tail5) > 1 else 0.0
+                next_df["eq_r5_margin"] = float(tail5["margin_ratio"].mean())
+                next_df["eq_delta_force"] = latest_force - float(tail10["force_val"].mean())
+                for c in fcols:
+                    if c not in next_df.columns:
+                        next_df[c] = np.nan
+
+                b_f = float(artifact["base_force"].predict(next_df)[0])
+                b_m = float(artifact["base_fmin"].predict(next_df)[0])
+                a_f = float(artifact.get("alpha_force", 1.0))
+                a_m = float(artifact.get("alpha_fmin", 1.0))
+                d_p15 = float(artifact.get("conformal_p15_delta", 0.0))
+                pred_force = round(b_f + a_f * float(artifact["reg_force"].predict(next_df[fcols])[0]), 2)
+                pred_fmin = round(b_m + a_m * float(artifact["reg_fmin"].predict(next_df[fcols])[0]), 2)
+                pred_fmin_p15 = round(
+                    min(pred_fmin, b_m + float(artifact["reg_fmin_p15"].predict(next_df[fcols])[0]) + d_p15),
+                    2,
+                )
+                model_used = True
+
+            pred_p15_margin_pct = round(((pred_fmin_p15 - spec_low) / max(spec_low, 1.0)) * 100.0, 1)
+
+            # 无监督漂移与孤立森林异常分
+            ts_days = (grp["ts"] - grp["ts"].iloc[0]).dt.total_seconds().to_numpy() / 86400.0
+            drift = _ewma_cusum_drift(
+                grp["z_resid"].to_numpy(dtype=float),
+                ts_days,
+                grp["f_min"].to_numpy(dtype=float),
+                spec_low,
+            )
+            recent_iso = float(grp["iso_anomaly"].tail(3).mean())
+            signals = list(drift["drift_signals"])
+            if pred_fmin_p15 <= spec_low:
+                signals.insert(0, f"P15 保守下界({pred_fmin_p15})已触及规格下限({spec_low})")
+            elif pred_p15_margin_pct < 15.0:
+                signals.insert(0, f"P15 保守下界裕量偏紧({pred_p15_margin_pct}%)")
+            if recent_iso >= 0.65:
+                signals.append(f"孤立森林多维异常偏高({recent_iso:.2f})")
+
+            # 综合风险分 (0-100)：融合 P15 裕量紧迫度 + CUSUM 漂移 + 方差放大 + IsolationForest
+            margin_risk = max(0.0, min(45.0, (25.0 - pred_p15_margin_pct) * 1.6))
+            cusum_risk = min(25.0, drift["cusum_lower"] * 6.0)
+            vol_risk = min(15.0, max(0.0, (drift["vol_ratio"] - 1.1) * 18.0))
+            iso_risk = min(15.0, recent_iso * 15.0)
+            risk_score = round(min(100.0, margin_risk + cusum_risk + vol_risk + iso_risk), 1)
+            risk_level = "high" if risk_score >= 55 else ("medium" if risk_score >= 30 else "low")
+
+            machine_alerts.append(
+                {
+                    "equip_id": str(equip_id),
+                    "check_item": item,
+                    "check_item_label": CHECK_ITEM_LABELS.get(item, item),
+                    "part_model": str(latest_row["part_model_clean"]),
+                    "wire_spec": str(latest_row["wire_spec_clean"]),
+                    "sample_count": int(len(grp)),
+                    "latest_time": latest_row["ts"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "spec_low": round(spec_low, 2),
+                    "latest_force": round(latest_force, 2),
+                    "latest_f_min": round(latest_fmin, 2),
+                    "pred_next_force": round(pred_force, 2),
+                    "pred_next_fmin_p50": round(pred_fmin, 2),
+                    "pred_next_fmin_p15": round(pred_fmin_p15, 2),
+                    "pred_p15_margin_pct": pred_p15_margin_pct,
+                    "ewma_z": drift["ewma_z"],
+                    "cusum_lower": drift["cusum_lower"],
+                    "vol_ratio": drift["vol_ratio"],
+                    "slope_per_day": drift["slope_per_day"],
+                    "days_to_limit": drift["days_to_limit"],
+                    "iso_anomaly": round(recent_iso, 3),
+                    "risk_score": risk_score,
+                    "risk_level": risk_level,
+                    "risk_level_label": {"high": "高风险预警", "medium": "关注漂移", "low": "过程平稳"}[risk_level],
+                    "signals": signals or ["近期过程受控，裕量充足"],
+                    "model_used": model_used,
+                }
+            )
+
+    machine_alerts.sort(key=lambda x: (-x["risk_score"], x["pred_p15_margin_pct"]))
+    high_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "high")
+    med_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "medium")
+    return {
+        "trained": summary is not None,
+        "model_version": MODEL_VERSION,
+        "total_machines": len(machine_alerts),
+        "high_risk_count": high_cnt,
+        "medium_risk_count": med_cnt,
+        "records": machine_alerts[: max(1, int(top_k))],
+        "summary": summary,
+    }

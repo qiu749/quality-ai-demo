@@ -17,6 +17,8 @@ data/*.sqlite-wal
 data/*.sqlite-shm
 data/artifacts/
 data/models/pull_force/
+data/models/real_process_ml/
+data/ml_cache/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/

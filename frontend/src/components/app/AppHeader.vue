@@ -82,7 +82,7 @@ onBeforeUnmount(() => {
         type="button"
         :class="{ on: route.path.startsWith('/pull-force') || route.path.startsWith('/detail') }"
         @click="router.push('/pull-force')"
-      >拉力预测</button>
+      >ML 预测预警</button>
       <template v-if="authEnabled && currentUser">
         <span class="conn" style="background: var(--soft); color: var(--ink); font-weight: 500">
           {{ currentUser.display_name }} · {{ currentUser.role_label }}
