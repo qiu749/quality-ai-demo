@@ -301,6 +301,10 @@ a { color: inherit; }
   border-color: #cfd9e6;
   background: #f8fafd;
 }
+.tool-activity.is-waiting {
+  border-color: #e9d29c;
+  background: #fffcf3;
+}
 .tool-activity.is-failed {
   border-color: #f0c9c6;
   background: #fff9f8;
@@ -327,6 +331,11 @@ a { color: inherit; }
 }
 .ta-indicator.done { background: var(--ok); }
 .ta-indicator.failed { background: var(--danger); }
+.ta-indicator.waiting {
+  background: #d97706;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.2);
+  animation: ta-pulse 1.4s ease-in-out infinite;
+}
 .ta-indicator.spinning {
   background: var(--accent-2);
   box-shadow: 0 0 0 3px rgba(30, 77, 122, 0.18);
@@ -1138,6 +1147,199 @@ html, body { overflow: hidden; }
 .status-pill { background: none; padding: 0; height: auto; border-radius: 0; font-weight: 500; }
 .status-pill.is-on { background: none; color: var(--ok); }
 .status-pill.is-off { background: none; color: var(--muted); }
+.conn-btn {
+  border: 0;
+  background: transparent;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.conn-btn:hover { background: var(--soft); }
+.range-error {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+/* HITL (Human-in-the-Loop) 交互确认与审批卡片 */
+.hitl-card {
+  background: #ffffff;
+  border: 1px solid #d9e3ef;
+  border-left: 3px solid #d97706;
+  border-radius: 14px;
+  padding: 15px 18px;
+  margin: 8px 0 12px;
+  box-shadow: 0 4px 14px rgba(22, 36, 56, 0.05);
+}
+.hitl-card.is-approval {
+  border-left-color: var(--accent);
+  background: #fbfdff;
+}
+.hitl-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.hitl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #fef3c7;
+  color: #b45309;
+}
+.hitl-card.is-approval .hitl-badge {
+  background: #e3edf8;
+  color: var(--accent);
+}
+.hitl-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.hitl-question {
+  margin: 0 0 10px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink);
+}
+.hitl-context {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+.hitl-plan {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--soft);
+  display: grid;
+  gap: 6px;
+}
+.hitl-plan-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.hitl-plan-row dt { color: var(--muted); }
+.hitl-plan-row dd { margin: 0; color: var(--ink); font-weight: 500; }
+.hitl-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.hitl-option-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.hitl-option-btn:hover:not(:disabled) {
+  border-color: var(--accent-2);
+  background: #f5f8fc;
+  box-shadow: 0 2px 6px rgba(22, 58, 95, 0.08);
+}
+.hitl-option-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.hitl-option-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.hitl-option-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.hitl-input-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.hitl-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--ink);
+  background: #fff;
+}
+.hitl-input:focus {
+  outline: none;
+  border-color: var(--accent-2);
+}
+.hitl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.hitl-btn {
+  border-radius: 10px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.hitl-btn.primary {
+  background: var(--accent);
+  color: #fff;
+}
+.hitl-btn.primary:hover:not(:disabled) {
+  background: var(--accent-2);
+}
+.hitl-btn.secondary {
+  background: #fff;
+  border-color: var(--line);
+  color: var(--ink);
+}
+.hitl-btn.secondary:hover:not(:disabled) {
+  background: var(--soft);
+}
+.hitl-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.hitl-foot {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+}
+.hitl-link {
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.hitl-link:hover:not(:disabled) { color: var(--danger); }
+.hitl-error {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: var(--danger);
+}
 @media (max-width: 1100px) {
   .row-head, .row-item { grid-template-columns: minmax(120px, 1.6fr) 64px 72px minmax(0, 1fr) 36px; }
   .row-head span:nth-child(5), .row-item > span:nth-child(5), .row-head span:nth-child(6), .row-item > span:nth-child(6) { display: none; }

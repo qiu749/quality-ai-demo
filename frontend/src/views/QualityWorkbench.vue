@@ -7,12 +7,15 @@ import {
   analyzeQuality,
   cancelAnalysisJob,
   getAnalysisJob,
+  respondAnalysisJob,
   retryAnalysisJob,
 } from '../api/client'
+import HitlPrompt from '../components/HitlPrompt.vue'
 import ReportRenderer from '../components/report/ReportRenderer.vue'
 import ToolActivity from '../components/ToolActivity.vue'
 import {
   commitDraftIfNeeded,
+  conversations,
   currentId,
   currentThreadId,
   enterDraft,
@@ -22,7 +25,9 @@ import {
 } from '../stores/session'
 
 type RangeKey = '24h' | '7d' | 'custom'
-type JobStatus = '' | 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
+type JobStatus = '' | 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
+
+const LIVE_STATUSES = ['queued', 'running', 'waiting_input', 'cancelling']
 
 interface Turn {
   id: string
@@ -36,6 +41,9 @@ interface Turn {
   error?: string
   steps?: any[]
   intentMode?: 'chat' | 'analysis'
+  pendingInteraction?: any
+  hitlSubmitting?: boolean
+  hitlError?: string
 }
 
 const SUGGESTIONS = [
@@ -54,10 +62,11 @@ const customEnd = ref('')
 const input = ref('')
 const draft = ref('')
 const rangeOpen = ref(false)
+const rangeError = ref('')
 const turns = ref<Turn[]>([])
 const activeJobId = ref('')
-let pollTimer: number | null = null
-let activeEventSource: EventSource | null = null
+const activePolls = new Map<string, number>()
+const activeStreams = new Map<string, EventSource>()
 const threadWrapRef = ref<HTMLElement | null>(null)
 const route = useRoute()
 const router = useRouter()
@@ -69,7 +78,7 @@ const jobOwners = new Map<string, { sessionId: string; turnId: string }>()
 
 const started = computed(() => turns.value.length > 0)
 const lastAssistant = computed(() => [...turns.value].reverse().find((t) => t.role === 'assistant'))
-const analyzing = computed(() => ['queued', 'running', 'cancelling'].includes(lastAssistant.value?.status || ''))
+const analyzing = computed(() => LIVE_STATUSES.includes(lastAssistant.value?.status || ''))
 const canSend = computed(() => !analyzing.value && !sending.value && !!(draft.value.trim() || (!started.value && input.value.trim())))
 
 function hasReport(turn?: Turn) {
@@ -141,6 +150,7 @@ function fromUtcToLocalInput(iso: string) {
 
 function applyPreset(key: RangeKey, keepOpen = false) {
   rangeKey.value = key
+  rangeError.value = ''
   if (key === 'custom') {
     if (!customStart.value || !customEnd.value) {
       customStart.value = fromUtcToLocalInput(startTime.value)
@@ -161,11 +171,26 @@ function applyPreset(key: RangeKey, keepOpen = false) {
   if (!keepOpen) rangeOpen.value = false
 }
 
-function applyCustom() {
-  if (!customStart.value || !customEnd.value) return
-  startTime.value = toUtcZ(new Date(customStart.value))
-  endTime.value = toUtcZ(new Date(customEnd.value))
+function applyCustom(): boolean {
+  if (!customStart.value || !customEnd.value) {
+    rangeError.value = ''
+    return true
+  }
+  const s = new Date(customStart.value)
+  const e = new Date(customEnd.value)
+  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+    rangeError.value = '时间格式无效，请重新选择'
+    return false
+  }
+  if (s.getTime() > e.getTime()) {
+    rangeError.value = '开始时间不能晚于结束时间'
+    return false
+  }
+  rangeError.value = ''
+  startTime.value = toUtcZ(s)
+  endTime.value = toUtcZ(e)
   rangeKey.value = 'custom'
+  return true
 }
 
 function onScene(next: 'led' | 'smt') {
@@ -198,23 +223,35 @@ function payload(task: string, followUpOf?: number) {
   return body
 }
 
-function stopPoll() {
-  if (pollTimer != null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
+function stopPoll(jobId?: string) {
+  if (jobId) {
+    const timer = activePolls.get(jobId)
+    if (timer != null) {
+      window.clearInterval(timer)
+      activePolls.delete(jobId)
+    }
+    return
   }
+  activePolls.forEach((timer) => window.clearInterval(timer))
+  activePolls.clear()
 }
 
-function stopStream() {
-  if (activeEventSource) {
-    activeEventSource.close()
-    activeEventSource = null
+function stopStream(jobId?: string) {
+  if (jobId) {
+    const es = activeStreams.get(jobId)
+    if (es) {
+      es.close()
+      activeStreams.delete(jobId)
+    }
+    return
   }
+  activeStreams.forEach((es) => es.close())
+  activeStreams.clear()
 }
 
-function stopTracking() {
-  stopStream()
-  stopPoll()
+function stopTracking(jobId?: string) {
+  stopStream(jobId)
+  stopPoll(jobId)
 }
 
 function findTurn(jobId: string) {
@@ -237,6 +274,14 @@ function applyJobToTurn(job: any) {
     turn.intentMode = 'analysis'
   }
   turn.message = job.progress?.message || job.message || ''
+  if (job.status === 'waiting_input') {
+    turn.pendingInteraction = job.pending_interaction || turn.pendingInteraction || null
+    nextTick(scrollThreadToBottom)
+  } else {
+    turn.pendingInteraction = null
+    turn.hitlSubmitting = false
+    turn.hitlError = ''
+  }
   const calls = job.result?.tool_calls || job.progress?.calls || job.result?.report?.investigation || []
   if (calls.length) {
     turn.steps = calls.map((c: any) => ({ ...c, status: c.status || 'done' }))
@@ -249,7 +294,7 @@ function applyJobToTurn(job: any) {
   if (job.status === 'failed') turn.error = job.error ? `分析失败：${job.error}` : '分析失败，请重试。'
   if (job.status === 'cancelled') turn.error = '分析已取消。'
   if (['completed', 'failed', 'cancelled'].includes(job.status)) {
-    stopTracking()
+    stopTracking(job.job_id)
     if (job.status === 'completed') {
       refreshConversations().catch(() => {})
       // LLM 异步生成会话标题后，延迟再刷新一次侧边栏标题
@@ -265,6 +310,7 @@ async function poll(jobId: string) {
     const res = await getAnalysisJob(jobId)
     if (res.ok) applyJobToTurn(res.data)
     else {
+      stopTracking(jobId)
       const turn = findTurn(jobId)
       if (turn) {
         turn.status = 'failed'
@@ -272,6 +318,19 @@ async function poll(jobId: string) {
       }
     }
   } catch (e: any) {
+    stopTracking(jobId)
+    const owner = jobOwners.get(jobId)
+    if (owner?.sessionId) {
+      try {
+        const item = await openConversation(owner.sessionId)
+        const loaded = turnsFromMessages(item.messages || [])
+        turnsCache.set(owner.sessionId, loaded)
+        if (currentId.value === owner.sessionId) turns.value = loaded
+        return
+      } catch {
+        /* ignore */
+      }
+    }
     const turn = findTurn(jobId)
     if (turn) {
       turn.status = 'failed'
@@ -281,19 +340,21 @@ async function poll(jobId: string) {
 }
 
 function startPoll(jobId: string) {
-  stopPoll()
-  pollTimer = window.setInterval(() => poll(jobId), 450)
+  stopPoll(jobId)
+  const timer = window.setInterval(() => poll(jobId), 450)
+  activePolls.set(jobId, timer)
   poll(jobId)
 }
 
 function startStream(jobId: string) {
-  stopTracking()
+  if (activeStreams.has(jobId)) return
+  stopPoll(jobId)
   if (typeof EventSource === 'undefined') {
     startPoll(jobId)
     return
   }
   const es = new EventSource(`/api/agent/jobs/${encodeURIComponent(jobId)}/stream`)
-  activeEventSource = es
+  activeStreams.set(jobId, es)
   let finished = false
 
   es.addEventListener('status', (ev: MessageEvent) => {
@@ -301,11 +362,38 @@ function startStream(jobId: string) {
     if (!turn) return
     try {
       const data = JSON.parse(ev.data)
-      if (turn.status === 'queued') turn.status = 'running'
+      if (data.status) turn.status = data.status
+      else if (turn.status === 'queued') turn.status = 'running'
       if (data.message) turn.message = data.message
     } catch {
       /* ignore */
     }
+  })
+
+  es.addEventListener('hitl_request', (ev: MessageEvent) => {
+    const turn = findTurn(jobId)
+    if (!turn) return
+    try {
+      const data = JSON.parse(ev.data)
+      turn.status = 'waiting_input'
+      turn.pendingInteraction = data
+      turn.hitlSubmitting = false
+      turn.hitlError = ''
+      turn.message = data?.title || '等待你的确认…'
+      nextTick(scrollThreadToBottom)
+    } catch {
+      /* ignore */
+    }
+  })
+
+  es.addEventListener('hitl_resolved', () => {
+    const turn = findTurn(jobId)
+    if (!turn) return
+    turn.pendingInteraction = null
+    turn.hitlSubmitting = false
+    turn.hitlError = ''
+    if (turn.status === 'waiting_input') turn.status = 'running'
+    turn.message = '已收到确认，正在继续分析'
   })
 
   es.addEventListener('tool_start', (ev: MessageEvent) => {
@@ -383,7 +471,7 @@ function startStream(jobId: string) {
 
   es.addEventListener('done', (ev: MessageEvent) => {
     finished = true
-    stopStream()
+    stopStream(jobId)
     try {
       const data = JSON.parse(ev.data)
       if (data.job) applyJobToTurn(data.job)
@@ -395,7 +483,7 @@ function startStream(jobId: string) {
 
   es.onerror = () => {
     if (finished) return
-    stopStream()
+    stopStream(jobId)
     // SSE 连接断开时无缝回退轮询，保证不丢结果
     startPoll(jobId)
   }
@@ -404,6 +492,10 @@ function startStream(jobId: string) {
 async function startAnalysis(task: string, followUp = false) {
   const text = task.trim()
   if (!text || analyzing.value || sending.value) return
+  if (rangeKey.value === 'custom' && !applyCustom()) {
+    rangeOpen.value = true
+    return
+  }
   sending.value = true
   rangeOpen.value = false
   const followId = followUp
@@ -467,11 +559,39 @@ function submitFollow() {
   draft.value = ''
 }
 
-async function cancelActive() {
-  const jobId = lastAssistant.value?.jobId || activeJobId.value
+async function respondHitl(
+  turn: Turn,
+  resPayload: { decision: 'reply' | 'approve' | 'reject'; selected_option?: string; text?: string },
+) {
+  if (!turn.jobId || turn.hitlSubmitting) return
+  turn.hitlSubmitting = true
+  turn.hitlError = ''
+  try {
+    const res = await respondAnalysisJob(turn.jobId, {
+      interaction_id: turn.pendingInteraction?.id,
+      ...resPayload,
+    })
+    if (res.ok && res.data) {
+      applyJobToTurn(res.data)
+    } else {
+      turn.hitlError = res.message || '提交确认失败，请重试'
+      turn.hitlSubmitting = false
+    }
+  } catch (e: any) {
+    turn.hitlError = e?.response?.data?.message || e?.message || '提交确认失败，请重试'
+    turn.hitlSubmitting = false
+  }
+}
+
+async function cancelActive(targetTurn?: Turn) {
+  const jobId = targetTurn?.jobId || lastAssistant.value?.jobId || activeJobId.value
   if (!jobId) return
-  const turn = findTurn(jobId)
-  if (turn) turn.status = 'cancelling'
+  const turn = targetTurn || findTurn(jobId)
+  if (turn) {
+    turn.status = 'cancelling'
+    turn.pendingInteraction = null
+    turn.hitlSubmitting = false
+  }
   try {
     const res = await cancelAnalysisJob(jobId)
     if (res.ok) applyJobToTurn(res.data)
@@ -480,33 +600,82 @@ async function cancelActive() {
   }
 }
 
-async function retryActive() {
-  const jobId = lastAssistant.value?.jobId || activeJobId.value
-  if (!jobId) return
-  const turn = lastAssistant.value
-  if (turn) {
-    turn.status = 'queued'
-    turn.error = ''
-    turn.message = '正在重新开始分析'
+function findPreviousUserText(turn?: Turn): string {
+  if (!turn) return ''
+  const idx = turns.value.findIndex((t) => t.id === turn.id)
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (turns.value[i].role === 'user' && turns.value[i].text.trim()) {
+      return turns.value[i].text.trim()
+    }
   }
+  return ''
+}
+
+async function retryActive(targetTurn?: Turn) {
+  const turn = targetTurn || lastAssistant.value
+  const jobId = turn?.jobId || activeJobId.value
+  if (!turn) return
+  if (rangeKey.value === 'custom' && !applyCustom()) {
+    rangeOpen.value = true
+    return
+  }
+  turn.status = 'queued'
+  turn.error = ''
+  turn.pendingInteraction = null
+  turn.hitlError = ''
+  turn.steps = []
+  turn.streamingText = ''
+  turn.message = '正在重新开始分析'
+
+  const bindNewJob = (job: any) => {
+    turn.jobId = job.job_id
+    activeJobId.value = job.job_id
+    if (currentId.value) {
+      jobOwners.set(job.job_id, { sessionId: currentId.value, turnId: turn.id })
+    }
+    applyJobToTurn(job)
+    if (!['completed', 'failed', 'cancelled'].includes(job.status)) startStream(job.job_id)
+  }
+
   try {
-    const res = await retryAnalysisJob(jobId)
-    if (!res.ok || !res.data?.job_id) {
-      if (turn) {
-        turn.status = 'failed'
-        turn.error = res.message || '重试失败'
+    if (jobId) {
+      const res = await retryAnalysisJob(jobId)
+      if (res.ok && res.data?.job_id) {
+        bindNewJob(res.data)
+        return
       }
+      turn.status = 'failed'
+      turn.error = res.message || '重试失败'
       return
     }
-    if (turn) turn.jobId = res.data.job_id
-    activeJobId.value = res.data.job_id
-    applyJobToTurn(res.data)
-    if (!['completed', 'failed', 'cancelled'].includes(res.data.status)) startStream(res.data.job_id)
+    throw { response: { status: 404 } }
   } catch (e: any) {
-    if (turn) {
-      turn.status = 'failed'
-      turn.error = e?.response?.data?.message || e.message || '重试失败'
+    // 后端重启导致内存中的旧 job 失效（404）时，无缝用上一条用户提问重新发起分析
+    if (e?.response?.status === 404) {
+      const prevText = findPreviousUserText(turn)
+      if (prevText) {
+        try {
+          const idx = turns.value.findIndex((t) => t.id === turn.id)
+          const priorReport = [...turns.value.slice(0, Math.max(0, idx))]
+            .reverse()
+            .find((t) => t.role === 'assistant' && t.result?.analysis_id)?.result?.analysis_id
+          const res = await analyzeQuality(payload(prevText, priorReport))
+          if (res.ok && res.data?.job_id) {
+            bindNewJob(res.data)
+            return
+          }
+          turn.status = 'failed'
+          turn.error = res.message || '重试失败'
+          return
+        } catch (err2: any) {
+          turn.status = 'failed'
+          turn.error = err2?.response?.data?.message || err2?.message || '重试失败'
+          return
+        }
+      }
     }
+    turn.status = 'failed'
+    turn.error = e?.response?.data?.message || e?.message || '重试失败'
   }
 }
 
@@ -520,7 +689,8 @@ function turnsFromMessages(messages: any[]) {
     error: m.error || '',
     result: m.result,
     intentMode: m.result?.response_type === 'chat' ? 'chat' : 'analysis',
-    message: '',
+    pendingInteraction: m.pending_interaction || null,
+    message: m.status === 'waiting_input' ? (m.pending_interaction?.title || '等待你的确认…') : '',
     steps: (m.result?.tool_calls || m.result?.report?.investigation || m.result?.report?.evidence || []).map((s: any) => ({
       ...s,
       status: s.status || 'done',
@@ -542,8 +712,18 @@ async function restoreFromQuery(id?: string) {
     return
   }
   const cached = turnsCache.get(convId)
-  if (cached && cached.some((t) => ['queued', 'running', 'cancelling'].includes(t.status || ''))) {
+  const hasLiveStream = !!(
+    cached &&
+    cached.some(
+      (t) =>
+        LIVE_STATUSES.includes(t.status || '') &&
+        t.jobId &&
+        (activeStreams.has(t.jobId) || activePolls.has(t.jobId)),
+    )
+  )
+  if (hasLiveStream && cached) {
     turns.value = cached
+    currentId.value = convId
     return
   }
   loadingSession.value = true
@@ -551,18 +731,26 @@ async function restoreFromQuery(id?: string) {
     const item = await openConversation(convId)
     const loaded = turnsFromMessages(item.messages || [])
     const latestCached = turnsCache.get(convId)
-    if (
+    const serverInFlight = loaded.some((t) => LIVE_STATUSES.includes(t.status || ''))
+    const cacheHasLiveStream = !!(
       latestCached &&
-      (latestCached.length > loaded.length ||
-        latestCached.some((t) => ['queued', 'running', 'cancelling'].includes(t.status || '')))
-    ) {
+      latestCached.some(
+        (t) =>
+          LIVE_STATUSES.includes(t.status || '') &&
+          t.jobId &&
+          (activeStreams.has(t.jobId) || activePolls.has(t.jobId)),
+      )
+    )
+    // 只有服务端仍未完成且本地有活跃流时才保留缓存；服务端已完成时永远以服务端结果为准，杜绝卡死在旧“正在分析”状态
+    if (serverInFlight && cacheHasLiveStream && latestCached) {
       turns.value = latestCached
     } else {
       turns.value = loaded
       turnsCache.set(convId, loaded)
     }
     const last = [...turns.value].reverse().find((t) => t.role === 'assistant')
-    if (last?.jobId && last.status && ['queued', 'running', 'cancelling'].includes(last.status)) {
+    if (last?.jobId && last.status && LIVE_STATUSES.includes(last.status)) {
+      jobOwners.set(last.jobId, { sessionId: convId, turnId: last.id })
       startStream(last.jobId)
     }
   } finally {
@@ -574,6 +762,20 @@ function onDocClick(e: MouseEvent) {
   const t = e.target as HTMLElement
   if (!t.closest('.range-wrap')) rangeOpen.value = false
 }
+
+watch(
+  () => conversations.value.map((c) => c.id),
+  (ids) => {
+    const liveIds = new Set(ids)
+    for (const [jid, owner] of [...jobOwners.entries()]) {
+      if (owner.sessionId && !liveIds.has(owner.sessionId)) {
+        stopTracking(jid)
+        jobOwners.delete(jid)
+        turnsCache.delete(owner.sessionId)
+      }
+    }
+  },
+)
 
 watch(
   () => route.query.c,
@@ -643,6 +845,7 @@ onBeforeUnmount(() => {
               <div class="custom-dates" v-if="rangeKey === 'custom'">
                 <label>开始<input type="datetime-local" v-model="customStart" @change="applyCustom" /></label>
                 <label>结束<input type="datetime-local" v-model="customEnd" @change="applyCustom" /></label>
+                <p v-if="rangeError" class="range-error">{{ rangeError }}</p>
               </div>
             </div>
           </div>
@@ -675,8 +878,17 @@ onBeforeUnmount(() => {
                 :steps="turn.steps"
                 :error="turn.error"
                 :intent-mode="turn.intentMode"
-                @cancel="cancelActive"
-                @retry="retryActive"
+                @cancel="cancelActive(turn)"
+                @retry="retryActive(turn)"
+              />
+
+              <HitlPrompt
+                v-if="turn.status === 'waiting_input' && turn.pendingInteraction"
+                :interaction="turn.pendingInteraction"
+                :submitting="turn.hitlSubmitting"
+                :error="turn.hitlError"
+                @respond="(p) => respondHitl(turn, p)"
+                @cancel="cancelActive(turn)"
               />
 
               <div
@@ -739,6 +951,7 @@ onBeforeUnmount(() => {
               <div class="custom-dates" v-if="rangeKey === 'custom'">
                 <label>开始<input type="datetime-local" v-model="customStart" @change="applyCustom" /></label>
                 <label>结束<input type="datetime-local" v-model="customEnd" @change="applyCustom" /></label>
+                <p v-if="rangeError" class="range-error">{{ rangeError }}</p>
               </div>
             </div>
           </div>

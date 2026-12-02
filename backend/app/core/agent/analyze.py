@@ -1153,6 +1153,7 @@ def run_analysis(
     provider=None,
     progress_cb=None,
     event_cb=None,
+    hitl_cb=None,
     cancel_event=None,
     thread_id: str | None = None,
     conversation_id: str | None = None,
@@ -1190,6 +1191,7 @@ def run_analysis(
                 provider=provider,
                 progress_cb=progress_cb,
                 event_cb=event_cb,
+                hitl_cb=hitl_cb,
                 cancel_event=cancel_event,
                 thread_id=tid,
                 conversation_id=conversation_id,
@@ -1248,7 +1250,7 @@ def run_analysis(
         "thread_id": tid,
     }
     try:
-        with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE):
+        with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE, cancel_event=cancel_event):
             result = graph.invoke(state, config={"configurable": {"thread_id": tid}})
     finally:
         _CTX_PROVIDER.reset(tokens[0])

@@ -115,12 +115,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_INIT_PATHS: set[str] = set()
+_INIT_LOCK = __import__("threading").Lock()
+
+
 def _ensure(conn: sqlite3.Connection) -> None:
-    conn.executescript(SCHEMA)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_documents)").fetchall()}
-    for name, typ in _NEW_COLUMNS.items():
-        if name not in cols:
-            conn.execute(f"ALTER TABLE knowledge_documents ADD COLUMN {name} {typ}")
+    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+    if key in _INIT_PATHS:
+        return
+    with _INIT_LOCK:
+        if key not in _INIT_PATHS:
+            conn.executescript(SCHEMA)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_documents)").fetchall()}
+            for name, typ in _NEW_COLUMNS.items():
+                if name not in cols:
+                    conn.execute(f"ALTER TABLE knowledge_documents ADD COLUMN {name} {typ}")
+            _INIT_PATHS.add(key)
 
 
 def _connect() -> sqlite3.Connection:

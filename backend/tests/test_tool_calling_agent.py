@@ -453,3 +453,316 @@ def test_job_sse_stream_emits_tool_events_tokens_and_done(tool_agent_env, monkey
     assert "event: done" in raw
     assert "获取检验合格率概览" in raw
     assert "近一周共抽检 " in raw
+
+
+def _wait_for_job_status(client: TestClient, job_id: str, targets: set[str], timeout_sec: float = 5.0) -> dict:
+    import time
+
+    deadline = time.monotonic() + timeout_sec
+    last = {}
+    while time.monotonic() < deadline:
+        r = client.get(f"/api/agent/jobs/{job_id}")
+        assert r.status_code == 200
+        last = r.json()["data"]
+        if last["status"] in targets:
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not reach {targets}, last={last.get('status')}")
+
+
+def test_hitl_clarification_pause_and_resume(tool_agent_env, monkeypatch):
+    step = {"n": 0}
+    seen_tool_payloads: list[dict] = []
+
+    def fake_turn(**kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            # 确认交互模式下已暴露 HITL 工具
+            tool_names = [t["function"]["name"] for t in (kwargs.get("tools") or [])]
+            assert "ask_user_clarification" in tool_names
+            assert "propose_scheduled_patrol" in tool_names
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "hitl_c1",
+                        "type": "function",
+                        "function": {
+                            "name": "ask_user_clarification",
+                            "arguments": json.dumps(
+                                {
+                                    "title": "请确认重点排查维度",
+                                    "question": "当前你想优先排查哪一个方向？",
+                                    "options": [
+                                        {"id": "equip", "label": "按设备机台对比", "description": "找出偏低机台"},
+                                        {"id": "force", "label": "按推拉力裕量分析", "description": "检查近限波动"},
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+                "finish_reason": "tool_calls",
+            }
+        for m in kwargs["messages"]:
+            if m.get("role") == "tool" and m.get("tool_call_id") == "hitl_c1":
+                seen_tool_payloads.append(json.loads(m["content"]))
+        return {
+            "content": "已按你选择的「按设备机台对比」方向整理说明。",
+            "tool_calls": [],
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", fake_turn)
+    client = TestClient(app)
+    conv = client.post("/api/conversations", json={"title": "HITL测试", "scenario": "led"}).json()["data"]
+    started = client.post(
+        "/api/agent/analyze",
+        json={"scenario": "led", "task": "帮我查一下", "conversation_id": conv["id"], "async_mode": True},
+    )
+    assert started.status_code == 200
+    job_id = started.json()["data"]["job_id"]
+
+    waiting = _wait_for_job_status(client, job_id, {"waiting_input"})
+    inter = waiting["pending_interaction"]
+    assert inter["kind"] == "clarification"
+    assert inter["title"] == "请确认重点排查维度"
+    assert len(inter["options"]) == 2
+
+    # 刷新会话接口也应携带 pending_interaction，保证刷新不丢 HITL 卡片
+    conv_detail = client.get(f"/api/conversations/{conv['id']}").json()["data"]
+    asst_msg = [m for m in conv_detail["messages"] if m["role"] == "assistant"][-1]
+    assert asst_msg["status"] == "waiting_input"
+    assert asst_msg["pending_interaction"]["id"] == inter["id"]
+
+    resp = client.post(
+        f"/api/agent/jobs/{job_id}/respond",
+        json={"interaction_id": inter["id"], "decision": "reply", "selected_option": "按设备机台对比"},
+    )
+    assert resp.status_code == 200
+
+    done = _wait_for_job_status(client, job_id, {"completed"})
+    assert seen_tool_payloads and seen_tool_payloads[-1]["selected_option"] == "按设备机台对比"
+    assert "按设备机台对比" in (done["result"].get("reply") or "")
+
+    # SSE 重放历史事件应包含 hitl_request、hitl_resolved、done
+    with client.stream("GET", f"/api/agent/jobs/{job_id}/stream") as stream_resp:
+        raw = "".join(stream_resp.iter_text())
+    assert "event: hitl_request" in raw
+    assert "event: hitl_resolved" in raw
+    assert "event: done" in raw
+
+
+def test_hitl_patrol_approval_creates_and_rejection_skips(tool_agent_env, monkeypatch):
+    from app.db import copilot as conv_store
+
+    monkeypatch.setattr("app.core.scheduler.sync_task_job", lambda task: None)
+
+    def make_fake_turn():
+        step = {"n": 0}
+
+        def _turn(**kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "patrol_1",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_scheduled_patrol",
+                                "arguments": json.dumps(
+                                    {
+                                        "name": "每日 LED 推拉力巡检",
+                                        "scenario": "led",
+                                        "instruction": "分析近24小时LED推拉力过程风险",
+                                        "frequency": "daily",
+                                        "run_time": "08:30",
+                                        "window_spec": "last_24h",
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                }
+            tool_msg = next(m["content"] for m in kwargs["messages"] if m.get("role") == "tool")
+            parsed = json.loads(tool_msg)
+            return {"content": parsed.get("message") or "已处理", "tool_calls": [], "finish_reason": "stop"}
+
+        return _turn
+
+    client = TestClient(app)
+
+    # 1) 拒绝：不得写入 scheduled_tasks
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", make_fake_turn())
+    j1 = client.post("/api/agent/analyze", json={"scenario": "led", "task": "每天8点半帮我巡检LED推拉力", "async_mode": True}).json()["data"]["job_id"]
+    w1 = _wait_for_job_status(client, j1, {"waiting_input"})
+    assert w1["pending_interaction"]["kind"] == "approval"
+    r1 = client.post(
+        f"/api/agent/jobs/{j1}/respond",
+        json={"interaction_id": w1["pending_interaction"]["id"], "decision": "reject"},
+    )
+    assert r1.status_code == 200
+    d1 = _wait_for_job_status(client, j1, {"completed"})
+    assert "未批准" in (d1["result"].get("reply") or "")
+    assert len(conv_store.list_scheduled_tasks()) == 0
+
+    # 2) 批准：写入 scheduled_tasks
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", make_fake_turn())
+    j2 = client.post("/api/agent/analyze", json={"scenario": "led", "task": "每天8点半帮我巡检LED推拉力", "async_mode": True}).json()["data"]["job_id"]
+    w2 = _wait_for_job_status(client, j2, {"waiting_input"})
+    r2 = client.post(
+        f"/api/agent/jobs/{j2}/respond",
+        json={"interaction_id": w2["pending_interaction"]["id"], "decision": "approve"},
+    )
+    assert r2.status_code == 200
+    d2 = _wait_for_job_status(client, j2, {"completed"})
+    assert "已获人工批准" in (d2["result"].get("reply") or "")
+    tasks = conv_store.list_scheduled_tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["name"] == "每日 LED 推拉力巡检"
+
+
+def test_hitl_cancel_and_delete_conversation_wake_immediately(tool_agent_env, monkeypatch):
+    def wait_turn(**kwargs):
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "wait_1",
+                    "type": "function",
+                    "function": {
+                        "name": "ask_user_clarification",
+                        "arguments": json.dumps({"question": "请确认？", "options": [{"id": "a", "label": "选项A"}]}),
+                    },
+                }
+            ],
+            "finish_reason": "tool_calls",
+        }
+
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", wait_turn)
+    client = TestClient(app)
+
+    # 1) 等待输入时点击取消 -> 立即退出为 cancelled
+    j1 = client.post("/api/agent/analyze", json={"scenario": "led", "task": "查一下", "async_mode": True}).json()["data"]["job_id"]
+    _wait_for_job_status(client, j1, {"waiting_input"})
+    c1 = client.post(f"/api/agent/jobs/{j1}/cancel")
+    assert c1.status_code == 200
+    done1 = _wait_for_job_status(client, j1, {"cancelled"}, timeout_sec=3.0)
+    assert done1["status"] == "cancelled"
+
+    # 2) 删除会话 -> 自动取消该会话内等待中的任务
+    conv = client.post("/api/conversations", json={"title": "待删除会话", "scenario": "led"}).json()["data"]
+    j2 = client.post(
+        "/api/agent/analyze",
+        json={"scenario": "led", "task": "查一下", "conversation_id": conv["id"], "async_mode": True},
+    ).json()["data"]["job_id"]
+    _wait_for_job_status(client, j2, {"waiting_input"})
+    del_resp = client.delete(f"/api/conversations/{conv['id']}")
+    assert del_resp.status_code == 200
+    done2 = _wait_for_job_status(client, j2, {"cancelled"}, timeout_sec=3.0)
+    assert done2["status"] == "cancelled"
+
+
+def test_single_tool_exception_is_isolated_and_agent_recovers(tool_agent_env, monkeypatch):
+    from app.core.quality import tools as quality_tools
+
+    real_run_tool = quality_tools.run_tool
+
+    def flaky_run_tool(name, **kwargs):
+        if name == "get_defect_distribution":
+            raise RuntimeError("模拟单工具异常")
+        return real_run_tool(name, **kwargs)
+
+    step = {"n": 0}
+
+    def fake_turn(**kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {"id": "e1", "type": "function", "function": {"name": "get_defect_distribution", "arguments": "{}"}},
+                    {"id": "e2", "type": "function", "function": {"name": "get_yield_summary", "arguments": "{}"}},
+                ],
+                "finish_reason": "tool_calls",
+            }
+        # 校验异常工具已以 available=False 反馈给模型，未崩溃
+        tool_msgs = [json.loads(m["content"]) for m in kwargs["messages"] if m.get("role") == "tool"]
+        assert any(t.get("available") is False and "执行失败" in (t.get("message") or "") for t in tool_msgs)
+        return {"content": "不良分布接口本次异常，已基于检验合格率汇总给出结果。", "tool_calls": [], "finish_reason": "stop"}
+
+    monkeypatch.setattr("app.core.agent.tool_agent.run_tool", flaky_run_tool)
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", fake_turn)
+    client = TestClient(app)
+    resp = client.post("/api/agent/analyze", json={"scenario": "led", "task": "看看良率和不良分布", "async_mode": False})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["response_type"] == "report"
+    assert any(c["tool"] == "get_defect_distribution" and c["available"] is False for c in data["tool_calls"])
+
+
+def test_inverted_time_range_returns_400_and_http_cache_evicts(tool_agent_env):
+    from app.core.providers.http_cache import HttpTtlCache
+
+    client = TestClient(app)
+    bad = client.post(
+        "/api/agent/analyze",
+        json={
+            "scenario": "led",
+            "task": "分析近期生产质量",
+            "start_time": "2026-12-05T00:00:00Z",
+            "end_time": "2026-12-01T00:00:00Z",
+            "async_mode": False,
+        },
+    )
+    assert bad.status_code == 400
+    assert "开始时间不能晚于结束时间" in bad.json()["message"]
+
+    cache = HttpTtlCache(max_entries=2)
+    cache.set("k1", {"v": 1}, ttl_sec=10)
+    cache.set("k2", {"v": 2}, ttl_sec=30)
+    cache.set("k3", {"v": 3}, ttl_sec=60)
+    assert cache.get("k1") is None
+    assert cache.get("k2") is not None
+    assert cache.get("k3") is not None
+
+
+def test_retry_job_updates_conversation_message_job_id(tool_agent_env, monkeypatch):
+    from app.db import copilot as conv_store
+
+    calls = {"n": 0}
+
+    def fake_turn(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"content": "首次回复。", "tool_calls": [], "finish_reason": "stop"}
+        return {"content": "重试后已成功回复。", "tool_calls": [], "finish_reason": "stop"}
+
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", fake_turn)
+    monkeypatch.setattr("app.core.agent.intent.chat_completion", lambda **kwargs: "重试测试标题")
+    client = TestClient(app)
+    conv = client.post("/api/conversations", json={"title": "重试闭环测试", "scenario": "led"}).json()["data"]
+    j1 = client.post(
+        "/api/agent/analyze",
+        json={"scenario": "led", "task": "你好", "conversation_id": conv["id"], "async_mode": True},
+    ).json()["data"]["job_id"]
+    _wait_for_job_status(client, j1, {"completed"})
+
+    retried = client.post(f"/api/agent/jobs/{j1}/retry")
+    assert retried.status_code == 200
+    j2 = retried.json()["data"]["job_id"]
+    assert j2 != j1
+    _wait_for_job_status(client, j2, {"completed"})
+
+    msgs = conv_store.get_conversation(conv["id"])["messages"]
+    asst = [m for m in msgs if m["role"] == "assistant"][-1]
+    assert asst["job_id"] == j2
+    assert asst["status"] == "completed"
+    assert asst["text"] == "重试后已成功回复。"
+
+

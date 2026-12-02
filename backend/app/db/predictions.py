@@ -30,6 +30,10 @@ CREATE INDEX IF NOT EXISTS idx_pred_wo ON predictions(wo_no);
 """
 
 
+_INIT_PATHS: set[str] = set()
+_INIT_LOCK_OBJ = __import__("threading").Lock()
+
+
 def db_path() -> Path:
     path = Path(get_settings().prediction_db)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -37,9 +41,21 @@ def db_path() -> Path:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path()))
+    path = db_path()
+    conn = sqlite3.connect(str(path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
+    conn.execute("PRAGMA busy_timeout = 15000")
+    key = str(path.resolve())
+    if key not in _INIT_PATHS:
+        with _INIT_LOCK_OBJ:
+            if key not in _INIT_PATHS:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA synchronous = NORMAL")
+                except sqlite3.OperationalError:
+                    pass
+                conn.executescript(SCHEMA)
+                _INIT_PATHS.add(key)
     return conn
 
 

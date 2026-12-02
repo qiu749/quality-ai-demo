@@ -42,6 +42,36 @@ def conversation_detail(conversation_id: str):
     item = store.get_conversation(conversation_id)
     if not item:
         return fail("会话不存在", status_code=404)
+    from datetime import datetime, timezone
+    from app.core.agent.jobs import get_job
+
+    now = datetime.now(timezone.utc)
+    changed = False
+    for msg in item.get("messages") or []:
+        if msg.get("role") != "assistant":
+            continue
+        if msg.get("status") not in {"queued", "running", "cancelling", "waiting_input"}:
+            continue
+        job = get_job(msg["job_id"]) if msg.get("job_id") else None
+        if job is not None:
+            # 同步内存中活跃的 HITL 待确认交互，避免刷新丢失待确认卡片
+            if job.get("status") == "waiting_input" and job.get("pending_interaction"):
+                msg["status"] = "waiting_input"
+                msg["pending_interaction"] = job.get("pending_interaction")
+            continue
+        # 内存中已无该任务（例如服务重启或异常中断），避免前端永远卡在“正在分析”
+        created_raw = msg.get("created_at") or ""
+        stale = False
+        try:
+            dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            stale = (now - dt).total_seconds() > 15
+        except Exception:
+            stale = True
+        if stale:
+            store.update_message(msg["id"], status="failed", error="分析任务已中断，请重试")
+            changed = True
+    if changed:
+        item = store.get_conversation(conversation_id) or item
     return ok(item, disclaimer=COPILOT_DISCLAIMER)
 
 
@@ -58,6 +88,9 @@ def conversation_delete(conversation_id: str):
     item = store.get_conversation(conversation_id)
     if not item:
         return fail("会话不存在", status_code=404)
+    from app.core.agent.jobs import cancel_conversation_jobs
+
+    cancel_conversation_jobs(conversation_id)
     store.delete_conversation(conversation_id)
     delete_thread(item.get("thread_id") or "")
     return ok({"id": conversation_id, "deleted": True}, message="已删除会话", disclaimer=COPILOT_DISCLAIMER)

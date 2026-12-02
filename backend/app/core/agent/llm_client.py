@@ -190,6 +190,7 @@ def chat_completion_turn(
     temperature: float = 0.2,
     client: httpx.Client | None = None,
     on_delta: Any = None,
+    cancel_event: Any = None,
 ) -> dict[str, Any]:
     """执行一次支持原生 tool_calls 的流式 Chat Completion，返回 {content, tool_calls, finish_reason}。"""
     if not base_url or not api_key or not model:
@@ -222,6 +223,12 @@ def chat_completion_turn(
             saw_sse = False
             raw_lines: list[str] = []
             for raw_line in resp.iter_lines():
+                if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                    return {
+                        "content": "".join(parts).strip(),
+                        "tool_calls": [],
+                        "finish_reason": "cancelled",
+                    }
                 raw_lines.append(raw_line)
                 line = raw_line.strip()
                 if not line.startswith("data:"):

@@ -12,6 +12,8 @@ from app.constants import COPILOT_DISCLAIMER, DEMO_RULE_DISCLAIMER, normalize_sc
 from app.core.agent.llm_client import LLMClientError, chat_completion_turn
 from app.core.agent.tool_schemas import (
     DATA_TOOLS,
+    HITL_TOOLS,
+    HITL_TOOL_NAMES,
     OPENAI_TOOLS,
     build_tool_kwargs,
     compact_tool_result_for_llm,
@@ -37,6 +39,8 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "evaluate_quality_rules": "执行质量预警规则",
     "search_quality_knowledge": "检索质量知识库",
     "analyze_measurement_process": "分析推拉力测量值过程",
+    "ask_user_clarification": "向用户确认排查方向",
+    "propose_scheduled_patrol": "提交自动巡检方案待审批",
 }
 
 _GROUP_ZH = {
@@ -97,7 +101,10 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 同检验项目包含不同产品规格时，绝不把不同规格型号的均值差当成异常，也绝不混规格谈总 Cpk；
    - 现场未做机台数采，不要建议调整机台超声/键合力/程序号等设定参数；
    - 正文中禁止出现系统内部术语（如 `GetFGYieldRate`、`fail_qty`、`coverage_class`、`yield_drop`、`DEMO`、函数名）。
-6. **输出风格与数字精度**：
+6. **人工介入（Human-in-the-Loop）规则**：
+   - 当用户要求**创建定时巡检任务**（如「帮我每天早上 8 点巡检 LED 推拉力」「把这个建个定时任务」）时，必须调用 `propose_scheduled_patrol` 展示完整巡检方案并等待用户点击批准，切勿口头假装已创建；
+   - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户。
+7. **输出风格与数字精度**：
    - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），不要堆砌 4 位小数数字墙；
    - 日常对话、知识问答与单点查数：直接用清晰简洁的中文回答（2～5 句即可）；
    - 多步质量分析报告：请严格按以下轻量结构输出，便于界面自动排版：
@@ -331,6 +338,7 @@ def run_tool_calling_agent(
     provider=None,
     progress_cb=None,
     event_cb=None,
+    hitl_cb=None,
     cancel_event=None,
     thread_id: str,
     conversation_id: str | None = None,
@@ -408,6 +416,200 @@ def run_tool_calling_agent(
         except Exception:
             pass
 
+    def _execute_hitl(tool_name: str, raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        step_no = len(calls) + 1
+        label = _tool_label(tool_name)
+        _emit_event(
+            "tool_start",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": str(raw_args.get("title") or raw_args.get("name") or "等待人工确认")[:30],
+                "arguments": raw_args,
+                "round": round_no,
+                "reason": reason,
+            },
+        )
+        t0 = time.monotonic()
+        if not callable(hitl_cb):
+            msg = "当前为非交互模式，无法发起人工确认，请直接按默认范围继续或如实说明。"
+            _emit_event("tool_end", {"step": step_no, "tool": tool_name, "label": label, "status": "unavailable", "message": msg, "duration_ms": 0})
+            return json.dumps({"ok": False, "message": msg}, ensure_ascii=False)
+
+        if tool_name == "ask_user_clarification":
+            raw_opts = raw_args.get("options") if isinstance(raw_args.get("options"), list) else []
+            norm_opts = []
+            for idx, opt in enumerate(raw_opts[:4]):
+                if isinstance(opt, dict) and str(opt.get("label") or "").strip():
+                    norm_opts.append(
+                        {
+                            "id": str(opt.get("id") or f"opt_{idx + 1}"),
+                            "label": str(opt["label"]).strip(),
+                            "description": str(opt.get("description") or "").strip(),
+                        }
+                    )
+                elif isinstance(opt, str) and opt.strip():
+                    norm_opts.append({"id": f"opt_{idx + 1}", "label": opt.strip(), "description": ""})
+            ans = hitl_cb(
+                {
+                    "kind": "clarification",
+                    "title": str(raw_args.get("title") or "请确认排查方向"),
+                    "question": str(raw_args.get("question") or "请补充或选择你希望优先核查的方向："),
+                    "context": str(raw_args.get("context") or ""),
+                    "options": norm_opts,
+                    "allow_free_text": bool(raw_args.get("allow_free_text", True)),
+                }
+            )
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            if ans.get("cancelled"):
+                summary_msg = "用户已取消"
+            elif ans.get("timed_out"):
+                summary_msg = "等待用户回复超时，将按默认范围继续"
+            else:
+                picked = ans.get("selected_option") or ""
+                extra_txt = ans.get("text") or ""
+                summary_msg = f"用户反馈：{' / '.join(x for x in (picked, extra_txt) if x) or '按默认继续'}"
+            calls.append(
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": "人工澄清",
+                    "arguments": raw_args,
+                    "reason": reason,
+                    "source": "hitl",
+                    "source_label": "人工确认",
+                    "sample_size": None,
+                    "data_quality": "ok",
+                    "available": True,
+                    "message": summary_msg,
+                    "gaps": [],
+                    "duration_ms": duration_ms,
+                    "result": ans,
+                }
+            )
+            _emit_event(
+                "tool_end",
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": "人工澄清",
+                    "status": "done",
+                    "message": summary_msg,
+                    "source_label": "人工确认",
+                    "duration_ms": duration_ms,
+                },
+            )
+            return json.dumps({"ok": True, **ans}, ensure_ascii=False)
+
+        # propose_scheduled_patrol：高影响写操作，必须人工审批
+        plan_scene = normalize_scenario(str(raw_args.get("scenario") or norm_scenario))
+        if plan_scene not in {"led", "smt"}:
+            plan_scene = norm_scenario
+        freq = str(raw_args.get("frequency") or "daily").strip().lower()
+        if freq not in {"daily", "weekly", "hourly"}:
+            freq = "daily"
+        run_time = str(raw_args.get("run_time") or "08:00").strip()
+        interval_hours = int(raw_args.get("interval_hours") or 4) if freq == "hourly" else None
+        raw_win = str(raw_args.get("window_spec") or ("24h" if freq != "weekly" else "7d")).strip().lower()
+        window_spec = "7d" if raw_win in {"7d", "last_7d", "week"} else "24h"
+        plan = {
+            "name": str(raw_args.get("name") or f"{'SMT' if plan_scene == 'smt' else 'LED'} 自动质量巡检").strip()[:40],
+            "scenario": plan_scene,
+            "instruction": str(raw_args.get("instruction") or "分析当前窗口生产质量与潜在风险").strip()[:200],
+            "frequency": freq,
+            "run_time": run_time if freq in {"daily", "weekly"} else None,
+            "interval_hours": interval_hours,
+            "window_spec": window_spec,
+        }
+        freq_zh = {"daily": f"每天 {run_time}", "weekly": f"每周一 {run_time}", "hourly": f"每 {interval_hours} 小时"}.get(freq, freq)
+        win_zh = "近 24 小时" if window_spec == "24h" else "近 7 天"
+        ans = hitl_cb(
+            {
+                "kind": "approval",
+                "title": "请审批自动巡检任务方案",
+                "question": f"是否确认创建自动巡检任务「{plan['name']}」？",
+                "context": f"场景：{'SMT 演示' if plan_scene == 'smt' else 'LED 封装'} ｜ 频率：{freq_zh} ｜ 数据窗口：{win_zh}\n巡检指令：{plan['instruction']}",
+                "payload": plan,
+                "options": [
+                    {"id": "approve", "label": "确认创建巡检任务", "description": "写入定时任务并启用自动调度"},
+                    {"id": "reject", "label": "暂不创建", "description": "取消本次创建，不做任何修改"},
+                ],
+                "allow_free_text": False,
+            }
+        )
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        decision = str(ans.get("decision") or "").lower()
+        selected = str(ans.get("selected_option") or "").lower()
+        approved = decision == "approve" or selected in {"approve", "确认创建巡检任务"}
+        if ans.get("cancelled") or ans.get("timed_out") or not approved:
+            outcome = {"approved": False, "created": False, "message": "用户未批准创建该自动巡检任务，系统未做修改。"}
+        else:
+            try:
+                from app.core.scheduler import sync_task_job
+                from app.db import copilot as conv_store
+
+                created = conv_store.create_scheduled_task(
+                    {
+                        "name": plan["name"],
+                        "scenario": plan["scenario"],
+                        "instruction": plan["instruction"],
+                        "frequency": plan["frequency"],
+                        "window_spec": plan["window_spec"],
+                        "enabled": True,
+                        "run_time": plan["run_time"],
+                        "weekdays": ["mon"] if plan["frequency"] == "weekly" else None,
+                        "interval_hours": plan["interval_hours"],
+                        "notify_policy": "new_or_worsened",
+                    }
+                )
+                sync_task_job(created)
+                outcome = {
+                    "approved": True,
+                    "created": True,
+                    "task_id": created["id"],
+                    "name": created["name"],
+                    "message": f"已获人工批准并创建定时巡检任务「{created['name']}」，可在左侧「自动巡检」查看与管理。",
+                }
+            except Exception as exc:  # noqa: BLE001
+                outcome = {"approved": True, "created": False, "message": f"创建巡检任务失败：{exc}"}
+
+        calls.append(
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": plan["name"],
+                "arguments": plan,
+                "reason": reason,
+                "source": "hitl",
+                "source_label": "人工审批",
+                "sample_size": None,
+                "data_quality": "ok",
+                "available": True,
+                "message": outcome["message"],
+                "gaps": [],
+                "duration_ms": duration_ms,
+                "result": outcome,
+            }
+        )
+        _emit_event(
+            "tool_end",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": plan["name"],
+                "status": "done",
+                "message": outcome["message"],
+                "source_label": "人工审批",
+                "duration_ms": duration_ms,
+            },
+        )
+        return json.dumps(outcome, ensure_ascii=False)
+
     def _execute_one(tool_name: str, raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> tuple[dict[str, Any], str]:
         step_no = len(calls) + 1
         label = _tool_label(tool_name)
@@ -436,7 +638,25 @@ def run_tool_calling_agent(
         run_kwargs = {k: v for k, v in kwargs.items() if v is not None}
         if active_provider is not None:
             run_kwargs["provider"] = active_provider
-        res = run_tool(tool_name, **run_kwargs)
+        try:
+            res = run_tool(tool_name, **run_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            # 单工具异常隔离：不打崩整轮 Tool-Calling，结构化回传给模型继续决策
+            from app.core.quality.types import ToolResult
+
+            res = ToolResult(
+                tool=tool_name,
+                source="error",
+                source_label="工具执行异常",
+                filters=kwargs.get("filters") or {},
+                time_range={},
+                sample_size=0,
+                data_quality="unavailable",
+                gaps=[f"工具 {label} 执行异常（{exc.__class__.__name__}），该部分证据暂缺"],
+                message=f"工具执行失败：{exc.__class__.__name__}",
+                data={"error": exc.__class__.__name__},
+                available=False,
+            )
         duration_ms = int((time.monotonic() - t0) * 1000)
         payload = res.as_dict()
         record = {
@@ -490,7 +710,9 @@ def run_tool_calling_agent(
         _emit_progress(tool_name, res.message or f"已完成 {label}")
         return payload, compact_tool_result_for_llm(res)
 
-    with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE):
+    active_tools = OPENAI_TOOLS + (HITL_TOOLS if callable(hitl_cb) else [])
+
+    with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE, cancel_event=cancel_event):
         for round_idx in range(MAX_AGENT_ROUNDS):
             if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
                 cancelled = True
@@ -520,10 +742,15 @@ def run_tool_calling_agent(
                 api_key=settings.llm_api_key,
                 model=settings.llm_model,
                 messages=messages,
-                tools=OPENAI_TOOLS if len(calls) < MAX_TOOL_CALLS else None,
+                tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
                 temperature=0.2,
                 on_delta=_on_delta,
+                cancel_event=cancel_event,
             )
+            if turn.get("finish_reason") == "cancelled" or (cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()):
+                cancelled = True
+                stop_reason = "分析已取消"
+                break
             assistant_text = (turn.get("content") or "").strip()
             tool_calls = turn.get("tool_calls") or []
 
@@ -561,6 +788,27 @@ def run_tool_calling_agent(
                 fn = tc.get("function") or {}
                 tool_name = str(fn.get("name") or "").strip()
                 raw_args = parse_tool_arguments(fn.get("arguments"))
+
+                if tool_name in HITL_TOOL_NAMES:
+                    hitl_out = _execute_hitl(
+                        tool_name,
+                        raw_args,
+                        reason=f"第 {round_idx + 1} 轮发起人工确认",
+                        round_no=round_idx + 1,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": hitl_out,
+                        }
+                    )
+                    if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                        cancelled = True
+                        stop_reason = "分析已取消"
+                        break
+                    continue
+
                 sig = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, ensure_ascii=False)}"
                 if sig in seen_signatures:
                     messages.append(
@@ -608,6 +856,7 @@ def run_tool_calling_agent(
                 tools=None,
                 temperature=0.2,
                 on_delta=lambda piece: _emit_event("token", {"delta": piece}),
+                cancel_event=cancel_event,
             )
             final_content = (closing.get("content") or "").strip()
 

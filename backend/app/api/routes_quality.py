@@ -22,7 +22,7 @@ from app.core.quality.loader import (
     provider_for,
     record_load_scope,
 )
-from app.core.agent.jobs import cancel_job, get_job, get_job_obj, retry_job, start_job, wait_job_events
+from app.core.agent.jobs import cancel_job, get_job, get_job_obj, respond_job, retry_job, start_job, wait_job_events
 from app.core.quality.compute import analyze_measurements
 from app.core.quality.coverage import classify_coverage
 from app.core.quality.tools import (
@@ -257,6 +257,13 @@ def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
         return fail(f"自动分析支持 led / smt 场景，当前为 {scenario}", status_code=400)
     start_time = req.start_time or (case or {}).get("start_time")
     end_time = req.end_time or (case or {}).get("end_time")
+    if start_time and end_time:
+        from app.timeutil import parse_utc
+
+        s_dt = parse_utc(start_time)
+        e_dt = parse_utc(end_time)
+        if s_dt and e_dt and s_dt > e_dt:
+            return fail("开始时间不能晚于结束时间，请重新选择时间窗口", status_code=400)
     filters = {**((case or {}).get("filters") or {}), **(req.filters or {})}
     filters.update(_filters(req.process, req.line, req.product, req.machine, req.batch))
     raw_task = (req.task or "").strip()
@@ -310,6 +317,10 @@ def analyze(req: AnalyzeRequest):
         return prepared
     if req.async_mode:
         job = start_job(prepared)
+        if prepared.get("assistant_message_id") and job.get("job_id"):
+            from app.db import copilot as conv_store
+
+            conv_store.update_message(prepared["assistant_message_id"], job_id=job["job_id"])
         return ok(job, message="正在回复" if prepared.get("intent_mode") == "chat" else "分析已开始", disclaimer=COPILOT_DISCLAIMER)
     result = run_analysis(
         scenario=prepared["scenario"],
@@ -446,6 +457,23 @@ async def analysis_job_stream(job_id: str, request: Request, after: int = 0):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+class JobRespondRequest(BaseModel):
+    interaction_id: str | None = None
+    decision: str = "reply"  # reply | approve | reject
+    selected_option: str | None = None
+    text: str = ""
+
+
+@router.post("/agent/jobs/{job_id}/respond")
+def analysis_job_respond(job_id: str, req: JobRespondRequest):
+    job, err = respond_job(job_id, req.model_dump())
+    if job is None:
+        return fail(err or "分析任务不存在", status_code=404)
+    if err:
+        return fail(err, status_code=409)
+    return ok(job, message="已收到你的确认，正在继续处理", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/agent/jobs/{job_id}/cancel")

@@ -164,10 +164,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_client_req ON conversations(client_request_id)")
 
 
+_COPILOT_INIT_PATHS: set[str] = set()
+_COPILOT_INIT_LOCK = __import__("threading").Lock()
+
+
 def _ensure(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+    if key in _COPILOT_INIT_PATHS:
+        return
+    with _COPILOT_INIT_LOCK:
+        if key not in _COPILOT_INIT_PATHS:
+            conn.executescript(SCHEMA)
+            _migrate(conn)
+            _COPILOT_INIT_PATHS.add(key)
 
 
 def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:

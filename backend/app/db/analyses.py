@@ -28,8 +28,18 @@ CREATE INDEX IF NOT EXISTS idx_qa_created ON quality_analyses(created_at DESC);
 """
 
 
+_INIT_PATHS: set[str] = set()
+_INIT_LOCK = __import__("threading").Lock()
+
+
 def _ensure(conn: sqlite3.Connection) -> None:
-    conn.executescript(ANALYSIS_SCHEMA)
+    key = str(conn.execute("PRAGMA database_list").fetchone()[2])
+    if key in _INIT_PATHS:
+        return
+    with _INIT_LOCK:
+        if key not in _INIT_PATHS:
+            conn.executescript(ANALYSIS_SCHEMA)
+            _INIT_PATHS.add(key)
 
 
 def save_analysis(result: dict[str, Any], *, source: str, source_label: str) -> dict[str, Any]:

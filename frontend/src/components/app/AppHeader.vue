@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getHealth } from '../../api/client'
 
@@ -10,6 +10,8 @@ const sourceCode = ref('')
 const connected = ref(false)
 const healthMessage = ref('')
 const ready = ref(false)
+const checking = ref(false)
+let healthTimer: number | null = null
 
 const statusText = computed(() => {
   if (!ready.value) return '正在连接'
@@ -18,7 +20,9 @@ const statusText = computed(() => {
   return '模拟数据 · 演示'
 })
 
-onMounted(async () => {
+async function checkHealth() {
+  if (checking.value) return
+  checking.value = true
   try {
     const res = await getHealth()
     sourceCode.value = res.data_source
@@ -32,6 +36,21 @@ onMounted(async () => {
     healthMessage.value = e?.message || '无法访问服务'
   } finally {
     ready.value = true
+    checking.value = false
+  }
+}
+
+onMounted(() => {
+  checkHealth()
+  healthTimer = window.setInterval(() => {
+    if (!document.hidden) checkHealth()
+  }, 30000)
+})
+
+onBeforeUnmount(() => {
+  if (healthTimer != null) {
+    window.clearInterval(healthTimer)
+    healthTimer = null
   }
 })
 </script>
@@ -43,13 +62,15 @@ onMounted(async () => {
       <span>Quality AI Copilot</span>
     </button>
     <div class="app-header-right">
-      <span
-        class="conn"
+      <button
+        type="button"
+        class="conn conn-btn"
         :class="!connected ? 'is-down' : sourceCode === 'real' ? 'is-real' : 'is-mock'"
-        :title="healthMessage"
+        :title="(healthMessage ? `${healthMessage}（点击刷新状态）` : '点击刷新连接状态')"
+        @click="checkHealth"
       >
         <i></i>{{ statusText }}
-      </span>
+      </button>
       <button
         class="ghost-link"
         type="button"

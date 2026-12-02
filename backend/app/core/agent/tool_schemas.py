@@ -209,6 +209,61 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+HITL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user_clarification",
+            "description": "向用户发起一次人工确认或澄清（Human-in-the-Loop）。仅在用户需求明显模糊、缺少关键对象（如未指明具体机台/产品/排查方向）或发现多个重要分支需要用户决定先查哪项时调用；明确的分析指令不要多此一举。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短标题，如：请选择优先排查方向"},
+                    "question": {"type": "string", "description": "向用户提出的清晰、简洁的中文问题"},
+                    "context": {"type": "string", "description": "可选，简短补充已发现的背景信息"},
+                    "options": {
+                        "type": "array",
+                        "description": "供用户一键点击的 2～4 个具体选项",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "label": {"type": "string", "description": "选项短文案"},
+                                "description": {"type": "string", "description": "可选说明"},
+                            },
+                            "required": ["label"],
+                        },
+                    },
+                    "allow_free_text": {"type": "boolean", "description": "是否允许用户输入自定义补充说明，默认 true"},
+                },
+                "required": ["question", "options"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_scheduled_patrol",
+            "description": "提议创建一条自动定时巡检任务，并交由用户人工审批确认（Human-in-the-Loop）。当用户要求建立定期/每天/每周自动巡检任务时，必须调用本工具展示方案并等待用户批准后再真正写入系统。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "巡检任务名称，如：LED 每日推拉力巡检"},
+                    "scenario": {"type": "string", "enum": ["led", "smt"], "description": "业务场景"},
+                    "instruction": {"type": "string", "description": "巡检分析指令，如：分析近 24 小时推拉力过程波动与设备差异"},
+                    "frequency": {"type": "string", "enum": ["daily", "weekly", "hourly"], "description": "执行频率：daily(每天)、weekly(每周)、hourly(每隔几小时)"},
+                    "run_time": {"type": "string", "description": "每日/每周执行时间，HH:MM 格式，如 08:30"},
+                    "interval_hours": {"type": "integer", "description": "当 frequency=hourly 时的间隔小时数（1-24）"},
+                    "window_spec": {"type": "string", "enum": ["last_24h", "last_7d"], "description": "每次巡检的数据窗口"},
+                },
+                "required": ["name", "instruction", "frequency"],
+            },
+        },
+    },
+]
+
+HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol"})
+
 
 def parse_tool_arguments(raw_args: str | dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw_args, dict):

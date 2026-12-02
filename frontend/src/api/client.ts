@@ -107,6 +107,19 @@ export async function retryAnalysisJob(jobId: string) {
   return data
 }
 
+export async function respondAnalysisJob(
+  jobId: string,
+  payload: {
+    interaction_id?: string
+    decision?: 'reply' | 'approve' | 'reject'
+    selected_option?: string
+    text?: string
+  },
+) {
+  const { data } = await api.post<Envelope<any>>(`/agent/jobs/${jobId}/respond`, payload)
+  return data
+}
+
 export async function getAnalysis(id: number) {
   const { data } = await api.get<Envelope<any>>(`/analyses/${id}`)
   return data
@@ -149,6 +162,8 @@ export const TOOL_LABELS: Record<string, string> = {
   evaluate_quality_rules: '质量规则判断',
   search_quality_knowledge: '工艺知识检索',
   analyze_measurement_process: '测量值过程分析',
+  ask_user_clarification: '人工澄清确认',
+  propose_scheduled_patrol: '审批创建巡检任务',
 }
 
 export const QUICK_TASKS = [

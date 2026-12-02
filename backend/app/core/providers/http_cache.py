@@ -52,8 +52,9 @@ class CacheEntry:
 
 
 class HttpTtlCache:
-    def __init__(self, clock: Callable[[], float] | None = None):
+    def __init__(self, clock: Callable[[], float] | None = None, max_entries: int = 512):
         self._clock = clock or time.monotonic
+        self._max_entries = max(1, int(max_entries))
         self._store: dict[str, CacheEntry] = {}
         self._lock = threading.Lock()
 
@@ -70,14 +71,24 @@ class HttpTtlCache:
 
     def set(self, key: str, value: Any, ttl_sec: float, *, cached_at: str | None = None) -> CacheEntry:
         ttl_sec = float(ttl_sec)
+        now = self._clock()
         entry = CacheEntry(
             value=value,
             cached_at=cached_at or now_shanghai_iso(),
             ttl_sec=ttl_sec,
-            expires_at=self._clock() + ttl_sec,
+            expires_at=now + ttl_sec,
         )
         with self._lock:
             self._store[key] = entry
+            if len(self._store) > self._max_entries:
+                expired = [k for k, e in self._store.items() if now >= e.expires_at]
+                for k in expired:
+                    self._store.pop(k, None)
+                if len(self._store) > self._max_entries:
+                    # 淘汰最早过期的条目，控制内存上限
+                    oldest = sorted(self._store.items(), key=lambda kv: kv[1].expires_at)
+                    for k, _ in oldest[: len(self._store) - self._max_entries]:
+                        self._store.pop(k, None)
         return entry
 
     def delete(self, key: str) -> None:

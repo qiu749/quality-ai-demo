@@ -29,15 +29,17 @@ const emit = defineEmits<{
   retry: []
 }>()
 
+const isWaiting = computed(() => props.status === 'waiting_input')
 const isActive = computed(() => ['queued', 'running', 'cancelling'].includes(props.status || ''))
+const isLive = computed(() => isActive.value || isWaiting.value)
 const isFailed = computed(() => props.status === 'failed' || props.status === 'cancelled')
 const stepList = computed(() => props.steps || [])
 const runningStep = computed(() => [...stepList.value].reverse().find((s) => s.status === 'running'))
 
-// 运行中默认展开；完成后自动折叠为 ChatGPT 风格的轻量胶囊条，可随时点击展开
-const expanded = ref(isActive.value)
+// 运行中或等待人工确认时默认展开；完成后自动折叠为 ChatGPT 风格的轻量胶囊条，可随时点击展开
+const expanded = ref(isLive.value)
 watch(
-  isActive,
+  isLive,
   (active, prev) => {
     if (active) expanded.value = true
     else if (prev && !active) expanded.value = false
@@ -45,7 +47,7 @@ watch(
   { immediate: true },
 )
 
-const shouldRender = computed(() => isActive.value || isFailed.value || stepList.value.length > 0)
+const shouldRender = computed(() => isLive.value || isFailed.value || stepList.value.length > 0)
 
 function stepLabel(s: ActivityStep): string {
   if (s.label) return s.label
@@ -63,6 +65,7 @@ const headline = computed(() => {
   if (props.status === 'cancelling') return '正在取消…'
   if (props.status === 'cancelled') return '分析已取消'
   if (props.status === 'failed') return '执行失败'
+  if (isWaiting.value) return props.message || '等待你的确认…'
   if (isActive.value) {
     if (runningStep.value) {
       const arg = runningStep.value.arg_summary ? `（${runningStep.value.arg_summary}）` : ''
@@ -83,18 +86,19 @@ const headline = computed(() => {
     class="tool-activity"
     :class="{
       'is-active': isActive,
+      'is-waiting': isWaiting,
       'is-failed': isFailed,
       'is-collapsed': !expanded,
     }"
     data-qa="tool-activity"
   >
     <div class="ta-header" @click="stepList.length ? (expanded = !expanded) : undefined">
-      <span class="ta-indicator" :class="{ spinning: isActive, failed: isFailed, done: !isActive && !isFailed }"></span>
+      <span class="ta-indicator" :class="{ spinning: isActive, waiting: isWaiting, failed: isFailed, done: !isLive && !isFailed }"></span>
       <span class="ta-title" data-qa="progress">{{ headline }}</span>
       <span class="ta-spacer"></span>
-      <span v-if="isActive && stepList.length" class="ta-count">已执行 {{ stepList.length }} 步</span>
+      <span v-if="isLive && stepList.length" class="ta-count">已执行 {{ stepList.length }} 步</span>
       <button
-        v-if="isActive"
+        v-if="isLive"
         class="ta-action"
         type="button"
         @click.stop="emit('cancel')"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -12,6 +13,7 @@ from app.db.predictions import db_path
 
 _CONN: sqlite3.Connection | None = None
 _SAVER: SqliteSaver | None = None
+_LOCK = threading.Lock()
 
 
 def checkpoint_path() -> Path:
@@ -21,11 +23,19 @@ def checkpoint_path() -> Path:
 def get_checkpointer() -> SqliteSaver:
     global _CONN, _SAVER
     if _SAVER is None:
-        path = checkpoint_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _CONN = sqlite3.connect(str(path), check_same_thread=False)
-        _SAVER = SqliteSaver(_CONN)
-        _SAVER.setup()
+        with _LOCK:
+            if _SAVER is None:
+                path = checkpoint_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _CONN = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+                try:
+                    _CONN.execute("PRAGMA journal_mode = WAL")
+                    _CONN.execute("PRAGMA busy_timeout = 15000")
+                    _CONN.execute("PRAGMA synchronous = NORMAL")
+                except sqlite3.OperationalError:
+                    pass
+                _SAVER = SqliteSaver(_CONN)
+                _SAVER.setup()
     return _SAVER
 
 

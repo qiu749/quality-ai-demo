@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, Query, UploadFile
@@ -12,6 +14,7 @@ from app.constants import COPILOT_DISCLAIMER
 from app.core.knowledge.search import search_knowledge
 from app.db import knowledge as store
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["knowledge"])
 
 
@@ -69,9 +72,22 @@ async def knowledge_upload(
     scenario: str = Form(...),
     doc_type: str = Form(default="other"),
 ):
-    raw = await file.read()
+    from app.core.knowledge.parse import MAX_UPLOAD_BYTES
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        part = await file.read(1024 * 1024)
+        if not part:
+            break
+        total += len(part)
+        if total > MAX_UPLOAD_BYTES:
+            return fail(f"文件过大，单文件上限 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB", status_code=413)
+        chunks.append(part)
+    raw = b"".join(chunks)
     try:
-        item = store.create_upload(
+        item = await asyncio.to_thread(
+            store.create_upload,
             title=title,
             scenario=scenario,
             doc_type=doc_type,
@@ -79,7 +95,10 @@ async def knowledge_upload(
             content=raw,
         )
     except ValueError as exc:
-        return fail(str(exc))
+        return fail(str(exc), status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("知识文档解析失败")
+        return fail(f"文档解析或入库失败（{exc.__class__.__name__}），请检查文件是否损坏", status_code=422)
     return ok(item, message="已上传知识文档", disclaimer=COPILOT_DISCLAIMER)
 
 

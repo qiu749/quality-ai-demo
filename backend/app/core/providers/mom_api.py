@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 import httpx
@@ -29,6 +30,7 @@ from app.core.providers.normalize import (
 )
 
 logger = logging.getLogger(__name__)
+_LOGIN_LOCK = threading.Lock()
 
 
 class MOMNotConnectedError(RuntimeError):
@@ -96,39 +98,46 @@ class MOMApiProvider:
             if cached:
                 self._token = cached
                 return cached
-        url = f"{self.settings.mom_portal.rstrip('/')}/imes/msmService/open-all/v1/auth/login"
-        try:
-            with build_http_client(timeout=self.settings.mom_timeout_sec) as client:
-                resp = client.post(
-                    url,
-                    headers={"Content-Type": "application/json", "Authorization-Type": "1"},
-                    json={
-                        "loginPwd": self.settings.mom_login_password,
-                        "loginAccount": self.settings.mom_login_account,
-                        "tenantId": self.settings.mom_tenant_id,
-                        "siteid": self.settings.mom_site_id,
-                    },
-                )
-                resp.raise_for_status()
-                body = resp.json()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("MOM 登录失败: %s", exc.__class__.__name__)
-            tokens.invalidate(cache_key)
-            raise MOMNotConnectedError(f"真实 MOM 登录失败: {exc.__class__.__name__}") from exc
-        data = body.get("data") if isinstance(body, dict) else None
-        token = None
-        if isinstance(data, dict):
-            token = data.get("token")
-        elif isinstance(data, str):
-            token = data
-        if not token and isinstance(body, dict):
-            token = body.get("token")
-        if not token:
-            raise MOMNotConnectedError("真实 MOM 登录成功但未返回 token")
-        token = str(token).replace("\n", "").replace("\r", "").strip()
-        self._token = token
-        tokens.set(cache_key, token, self.settings.token_ttl_sec)
-        return token
+        # 单飞锁：并发请求遇到 token 过期时只发一次登录请求，防止门户限流
+        with _LOGIN_LOCK:
+            if not force:
+                cached = tokens.get(cache_key)
+                if cached:
+                    self._token = cached
+                    return cached
+            url = f"{self.settings.mom_portal.rstrip('/')}/imes/msmService/open-all/v1/auth/login"
+            try:
+                with build_http_client(timeout=self.settings.mom_timeout_sec) as client:
+                    resp = client.post(
+                        url,
+                        headers={"Content-Type": "application/json", "Authorization-Type": "1"},
+                        json={
+                            "loginPwd": self.settings.mom_login_password,
+                            "loginAccount": self.settings.mom_login_account,
+                            "tenantId": self.settings.mom_tenant_id,
+                            "siteid": self.settings.mom_site_id,
+                        },
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("MOM 登录失败: %s", exc.__class__.__name__)
+                tokens.invalidate(cache_key)
+                raise MOMNotConnectedError(f"真实 MOM 登录失败: {exc.__class__.__name__}") from exc
+            data = body.get("data") if isinstance(body, dict) else None
+            token = None
+            if isinstance(data, dict):
+                token = data.get("token")
+            elif isinstance(data, str):
+                token = data
+            if not token and isinstance(body, dict):
+                token = body.get("token")
+            if not token:
+                raise MOMNotConnectedError("真实 MOM 登录成功但未返回 token")
+            token = str(token).replace("\n", "").replace("\r", "").strip()
+            self._token = token
+            tokens.set(cache_key, token, self.settings.token_ttl_sec)
+            return token
 
     def _request(self, method: str, path: str, *, json_body: dict | None = None, params: dict | None = None) -> Any:
         url = path if path.startswith("http") else f"{self.settings.mom_api_base.rstrip('/')}{path}"

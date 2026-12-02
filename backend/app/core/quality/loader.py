@@ -37,12 +37,14 @@ def default_quality_window(scenario: str) -> tuple[str, str]:
 
 
 @contextmanager
-def record_load_scope(*, max_pages: int | None = None) -> Iterator[None]:
+def record_load_scope(*, max_pages: int | None = None, cancel_event: Any = None) -> Iterator[None]:
     """同一请求内复用 load_records 结果，避免概览/分析反复分页拉取。"""
     token_cache = _record_cache.set({})
     opts = dict(_load_opts.get() or {})
     if max_pages is not None:
         opts["max_pages"] = int(max_pages)
+    if cancel_event is not None:
+        opts["cancel_event"] = cancel_event
     token_opts = _load_opts.set(opts)
     try:
         yield
@@ -218,7 +220,12 @@ def _fetch_led_pages(
     first_page_last = None
     last_page_first = None
     last_page_last = None
+    cancel_event = (_load_opts.get() or {}).get("cancel_event")
     for page in range(1, max_pages + 1):
+        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+            truncated = True
+            last_message = "任务已取消，已停止分页拉取"
+            break
         result = provider.list_pull_force(
             process_type=ptype,
             wo_no=filters.get("wo_no"),
