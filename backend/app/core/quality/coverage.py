@@ -30,9 +30,15 @@ def classify_coverage(
     window_start = extras.get("window_start_shanghai")
     window_end = extras.get("window_end_shanghai")
     reported_total = extras.get("reported_total")
+    sampling_strategy = extras.get("sampling_strategy") or "sequential"
+    time_coverage_ratio = extras.get("time_coverage_ratio")
     details = {
         "truncated": truncated,
         "sampled": sampled,
+        "sampling_strategy": sampling_strategy,
+        "requested_hours": extras.get("requested_hours"),
+        "covered_hours": extras.get("covered_hours"),
+        "time_coverage_ratio": time_coverage_ratio,
         "reported_total": reported_total,
         "sample_size": sample_size,
         "pages_per_type": extras.get("pages_per_type"),
@@ -72,7 +78,8 @@ def classify_coverage(
         }
     span = ""
     if included_start or included_end:
-        span = f"本次实际纳入样本的检验时间约 {included_start or '—'} 至 {included_end or '—'}（上海时间）。"
+        ratio_txt = f"（覆盖所选窗口时间跨度约 {round(float(time_coverage_ratio) * 100)}%）" if time_coverage_ratio is not None else ""
+        span = f"本次实际纳入样本的检验时间约 {included_start or '—'} 至 {included_end or '—'}（上海时间）{ratio_txt}。"
     if sample_size == 0:
         return {
             "class": "partial",
@@ -82,12 +89,14 @@ def classify_coverage(
             "details": details,
         }
     if truncated or sampled:
+        strat_txt = "已采用跨时段均匀分页抽样后在本地筛选。" if sampling_strategy == "time_strided" else "按检验时间从新到旧分页后在本地筛选。"
         return {
             "class": "partial",
             "label": COVERAGE_LABELS["partial"],
             "can_generalize": False,
             "summary": (
-                "部分数据：拉力接口未核实服务端时间过滤，按检验时间从新到旧分页后在本地筛选。"
+                "部分数据：拉力接口未核实服务端时间过滤，"
+                + strat_txt
                 + span
                 + "不能把该样本的合格率或风险结论推广到整个所选时间窗口。"
             ),

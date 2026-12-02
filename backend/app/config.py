@@ -64,6 +64,12 @@ class Settings(BaseSettings):
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
 
+    # 可选局域网安全加固配置：
+    # - ADMIN_API_TOKEN 为空时保持本机单人零门槛模式；配置后敏感技能操作需携带 X-Admin-Token 请求头
+    # - SKILL_SCRIPTS_ENABLED=false 时全局禁止任何技能脚本授权与执行（产线高安全模式）
+    admin_api_token: str = Field(default="", validation_alias="ADMIN_API_TOKEN")
+    skill_scripts_enabled: bool = Field(default=True, validation_alias="SKILL_SCRIPTS_ENABLED")
+
     @property
     def is_real(self) -> bool:
         return self.data_source.strip().lower() == "real"

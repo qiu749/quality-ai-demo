@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from fastapi import APIRouter, File, Form, UploadFile
+import hmac
+from fastapi import APIRouter, File, Form, Header, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.api.envelope import fail, ok
+from app.config import get_settings
 from app.constants import COPILOT_DISCLAIMER
 from app.core.agent.skills import (
     MAX_SKILL_BYTES,
@@ -244,12 +246,28 @@ async def preview_skill_upload_api(file: UploadFile = File(...)):
     )
 
 
+def _check_admin_token(x_admin_token: str | None) -> str | None:
+    """当环境变量配置了 ADMIN_API_TOKEN 时，校验 X-Admin-Token 请求头；未配置时本机模式自动放行。"""
+    expected = (get_settings().admin_api_token or "").strip()
+    if not expected:
+        return None
+    provided = (x_admin_token or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        return "该操作受管理员令牌保护，请在请求头提供有效的 X-Admin-Token"
+    return None
+
+
 @router.post("/skills/install/upload")
 async def install_skill_upload_api(
     file: UploadFile = File(...),
     overwrite: bool = Form(False),
     allow_scripts: bool = Form(False),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
 ):
+    if allow_scripts:
+        err = _check_admin_token(x_admin_token)
+        if err:
+            return fail(err, status_code=403)
     filename = file.filename or "SKILL.md"
     try:
         raw = await _read_upload_limited(file)
@@ -277,7 +295,13 @@ async def install_skill_upload_api(
 
 
 @router.post("/skills/{name}/revoke-scripts")
-def revoke_skill_scripts_api(name: str):
+def revoke_skill_scripts_api(
+    name: str,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    err = _check_admin_token(x_admin_token)
+    if err:
+        return fail(err, status_code=403)
     updated = revoke_skill_scripts(name)
     if not updated:
         return fail("技能不存在", status_code=404)
@@ -305,7 +329,13 @@ def update_skill_api(name: str, req: SkillUpdateRequest):
 
 
 @router.delete("/skills/{name}")
-def delete_skill_api(name: str):
+def delete_skill_api(
+    name: str,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    err = _check_admin_token(x_admin_token)
+    if err:
+        return fail(err, status_code=403)
     try:
         removed = delete_user_skill(name)
     except SkillValidationError as exc:

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { normalizeReport } from './normalize'
+import { createMemory } from '../../api/client'
+import { normalizeReport, pct } from './normalize'
 import ReportHeader from './ReportHeader.vue'
 import ExecutiveSummary from './ExecutiveSummary.vue'
 import MetricSummary from './MetricSummary.vue'
@@ -16,7 +17,153 @@ const props = defineProps<{ result: any; steps?: any[] }>()
 const router = useRouter()
 const selected = ref<any>(null)
 const drawerOpen = ref(false)
+const savingMemory = ref(false)
+const actionToast = ref('')
 const model = computed(() => normalizeReport(props.result, props.steps))
+
+const usedSkills = computed<Array<{ name: string; title: string }>>(() => {
+  const list = props.result?.used_skills || model.value?.result?.used_skills
+  if (!Array.isArray(list)) return []
+  return list.filter((s: any) => s && (s.title || s.name)).slice(0, 6)
+})
+
+const recalledMemories = computed<Array<{ id: string; category_label?: string; content: string }>>(() => {
+  const list = props.result?.recalled_memories || model.value?.result?.recalled_memories
+  if (!Array.isArray(list)) return []
+  return list.filter((m: any) => m && m.content).slice(0, 6)
+})
+
+function showToast(msg: string) {
+  actionToast.value = msg
+  window.setTimeout(() => {
+    if (actionToast.value === msg) actionToast.value = ''
+  }, 3000)
+}
+
+function formatMetricVal(m: any): string {
+  if (m.value == null || m.value === '') return '—'
+  if (m.kind === 'pct') return pct(m.value)
+  if (m.kind === 'pp') {
+    const n = Number(m.value)
+    return `${n >= 0 ? '+' : ''}${(n * 100).toFixed(2)} pp`
+  }
+  return String(m.value)
+}
+
+function buildMarkdown(): string {
+  const m = model.value
+  if (!m) return ''
+  const lines: string[] = []
+  const title = m.header?.name || '质量分析报告'
+  lines.push(`# ${title}`, '')
+  const metaParts = [
+    m.header?.scene ? `场景：${m.header.scene}` : '',
+    m.header?.time_range_label ? `时间窗：${m.header.time_range_label}` : '',
+    m.header?.data_source ? `数据源：${m.header.data_source}` : '',
+    m.header?.completed_at ? `生成时间：${m.header.completed_at}` : '',
+  ].filter(Boolean)
+  if (metaParts.length) lines.push(`> ${metaParts.join(' | ')}`, '')
+
+  if (m.executive?.length) {
+    lines.push('## 核心结论', '')
+    for (const p of m.executive) lines.push(String(p), '')
+  }
+
+  if (m.metricItems?.length) {
+    lines.push('## 关键指标', '', '| 指标 | 数值 |', '| --- | --- |')
+    for (const item of m.metricItems) {
+      lines.push(`| ${item.label} | ${formatMetricVal(item)} |`)
+    }
+    lines.push('')
+  }
+
+  if (m.risks?.length) {
+    lines.push('## 风险与异常清单', '')
+    for (const r of m.risks) {
+      const sev = r.severity_label || r.severity || '中'
+      const obj = r.object ? `（对象：${r.object}）` : ''
+      const ev = (r.evidence_points || []).map((p: any) => `${p.label} ${p.value}`).join('；')
+      lines.push(`- **[${sev}] ${r.title || '未命名风险'}**${obj}${ev ? ` — ${ev}` : ''}`)
+    }
+    lines.push('')
+  }
+
+  const methods = m.recommendationGroups?.methods || m.recommendations || []
+  if (methods.length) {
+    lines.push('## 建议措施', '')
+    methods.forEach((rec: string, idx: number) => {
+      lines.push(`${idx + 1}. ${rec}`)
+    })
+    lines.push('')
+  }
+
+  if (m.coverage?.summary || m.limitations?.length) {
+    lines.push('## 数据覆盖与口径说明', '')
+    if (m.coverage?.summary) lines.push(`- 数据覆盖：${m.coverage.summary}`)
+    for (const lim of m.limitations || []) lines.push(`- ${lim}`)
+    lines.push('')
+  }
+
+  if (m.disclaimer) {
+    lines.push('---', '', `*${m.disclaimer}*`)
+  }
+  return lines.join('\n')
+}
+
+function exportMarkdown() {
+  const md = buildMarkdown()
+  if (!md) return
+  const rawName = (model.value?.header?.name || '质量分析报告').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60)
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${rawName}.md`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  showToast('已导出 Markdown 报告')
+}
+
+function printReport() {
+  window.print()
+}
+
+async function saveFindingToMemory() {
+  if (savingMemory.value || !model.value) return
+  const m = model.value
+  const headline = (m.executive?.[0] || m.header?.name || '').trim()
+  if (!headline) return
+  const riskTop = (m.risks || [])
+    .slice(0, 2)
+    .map((r: any) => r.title || r.object)
+    .filter(Boolean)
+    .join('、')
+  const content = [
+    m.header?.time_range_label ? `[${m.header.time_range_label}]` : '',
+    headline,
+    riskTop ? `重点对象/风险：${riskTop}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 480)
+  const scenario = props.result?.scenario || model.value?.result?.scenario || 'led'
+  savingMemory.value = true
+  try {
+    const res = await createMemory({
+      content,
+      category: 'verified_note',
+      scenario: ['led', 'smt', 'general'].includes(scenario) ? scenario : 'general',
+    })
+    if (res.ok) showToast('已沉淀至长期记忆')
+    else showToast(res.message || '沉淀失败')
+  } catch (e: any) {
+    showToast(e?.response?.data?.message || '沉淀失败')
+  } finally {
+    savingMemory.value = false
+  }
+}
 
 function openRisk(row: any) {
   selected.value = row
@@ -40,7 +187,56 @@ function continueInvestigate(risk: any) {
 </script>
 <template>
   <article v-if="model" class="report-doc" data-qa="analysis-report">
-    <ReportHeader :header="model.header" />
+    <div class="rpt-head-row">
+      <ReportHeader :header="model.header" />
+      <div class="rpt-toolbar no-print" data-qa="report-toolbar">
+        <button type="button" class="rpt-act-btn" @click="exportMarkdown" title="下载为标准 Markdown 文件">
+          导出 Markdown
+        </button>
+        <button type="button" class="rpt-act-btn" @click="printReport" title="调用浏览器打印或另存为 PDF">
+          打印 / PDF
+        </button>
+        <button
+          type="button"
+          class="rpt-act-btn"
+          :disabled="savingMemory"
+          @click="saveFindingToMemory"
+          title="将本报告核心结论写入跨会话长期记忆"
+        >
+          {{ savingMemory ? '沉淀中…' : '沉淀为记忆' }}
+        </button>
+        <span v-if="actionToast" class="rpt-toast">{{ actionToast }}</span>
+      </div>
+    </div>
+
+    <div v-if="usedSkills.length || recalledMemories.length" class="rpt-attribution no-print" data-qa="report-attribution">
+      <template v-if="usedSkills.length">
+        <span class="rpt-attr-label">已启用技能：</span>
+        <button
+          v-for="s in usedSkills"
+          :key="s.name"
+          type="button"
+          class="rpt-attr-pill"
+          @click="router.push('/skills')"
+        >
+          {{ s.title || s.name }}
+        </button>
+      </template>
+      <template v-if="recalledMemories.length">
+        <span class="rpt-attr-label">参考记忆：</span>
+        <button
+          v-for="m in recalledMemories"
+          :key="m.id"
+          type="button"
+          class="rpt-attr-pill"
+          :title="m.content + '（点击管理长期记忆）'"
+          @click="router.push('/memories')"
+        >
+          {{ m.category_label || '记忆' }} · {{ m.content.length > 26 ? m.content.slice(0, 26) + '…' : m.content }}
+        </button>
+      </template>
+    </div>
+
     <ExecutiveSummary :paragraphs="model.executive" />
     <MetricSummary :items="model.metricItems" :note="model.yieldNote" :indicators="model.indicators" />
     <ChartRenderer :charts="model.charts" />

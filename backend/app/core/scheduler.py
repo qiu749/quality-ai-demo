@@ -172,7 +172,43 @@ def _finalize_run(task: dict[str, Any], run_id: str, job: Any, *, conversation_i
     if status != "succeeded":
         risk_result = None
         summary = humanize_error(job.error) or summary
-    logs = job.progress or {}
+    logs = dict(job.progress or {})
+    policy = notify_policy_of(task)
+    webhook_url = (task.get("webhook_url") or "").strip()
+    if (
+        status == "succeeded"
+        and policy != "none"
+        and risk_result in {"new_found", "worsened"}
+        and webhook_url
+    ):
+        from app.core.notify import send_webhook_notification
+
+        top_risks = (result or {}).get("risks") or []
+        risk_lines = [
+            f"- [{r.get('severity', 'medium')}] {r.get('title') or r.get('object') or '未命名风险'}"
+            for r in top_risks[:5]
+        ]
+        md_lines = [
+            f"**巡检任务**：{task.get('name') or '质量巡检'}（{scene_label(task.get('scenario'))}）",
+            f"**风险变化**：新增 {new_count} 项，恶化 {worsened_count} 项",
+            f"**核心摘要**：{(summary or '见巡检详情')[:260]}",
+        ]
+        if risk_lines:
+            md_lines.append("**重点风险**：\n" + "\n".join(risk_lines))
+        delivery = send_webhook_notification(
+            webhook_url,
+            title=f"质量自动巡检告警：{task.get('name') or '质量巡检'}",
+            markdown_text="\n".join(md_lines),
+            metadata={
+                "task_id": task.get("id"),
+                "run_id": run_id,
+                "scenario": task.get("scenario"),
+                "risk_result": risk_result,
+                "new_risk_count": new_count,
+                "worsened_count": worsened_count,
+            },
+        )
+        logs["webhook_delivery"] = delivery
     store.finish_task_run(
         run_id,
         status=status,
@@ -235,9 +271,15 @@ def public_task(task: dict[str, Any], *, latest_run: dict[str, Any] | None = Non
     data["plan_summary"] = plan_summary(task)
     data["notify_policy"] = notify_policy_of(task)
     data["notify_policy_label"] = "仅在发现新增风险或已有风险恶化时提醒" if data["notify_policy"] == "new_or_worsened" else "不产生提醒"
-    data["notify_note"] = notify_note(data["notify_policy"])
-    data["notify_channel"] = "in_app_risk"
-    data["message_push_enabled"] = False
+    webhook_url = (task.get("webhook_url") or "").strip()
+    data["webhook_url"] = webhook_url or None
+    data["notify_channel"] = "webhook" if webhook_url else "in_app_risk"
+    data["message_push_enabled"] = bool(webhook_url)
+    data["notify_note"] = (
+        "已配置外部 Webhook：发现新增或恶化风险时将同步推送至外部群机器人并记录到站内风险中心。"
+        if webhook_url and data["notify_policy"] != "none"
+        else notify_note(data["notify_policy"])
+    )
     data["timezone"] = task.get("timezone") or TIMEZONE_NAME
     nxt = next_run_iso(task) if enabled else None
     data["next_run_time"] = nxt

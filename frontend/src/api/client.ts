@@ -205,6 +205,26 @@ export async function deleteConversation(id: string) {
   return data
 }
 
+export async function getConversationContext(id: string) {
+  const { data } = await api.get<Envelope<any>>(`/conversations/${id}/context`)
+  return data
+}
+
+export async function compactConversation(id: string) {
+  const { data } = await api.post<Envelope<any>>(`/conversations/${id}/compact`)
+  return data
+}
+
+export async function getAgentTraces(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/traces', { params })
+  return data
+}
+
+export async function testScheduleWebhook(webhook_url: string) {
+  const { data } = await api.post<Envelope<any>>('/schedules/test-webhook', { webhook_url })
+  return data
+}
+
 export async function createSchedule(payload: Record<string, unknown>) {
   const { data } = await api.post<Envelope<any>>('/schedules', payload)
   return data

@@ -42,6 +42,7 @@ class ScheduleCreate(BaseModel):
     interval_hours: int | None = None
     timezone: str = TIMEZONE_NAME
     notify_policy: str = "new_or_worsened"
+    webhook_url: str | None = None
     enabled: bool = True
     conversation_id: str | None = None
 
@@ -59,8 +60,13 @@ class ScheduleUpdate(BaseModel):
     interval_hours: int | None = None
     timezone: str | None = None
     notify_policy: str | None = None
+    webhook_url: str | None = None
     enabled: bool | None = None
     conversation_id: str | None = None
+
+
+class WebhookTestRequest(BaseModel):
+    webhook_url: str = Field(..., min_length=8)
 
 
 class SchedulePreview(BaseModel):
@@ -111,6 +117,12 @@ def _validate(payload: dict[str, Any], *, partial: bool = False) -> str | None:
                 return "间隔小时数至少为 1"
         except (TypeError, ValueError):
             return "间隔小时数无效"
+    if "webhook_url" in payload and payload.get("webhook_url"):
+        from app.core.notify import validate_webhook_url
+
+        ok_url, err_msg = validate_webhook_url(str(payload.get("webhook_url") or ""))
+        if not ok_url:
+            return err_msg
     return None
 
 
@@ -135,6 +147,23 @@ def _filter_tasks(records: list[dict[str, Any]], status: str | None) -> list[dic
 def schedules_overview():
     start_scheduler()
     return ok(store.schedule_overview(), disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/schedules/test-webhook")
+def test_schedule_webhook(req: WebhookTestRequest):
+    from app.core.notify import send_webhook_notification, validate_webhook_url
+
+    ok_url, err_msg = validate_webhook_url(req.webhook_url)
+    if not ok_url:
+        return fail(err_msg, status_code=400)
+    res = send_webhook_notification(
+        req.webhook_url,
+        title="Quality AI Copilot 巡检 Webhook 测试",
+        markdown_text="**状态**：连通性测试成功。\n后续巡检发现新增风险或已有风险恶化时，将自动推送摘要到此渠道。",
+    )
+    if not res.get("ok"):
+        return fail(res.get("message") or "Webhook 推送失败", status_code=502, data=res)
+    return ok(res, message=res.get("message") or "测试推送成功", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.post("/schedules/preview")

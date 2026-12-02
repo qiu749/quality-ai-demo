@@ -79,3 +79,15 @@ def scenarios():
             item["data_mode"] = settings.source_code
         items.append(item)
     return ok({"scenarios": items, "mode": settings.source_code})
+
+
+@router.get("/traces")
+def agent_traces(limit: int = 50, scenario: str | None = None):
+    from app.db import copilot as copilot_store
+
+    return ok(
+        {
+            "records": copilot_store.list_agent_traces(limit=limit, scenario=scenario),
+            "summary": copilot_store.agent_trace_summary(scenario=scenario),
+        }
+    )

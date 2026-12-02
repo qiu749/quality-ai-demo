@@ -386,6 +386,8 @@ def install_skill_from_zip(
     overwrite: bool = False,
     allow_scripts: bool = False,
 ) -> dict[str, Any]:
+    if allow_scripts and not get_settings().skill_scripts_enabled:
+        raise SkillValidationError("系统已全局禁用技能脚本授权（SKILL_SCRIPTS_ENABLED=false）")
     inspected = inspect_skill_zip(raw_bytes, filename=filename)
     parsed = inspected["parsed"]
     scripts_map = inspected["scripts_map"] if allow_scripts else {}
@@ -427,6 +429,8 @@ def revoke_skill_scripts(name: str) -> dict[str, Any] | None:
 
 def get_authorized_script_preview(skill_name: str, script_name: str) -> dict[str, Any]:
     """校验技能与脚本已获安装授权并返回只读预览（供运行时 HITL 审批卡片展示）。"""
+    if not get_settings().skill_scripts_enabled:
+        raise SkillValidationError("系统已全局禁用技能脚本执行（SKILL_SCRIPTS_ENABLED=false）")
     ensure_skills_seeded()
     clean_skill = (skill_name or "").strip().lower()
     clean_script = Path(script_name or "").name
@@ -473,11 +477,18 @@ def run_authorized_skill_script(
     args: list[str] | None = None,
     timeout_sec: float = 15.0,
 ) -> dict[str, Any]:
-    """在人工 HITL 批准后，隔离执行已授权的技能脚本（限超时、脱敏环境、限定工作目录）。"""
+    """在人工 HITL 批准后，隔离执行已授权的技能脚本（限超时、脱敏环境、限定工作目录、审计留痕）。"""
+    if not get_settings().skill_scripts_enabled:
+        raise SkillValidationError("系统已全局禁用技能脚本执行（SKILL_SCRIPTS_ENABLED=false）")
     info = get_authorized_script_preview(skill_name, script_name)
     s_file = Path(info["path"])
     ext = s_file.suffix.lower()
-    clean_args = [str(a)[:200] for a in (args or [])[:12]]
+    clean_args: list[str] = []
+    for raw_a in (args or [])[:12]:
+        s_a = str(raw_a)
+        if "\x00" in s_a or "\r" in s_a or "\n" in s_a:
+            raise SkillValidationError("脚本参数包含非法控制字符，已拒绝执行")
+        clean_args.append(s_a[:200])
 
     if ext == ".py":
         cmd = [sys.executable, str(s_file), *clean_args]
@@ -488,6 +499,10 @@ def run_authorized_skill_script(
     else:
         raise SkillValidationError(f"暂不支持直接执行 {ext} 类型脚本（仅支持 .py / .sh / .js）")
 
+    import time
+
+    t0 = time.monotonic()
+    outcome: dict[str, Any]
     try:
         proc = subprocess.run(
             cmd,
@@ -498,7 +513,7 @@ def run_authorized_skill_script(
             timeout=max(1.0, min(float(timeout_sec), 30.0)),
             check=False,
         )
-        return {
+        outcome = {
             "ok": proc.returncode == 0,
             "exit_code": proc.returncode,
             "stdout": (proc.stdout or "")[:4000],
@@ -506,7 +521,7 @@ def run_authorized_skill_script(
             "message": f"脚本 {script_name} 执行完成（退出码 {proc.returncode}）",
         }
     except subprocess.TimeoutExpired:
-        return {
+        outcome = {
             "ok": False,
             "exit_code": -1,
             "stdout": "",
@@ -514,13 +529,33 @@ def run_authorized_skill_script(
             "message": f"脚本 {script_name} 执行超时（>{int(timeout_sec)}秒）已强制终止",
         }
     except FileNotFoundError as exc:
-        return {
+        outcome = {
             "ok": False,
             "exit_code": -1,
             "stdout": "",
             "stderr": str(exc),
             "message": f"本机缺少对应脚本解释器：{exc}",
         }
+
+    # 审计留痕写入 agent_traces
+    try:
+        conv_store.record_agent_trace(
+            {
+                "scenario": "general",
+                "intent_mode": "script_exec",
+                "agent_mode": "skill_script",
+                "response_type": "script_exec",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "steps": 1,
+                "tool_names": [f"run_skill_script:{info['skill_name']}/{info['script_name']}"],
+                "used_skills": [info["skill_name"]],
+                "degraded": False,
+                "error": None if outcome.get("ok") else outcome.get("message"),
+            }
+        )
+    except Exception:
+        pass
+    return outcome
 
 
 def fetch_skill_from_url(url: str) -> dict[str, Any]:

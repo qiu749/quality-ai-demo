@@ -83,6 +83,26 @@ def conversation_rename(conversation_id: str, req: ConversationUpdate):
     return ok(item, message="已重命名", disclaimer=COPILOT_DISCLAIMER)
 
 
+@router.get("/conversations/{conversation_id}/context")
+def conversation_context(conversation_id: str):
+    from app.core.agent.memory import get_conversation_context_stats
+
+    stats = get_conversation_context_stats(conversation_id)
+    if not stats:
+        return fail("会话不存在", status_code=404)
+    return ok(stats, disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/conversations/{conversation_id}/compact")
+def conversation_compact(conversation_id: str):
+    from app.core.agent.memory import force_compact_conversation
+
+    res = force_compact_conversation(conversation_id)
+    if not res:
+        return fail("会话不存在", status_code=404)
+    return ok(res, message=res.get("message") or "已完成上下文压缩", disclaimer=COPILOT_DISCLAIMER)
+
+
 @router.delete("/conversations/{conversation_id}")
 def conversation_delete(conversation_id: str):
     item = store.get_conversation(conversation_id)

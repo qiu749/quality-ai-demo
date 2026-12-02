@@ -321,6 +321,112 @@ def load_conversation_memory(
     return existing_summary or None, [e for _, e in active_pairs]
 
 
+def _extract_active_history(conv: dict[str, Any]) -> tuple[str, list[tuple[str, dict[str, str]]]]:
+    raw_msgs = list(conv.get("messages") or [])
+    existing_summary = (conv.get("summary") or "").strip()
+    upto_id = conv.get("summary_upto_message_id")
+    start_idx = 0
+    if upto_id:
+        for idx, m in enumerate(raw_msgs):
+            if m.get("id") == upto_id:
+                start_idx = idx + 1
+                break
+    active_pairs: list[tuple[str, dict[str, str]]] = []
+    for m in raw_msgs[start_idx:]:
+        if m.get("role") == "assistant" and m.get("status") in {"queued", "running", "waiting_input"}:
+            continue
+        entry = _format_history_entry(m)
+        if entry:
+            active_pairs.append((str(m.get("id") or ""), entry))
+    return existing_summary, active_pairs
+
+
+def get_conversation_context_stats(
+    conversation_id: str,
+    *,
+    keep_tail_messages: int = 4,
+) -> dict[str, Any] | None:
+    """计算会话当前上下文用量与可手动压缩状态，用于前端实时用量指示与 /compact 按钮。"""
+    conv = conv_store.get_conversation(conversation_id)
+    if not conv:
+        return None
+    settings = get_settings()
+    context_window = int(settings.llm_context_window or L1_CONTEXT_BUDGET_TOKENS)
+    trigger_ratio = float(settings.llm_compact_trigger_ratio or L1_COMPACT_TRIGGER_RATIO)
+    compact_trigger_tokens = max(200, int(context_window * trigger_ratio))
+
+    existing_summary, active_pairs = _extract_active_history(conv)
+    summary_tokens = estimate_tokens(existing_summary) if existing_summary else 0
+    active_tokens = sum(estimate_tokens(e["content"]) for _, e in active_pairs)
+    total_tokens = summary_tokens + active_tokens
+    usage_ratio = round(min(1.0, total_tokens / max(1, context_window)), 4)
+
+    return {
+        "conversation_id": conversation_id,
+        "message_count": len(conv.get("messages") or []),
+        "active_message_count": len(active_pairs),
+        "summary_tokens": summary_tokens,
+        "active_tokens": active_tokens,
+        "total_tokens": total_tokens,
+        "context_window": context_window,
+        "compact_trigger_tokens": compact_trigger_tokens,
+        "usage_ratio": usage_ratio,
+        "has_summary": bool(existing_summary),
+        "summary_preview": existing_summary[:240] if existing_summary else "",
+        "summary_updated_at": conv.get("summary_updated_at"),
+        "can_compact": len(active_pairs) > keep_tail_messages,
+    }
+
+
+def force_compact_conversation(
+    conversation_id: str,
+    *,
+    keep_tail_messages: int = 4,
+) -> dict[str, Any] | None:
+    """人工一键压缩（类似 Codex /compact）：保留最近 2 轮（4 条）原文，将更早历史折叠入滚动摘要。"""
+    conv = conv_store.get_conversation(conversation_id)
+    if not conv:
+        return None
+    existing_summary, active_pairs = _extract_active_history(conv)
+    before_tokens = (estimate_tokens(existing_summary) if existing_summary else 0) + sum(
+        estimate_tokens(e["content"]) for _, e in active_pairs
+    )
+    if len(active_pairs) <= keep_tail_messages:
+        stats = get_conversation_context_stats(conversation_id, keep_tail_messages=keep_tail_messages) or {}
+        return {
+            **stats,
+            "compacted": False,
+            "compacted_messages": 0,
+            "tokens_before": before_tokens,
+            "tokens_after": stats.get("total_tokens", before_tokens),
+            "message": "当前未压缩对话较少（不超过 2 轮），无需压缩",
+        }
+
+    split_idx = len(active_pairs) - keep_tail_messages
+    if split_idx > 1 and active_pairs[split_idx][1]["role"] == "assistant":
+        split_idx -= 1
+    to_compact = active_pairs[:split_idx]
+    new_summary = compact_messages(existing_summary, [e for _, e in to_compact])
+    new_upto_id = to_compact[-1][0] or None
+    conv_store.update_conversation_summary(
+        conversation_id,
+        summary=new_summary,
+        upto_message_id=new_upto_id,
+    )
+    stats = get_conversation_context_stats(conversation_id, keep_tail_messages=keep_tail_messages) or {}
+    after_tokens = int(stats.get("total_tokens", before_tokens))
+    saved_tokens = max(0, before_tokens - after_tokens)
+    return {
+        **stats,
+        "compacted": True,
+        "compacted_messages": len(to_compact),
+        "tokens_before": before_tokens,
+        "tokens_after": after_tokens,
+        "tokens_saved": saved_tokens,
+        "message": f"已将较早 {len(to_compact)} 条消息折叠进工作摘要，释放约 {saved_tokens} tokens",
+    }
+
+
 # ---------- L2 跨会话长期记忆（写入、去重、混合召回） ----------
 
 def save_long_term_memory(

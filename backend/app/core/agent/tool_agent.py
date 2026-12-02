@@ -424,6 +424,7 @@ def run_tool_calling_agent(
     seen_signatures: set[str] = set()
     final_content = ""
     cancelled = False
+    context_compacted = bool(rolling_summary)
     stop_reason = "模型已完成对话与工具调查"
 
     def _emit_event(event_type: str, data: dict[str, Any]) -> None:
@@ -1060,6 +1061,7 @@ def run_tool_calling_agent(
                 from app.core.agent.memory import compact_messages
 
                 emergency_summary = compact_messages(rolling_summary or "", older_text)
+                context_compacted = True
                 messages = [
                     {"role": "system", "content": f"{sys_msg['content']}\n\n[上下文超限自动压缩摘要]\n{emergency_summary}"},
                     *tail_msgs,
@@ -1223,6 +1225,19 @@ def run_tool_calling_agent(
 
         data_tools_called = [c["tool"] for c in calls if c.get("tool") in DATA_TOOLS]
 
+        from app.core.agent.memory import estimate_tokens
+
+        prompt_tokens_est = sum(
+            estimate_tokens(str(m.get("content") or "")) for m in messages if isinstance(m, dict)
+        )
+        output_tokens_est = estimate_tokens(final_content or "")
+        trace_metrics = {
+            "duration_ms": int((time.monotonic() - started_at) * 1000),
+            "prompt_tokens_est": prompt_tokens_est,
+            "output_tokens_est": output_tokens_est,
+            "context_compacted": context_compacted,
+        }
+
         # 情况 1：纯对话、仅查知识库，或单点轻量查数/局部追问 -> 返回轻量 chat 对话，不弹出整套五层大报告
         if not data_tools_called or _is_light_single_lookup(task, data_tools_called, has_history=bool(history)):
             reply_text = final_content or "你好！我是质量分析助手，请问你想了解哪方面的质量情况或工艺知识？"
@@ -1232,6 +1247,7 @@ def run_tool_calling_agent(
             return {
                 "response_type": "chat",
                 "agent_mode": "llm_tool_calling",
+                "trace_metrics": trace_metrics,
                 "thread_id": thread_id,
                 "scenario": norm_scenario,
                 "task": task,
@@ -1369,6 +1385,11 @@ def run_tool_calling_agent(
     return {
         "response_type": "report",
         "agent_mode": "llm_tool_calling",
+        "trace_metrics": {
+            **trace_metrics,
+            "duration_ms": int((time.monotonic() - started_at) * 1000),
+            "output_tokens_est": estimate_tokens(state["diagnosis"] or final_content or ""),
+        },
         "thread_id": thread_id,
         "scenario": norm_scenario,
         "task": task,

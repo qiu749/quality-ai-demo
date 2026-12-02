@@ -200,6 +200,55 @@ def load_smt_records(
     )
 
 
+def _plan_strided_pages(
+    *,
+    page1_times: list[datetime],
+    reported_total: int,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+    max_pages: int,
+) -> tuple[list[int], str]:
+    """当所选时间窗口跨越远超顺序分页能力时，保留最新 2 页并按步长跨时段采样剩余页，消除“7天趋势只看最后几小时”的偏差。"""
+    if max_pages <= 1:
+        return [], "sequential"
+    total_pages = max(1, (int(reported_total or 0) + REAL_PAGE_SIZE - 1) // REAL_PAGE_SIZE)
+    if total_pages <= max_pages or max_pages < 4 or not start_dt or len(page1_times) < 2:
+        return list(range(2, min(total_pages, max_pages) + 1)), "sequential"
+
+    newest = max(page1_times)
+    oldest_p1 = min(page1_times)
+    # 仅在明显为从新到旧排列且第 1 页尚未触及窗口起点时启用跨时段采样
+    if oldest_p1 <= start_dt:
+        return list(range(2, min(total_pages, max_pages) + 1)), "sequential"
+    p1_span_sec = max(60.0, (newest - oldest_p1).total_seconds())
+    target_end = end_dt if (end_dt and end_dt < newest) else newest
+    req_span_sec = max(3600.0, (target_end - start_dt).total_seconds())
+    # 估算覆盖所选窗口大约需要多少页（保守不超过总页数）
+    est_pages = min(total_pages, max(max_pages, int(round(req_span_sec / p1_span_sec)) + 1))
+    if est_pages <= max_pages + 1:
+        return list(range(2, min(total_pages, max_pages) + 1)), "sequential"
+
+    # 保留第 2 页紧贴最新记录，剩余 (max_pages - 2) 页在 [3..est_pages] 内均匀采样
+    slots = max_pages - 2
+    planned = [2]
+    if slots == 1:
+        planned.append(est_pages)
+    else:
+        for idx in range(slots):
+            p = int(round(3 + idx * (est_pages - 3) / max(1, slots - 1)))
+            p = max(3, min(est_pages, p))
+            if p not in planned:
+                planned.append(p)
+    # 若因取整去重不足 max_pages-1，顺次补足
+    cur = 3
+    while len(planned) < max_pages - 1 and cur <= est_pages:
+        if cur not in planned:
+            planned.append(cur)
+        cur += 1
+    planned.sort()
+    return planned, "time_strided"
+
+
 def _fetch_led_pages(
     provider,
     *,
@@ -220,43 +269,83 @@ def _fetch_led_pages(
     first_page_last = None
     last_page_first = None
     last_page_last = None
+    sampling_strategy = "sequential"
     cancel_event = (_load_opts.get() or {}).get("cancel_event")
-    for page in range(1, max_pages + 1):
-        if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
-            truncated = True
-            last_message = "任务已取消，已停止分页拉取"
-            break
+    start_dt = parse_utc(start_time) if start_time else None
+    end_dt = parse_utc(end_time) if end_time else None
+
+    def _consume_page(page_no: int) -> tuple[bool, Any, list[datetime]]:
+        nonlocal reported_total, last_message, pages_fetched, first_page_first, first_page_last, last_page_first, last_page_last
         result = provider.list_pull_force(
             process_type=ptype,
             wo_no=filters.get("wo_no"),
-            current=page,
+            current=page_no,
             size=REAL_PAGE_SIZE,
         )
         last_message = result.message or last_message
         if not result.connected:
-            return {
-                "ok": False,
-                "result": result,
-                "gaps": list(result.gaps or []) + gaps,
-            }
+            return False, result, []
         reported_total = max(reported_total, result.total or 0)
         if not result.records:
-            break
-        pages_fetched = page
+            return True, result, []
+        pages_fetched += 1
         page_times = [rec.get("check_time") for rec in result.records if rec.get("check_time")]
+        parsed_pts = [t for t in (parse_utc(x) for x in page_times) if t is not None]
         if page_times:
             fetched_times.extend(page_times)
-            if page == 1:
+            if page_no == 1:
                 first_page_first, first_page_last = page_times[0], page_times[-1]
             last_page_first, last_page_last = page_times[0], page_times[-1]
         for rec in result.records:
             if not _in_window(rec.get("check_time"), start_time, end_time):
                 continue
             collected.append(_decorate_led(rec))
-        if len(result.records) < REAL_PAGE_SIZE:
-            break
-        if page == max_pages:
+        return True, result, parsed_pts
+
+    if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+        return {
+            "ok": True,
+            "records": [],
+            "truncated": True,
+            "reported_total": 0,
+            "last_message": "任务已取消，已停止分页拉取",
+            "pages_fetched": 0,
+            "fetched_times": [],
+            "first_page_first": None,
+            "first_page_last": None,
+            "last_page_first": None,
+            "last_page_last": None,
+            "sampling_strategy": "sequential",
+        }
+
+    ok1, res1, p1_parsed = _consume_page(1)
+    if not ok1:
+        return {"ok": False, "result": res1, "gaps": list(res1.gaps or []) + gaps}
+    if res1.records and len(res1.records) >= REAL_PAGE_SIZE and max_pages > 1:
+        next_pages, sampling_strategy = _plan_strided_pages(
+            page1_times=p1_parsed,
+            reported_total=reported_total,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            max_pages=max_pages,
+        )
+        if sampling_strategy == "time_strided":
             truncated = True
+        for idx, page in enumerate(next_pages):
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                truncated = True
+                last_message = "任务已取消，已停止分页拉取"
+                break
+            ok_p, res_p, pts = _consume_page(page)
+            if not ok_p:
+                return {"ok": False, "result": res_p, "gaps": list(res_p.gaps or []) + gaps}
+            if not res_p.records or len(res_p.records) < REAL_PAGE_SIZE:
+                break
+            # 顺序从新到旧翻页时，若整页最新时间已早于所选窗口起点，提前停止节省请求
+            if sampling_strategy == "sequential" and start_dt and pts and max(pts) < start_dt:
+                break
+            if idx == len(next_pages) - 1:
+                truncated = True
     return {
         "ok": True,
         "records": collected,
@@ -269,6 +358,7 @@ def _fetch_led_pages(
         "first_page_last": first_page_last,
         "last_page_first": last_page_first,
         "last_page_last": last_page_last,
+        "sampling_strategy": sampling_strategy,
     }
 
 
@@ -420,11 +510,32 @@ def load_led_records(
     included_max = max(included_parsed) if included_parsed else None
     fetched_min = min(fetched_parsed) if fetched_parsed else None
     fetched_max = max(fetched_parsed) if fetched_parsed else None
+    window_end_dt = parse_utc(end_time)
+    requested_hours = (
+        round((window_end_dt - window_start_dt).total_seconds() / 3600.0, 1)
+        if (window_start_dt and window_end_dt and window_end_dt > window_start_dt)
+        else None
+    )
+    covered_hours = (
+        round((included_max - included_min).total_seconds() / 3600.0, 1)
+        if (included_min and included_max and included_max >= included_min)
+        else 0.0
+    )
+    time_coverage_ratio = (
+        round(min(1.0, covered_hours / requested_hours), 3)
+        if (requested_hours and requested_hours > 0 and included_min and included_max)
+        else None
+    )
+    used_strided = any(part.get("sampling_strategy") == "time_strided" for part in parts.values())
+    sampling_strategy = "time_strided" if used_strided else "sequential"
+
     if truncated or sampled:
+        strat_note = "已采用跨时段均匀分页抽样覆盖所选窗口" if used_strided else "已按最近记录顺序分页后在本地筛选"
+        ratio_note = f"（实际时间跨度约占所选窗口 {round(time_coverage_ratio * 100)}%）" if time_coverage_ratio is not None else ""
         gaps.append(
-            "统计可能不完整 / 已按最近记录抽样。部分数据：真实拉力接口未使用未核实的服务端时间过滤，按检验时间分页后在本地筛选。"
+            f"统计可能不完整 / 部分数据：{strat_note}{ratio_note}。"
             f"本次最多 {max_pages} 页/工序，接口声明总量约 {reported_total}，本窗口实际纳入 {len(records)} 条。"
-            "不能把该样本统计推广到整个所选时间窗口。"
+            "不能把该样本统计直接推广为整段窗口全量结果。"
         )
     else:
         gaps.append("真实拉力列表的时间筛选在本地完成（请求体未传未核实的时间字段）；本次已拉完全部分页。")
@@ -444,6 +555,10 @@ def load_led_records(
             "scene": SCENARIO_LED,
             "truncated": truncated,
             "sampled": sampled,
+            "sampling_strategy": sampling_strategy,
+            "requested_hours": requested_hours,
+            "covered_hours": covered_hours,
+            "time_coverage_ratio": time_coverage_ratio,
             "reported_total": reported_total,
             "pages_per_type": max_pages,
             "pages_by_type": pages_by_type,

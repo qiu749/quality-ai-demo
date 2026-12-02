@@ -383,7 +383,38 @@ def _auto_title(task: str) -> str:
     return text_[:28] + ("…" if len(text_) > 28 else "") or "新的分析"
 
 
+def _record_job_trace(job: AnalysisJob) -> None:
+    try:
+        request = job.request or {}
+        result = job.result or {}
+        tm = result.get("trace_metrics") if isinstance(result.get("trace_metrics"), dict) else {}
+        duration_ms = int(tm.get("duration_ms") or max(0, int((job.updated_at - job.created_at) * 1000)))
+        conv_store.record_agent_trace(
+            {
+                "conversation_id": request.get("conversation_id"),
+                "job_id": job.id,
+                "scenario": request.get("scenario") or result.get("scenario"),
+                "intent_mode": request.get("intent_mode") or "analysis",
+                "agent_mode": result.get("agent_mode") or ("failed" if job.status == "failed" else "unknown"),
+                "response_type": result.get("response_type") or ("error" if job.status == "failed" else "report"),
+                "duration_ms": duration_ms,
+                "steps": int(result.get("steps") or len(result.get("tool_calls") or [])),
+                "tool_names": list(result.get("tool_names") or []),
+                "prompt_tokens_est": int(tm.get("prompt_tokens_est") or 0),
+                "output_tokens_est": int(tm.get("output_tokens_est") or 0),
+                "context_compacted": bool(tm.get("context_compacted")),
+                "recalled_memory_count": len(result.get("recalled_memories") or []),
+                "used_skills": list(result.get("used_skills") or []),
+                "degraded": bool(result.get("degraded")),
+                "error": job.error or (result.get("degrade_reason") if result.get("degraded") else None),
+            }
+        )
+    except Exception:
+        logger.debug("记录 agent_traces 失败", exc_info=True)
+
+
 def _after_job(job: AnalysisJob) -> None:
+    _record_job_trace(job)
     request = job.request or {}
     conversation_id = request.get("conversation_id")
     if not conversation_id:

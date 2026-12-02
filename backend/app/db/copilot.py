@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     weekdays TEXT,
     interval_hours INTEGER,
     timezone TEXT,
-    notify_policy TEXT
+    notify_policy TEXT,
+    webhook_url TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sched_enabled ON scheduled_tasks(enabled, updated_at DESC);
 
@@ -150,6 +151,28 @@ CREATE TABLE IF NOT EXISTS agent_skills (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_skill_scope ON agent_skills(enabled, scenario, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_traces (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    job_id TEXT,
+    scenario TEXT,
+    intent_mode TEXT,
+    agent_mode TEXT,
+    response_type TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    steps INTEGER NOT NULL DEFAULT 0,
+    tool_names_json TEXT,
+    prompt_tokens_est INTEGER NOT NULL DEFAULT 0,
+    output_tokens_est INTEGER NOT NULL DEFAULT 0,
+    context_compacted INTEGER NOT NULL DEFAULT 0,
+    recalled_memory_count INTEGER NOT NULL DEFAULT 0,
+    used_skills_json TEXT,
+    degraded INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trace_created ON agent_traces(created_at DESC);
 """
 
 
@@ -163,6 +186,7 @@ _TASK_MIGRATIONS = [
     ("interval_hours", "INTEGER"),
     ("timezone", "TEXT"),
     ("notify_policy", "TEXT"),
+    ("webhook_url", "TEXT"),
 ]
 _RUN_MIGRATIONS = [
     ("trigger", "TEXT"),
@@ -492,6 +516,7 @@ def _task_defaults(payload: dict[str, Any]) -> dict[str, Any]:
         "interval_hours": interval,
         "timezone": payload.get("timezone") or "Asia/Shanghai",
         "notify_policy": payload.get("notify_policy") or "new_or_worsened",
+        "webhook_url": (payload.get("webhook_url") or "").strip() or None,
     }
 
 
@@ -511,7 +536,7 @@ def create_scheduled_task(payload: dict[str, Any]) -> dict[str, Any]:
         cols = (
             "id", "name", "scenario", "instruction", "start_time", "end_time", "window_spec",
             "frequency", "enabled", "conversation_id", "created_at", "updated_at", "last_run_at",
-            "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy",
+            "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url",
         )
         placeholders = ",".join("?" * len(cols))
         conn.execute(
@@ -550,12 +575,14 @@ def update_scheduled_task(task_id: str, payload: dict[str, Any]) -> dict[str, An
         "name", "scenario", "instruction", "start_time", "end_time",
         "window_spec", "frequency", "enabled", "conversation_id",
         "last_run_at", "last_run_status",
-        "run_time", "weekdays", "interval_hours", "timezone", "notify_policy",
+        "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url",
     }
     values: dict[str, Any] = {}
     for key in allowed:
         if key in payload:
             values[key] = payload[key]
+    if "webhook_url" in values:
+        values["webhook_url"] = (str(values["webhook_url"] or "").strip()) or None
     if "enabled" in values:
         values["enabled"] = 1 if values["enabled"] else 0
     if "weekdays" in values and isinstance(values["weekdays"], (list, tuple)):
@@ -871,6 +898,9 @@ def _public_run(row: dict[str, Any], *, include_report: bool = False) -> dict[st
     data["has_report"] = bool(report) or bool(data.get("analysis_id"))
     if include_report:
         data["report"] = report
+        data["logs"] = logs
+    if isinstance(logs, dict) and logs.get("webhook_delivery"):
+        data["webhook_delivery"] = logs.get("webhook_delivery")
     data["new_risk_count"] = int(data["new_risk_count"] or 0) if data.get("new_risk_count") is not None else None
     data["worsened_count"] = int(data["worsened_count"] or 0) if data.get("worsened_count") is not None else None
     return data
@@ -1859,6 +1889,192 @@ def skill_overview() -> dict[str, int]:
                 1 for r in rows if r["source"] in {"installed_file", "installed_zip", "installed_url"}
             ),
             "total_uses": sum(int(r["use_count"] or 0) for r in rows),
+        }
+    finally:
+        conn.close()
+
+
+# ---------- agent_traces (可观测性埋点) ----------
+
+MAX_AGENT_TRACES_RETENTION = 1000
+
+
+def _public_trace(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        tool_names = json.loads(row.get("tool_names_json") or "[]")
+    except Exception:
+        tool_names = []
+    try:
+        used_skills = json.loads(row.get("used_skills_json") or "[]")
+    except Exception:
+        used_skills = []
+    return {
+        "id": row["id"],
+        "conversation_id": row.get("conversation_id"),
+        "job_id": row.get("job_id"),
+        "scenario": row.get("scenario"),
+        "intent_mode": row.get("intent_mode"),
+        "agent_mode": row.get("agent_mode"),
+        "response_type": row.get("response_type"),
+        "duration_ms": int(row.get("duration_ms") or 0),
+        "steps": int(row.get("steps") or 0),
+        "tool_names": tool_names if isinstance(tool_names, list) else [],
+        "prompt_tokens_est": int(row.get("prompt_tokens_est") or 0),
+        "output_tokens_est": int(row.get("output_tokens_est") or 0),
+        "context_compacted": bool(row.get("context_compacted")),
+        "recalled_memory_count": int(row.get("recalled_memory_count") or 0),
+        "used_skills": used_skills if isinstance(used_skills, list) else [],
+        "degraded": bool(row.get("degraded")),
+        "error": row.get("error"),
+        "created_at": row.get("created_at"),
+    }
+
+
+def record_agent_trace(payload: dict[str, Any]) -> dict[str, Any]:
+    now = _now()
+    trace_id = str(payload.get("id") or uuid.uuid4().hex)
+    tool_names = [str(x) for x in (payload.get("tool_names") or []) if x]
+    used_skills_raw = payload.get("used_skills") or []
+    used_skills = [
+        (s.get("name") if isinstance(s, dict) else str(s))
+        for s in used_skills_raw
+        if (s.get("name") if isinstance(s, dict) else str(s))
+    ]
+    item = {
+        "id": trace_id,
+        "conversation_id": payload.get("conversation_id"),
+        "job_id": payload.get("job_id"),
+        "scenario": payload.get("scenario"),
+        "intent_mode": payload.get("intent_mode") or "analysis",
+        "agent_mode": payload.get("agent_mode") or "unknown",
+        "response_type": payload.get("response_type") or "report",
+        "duration_ms": max(0, int(payload.get("duration_ms") or 0)),
+        "steps": max(0, int(payload.get("steps") or 0)),
+        "tool_names_json": json.dumps(tool_names, ensure_ascii=False),
+        "prompt_tokens_est": max(0, int(payload.get("prompt_tokens_est") or 0)),
+        "output_tokens_est": max(0, int(payload.get("output_tokens_est") or 0)),
+        "context_compacted": 1 if payload.get("context_compacted") else 0,
+        "recalled_memory_count": max(0, int(payload.get("recalled_memory_count") or 0)),
+        "used_skills_json": json.dumps(used_skills, ensure_ascii=False),
+        "degraded": 1 if payload.get("degraded") else 0,
+        "error": (str(payload.get("error") or "").strip()[:300]) or None,
+        "created_at": now,
+    }
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """INSERT INTO agent_traces(
+                id, conversation_id, job_id, scenario, intent_mode, agent_mode, response_type,
+                duration_ms, steps, tool_names_json, prompt_tokens_est, output_tokens_est,
+                context_compacted, recalled_memory_count, used_skills_json, degraded, error, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                item["id"],
+                item["conversation_id"],
+                item["job_id"],
+                item["scenario"],
+                item["intent_mode"],
+                item["agent_mode"],
+                item["response_type"],
+                item["duration_ms"],
+                item["steps"],
+                item["tool_names_json"],
+                item["prompt_tokens_est"],
+                item["output_tokens_est"],
+                item["context_compacted"],
+                item["recalled_memory_count"],
+                item["used_skills_json"],
+                item["degraded"],
+                item["error"],
+                item["created_at"],
+            ),
+        )
+        # 控制表大小在最近 1000 条以内
+        conn.execute(
+            """DELETE FROM agent_traces WHERE id NOT IN (
+                SELECT id FROM agent_traces ORDER BY created_at DESC LIMIT ?
+            )""",
+            (MAX_AGENT_TRACES_RETENTION,),
+        )
+        conn.commit()
+        return _public_trace(item)
+    finally:
+        conn.close()
+
+
+def list_agent_traces(*, limit: int = 50, scenario: str | None = None) -> list[dict[str, Any]]:
+    eff_limit = max(1, min(int(limit or 50), 200))
+    conn = connect()
+    try:
+        _ensure(conn)
+        if scenario:
+            rows = conn.execute(
+                "SELECT * FROM agent_traces WHERE scenario = ? ORDER BY created_at DESC LIMIT ?",
+                (scenario, eff_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM agent_traces ORDER BY created_at DESC LIMIT ?",
+                (eff_limit,),
+            ).fetchall()
+        return [_public_trace(dict(r)) for r in rows]
+    finally:
+        conn.close()
+
+
+def agent_trace_summary(*, scenario: str | None = None) -> dict[str, Any]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        if scenario:
+            rows = conn.execute(
+                """SELECT duration_ms, steps, prompt_tokens_est, output_tokens_est,
+                          context_compacted, degraded, error, tool_names_json
+                   FROM agent_traces WHERE scenario = ? ORDER BY created_at DESC LIMIT 500""",
+                (scenario,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT duration_ms, steps, prompt_tokens_est, output_tokens_est,
+                          context_compacted, degraded, error, tool_names_json
+                   FROM agent_traces ORDER BY created_at DESC LIMIT 500"""
+            ).fetchall()
+        total = len(rows)
+        if total == 0:
+            return {
+                "total": 0,
+                "avg_duration_ms": 0,
+                "avg_steps": 0.0,
+                "degrade_rate": 0.0,
+                "error_rate": 0.0,
+                "compacted_count": 0,
+                "avg_prompt_tokens_est": 0,
+                "top_tools": [],
+            }
+        tool_counts: dict[str, int] = {}
+        for r in rows:
+            try:
+                for t in json.loads(r["tool_names_json"] or "[]"):
+                    tool_counts[str(t)] = tool_counts.get(str(t), 0) + 1
+            except Exception:
+                pass
+        top_tools = [
+            {"tool": name, "count": cnt}
+            for name, cnt in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        ]
+        degraded_cnt = sum(1 for r in rows if r["degraded"])
+        error_cnt = sum(1 for r in rows if r["error"])
+        compacted_cnt = sum(1 for r in rows if r["context_compacted"])
+        return {
+            "total": total,
+            "avg_duration_ms": round(sum(int(r["duration_ms"] or 0) for r in rows) / total),
+            "avg_steps": round(sum(int(r["steps"] or 0) for r in rows) / total, 2),
+            "degrade_rate": round(degraded_cnt / total, 4),
+            "error_rate": round(error_cnt / total, 4),
+            "compacted_count": compacted_cnt,
+            "avg_prompt_tokens_est": round(sum(int(r["prompt_tokens_est"] or 0) for r in rows) / total),
+            "top_tools": top_tools,
         }
     finally:
         conn.close()

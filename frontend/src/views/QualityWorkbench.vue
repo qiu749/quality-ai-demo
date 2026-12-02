@@ -6,7 +6,9 @@ import { marked } from 'marked'
 import {
   analyzeQuality,
   cancelAnalysisJob,
+  compactConversation,
   getAnalysisJob,
+  getConversationContext,
   listSkills,
   respondAnalysisJob,
   retryAnalysisJob,
@@ -67,6 +69,9 @@ const rangeError = ref('')
 const skillOpen = ref(false)
 const selectedSkill = ref('')
 const availableSkills = ref<any[]>([])
+const contextStats = ref<any | null>(null)
+const compacting = ref(false)
+const compactFeedback = ref('')
 const turns = ref<Turn[]>([])
 const activeJobId = ref('')
 const activePolls = new Map<string, number>()
@@ -164,6 +169,65 @@ async function loadSkillsList() {
     availableSkills.value = res.data?.records || []
   } catch {
     availableSkills.value = []
+  }
+}
+
+function formatTokenCount(n: number): string {
+  const val = Number(n || 0)
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(val % 1_000_000 === 0 ? 0 : 1)}M`
+  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}K`
+  return String(val)
+}
+
+const contextPillLabel = computed(() => {
+  const s = contextStats.value
+  if (!s) return ''
+  return `上下文 ${formatTokenCount(s.total_tokens)} / ${formatTokenCount(s.context_window)}`
+})
+
+const contextPillTitle = computed(() => {
+  const s = contextStats.value
+  if (!s) return ''
+  const parts = [
+    `当前有效上下文约 ${s.total_tokens} tokens（上限 ${s.context_window}，自动压缩阈值 ${s.compact_trigger_tokens}）`,
+  ]
+  if (s.has_summary) parts.push(`已启用滚动摘要（摘要约 ${s.summary_tokens} tokens）`)
+  return parts.join('\n')
+})
+
+async function loadContextStats(convId?: string) {
+  const id = convId || currentId.value
+  if (!id) {
+    contextStats.value = null
+    return
+  }
+  try {
+    const res = await getConversationContext(id)
+    if (res.ok && res.data && (id === currentId.value || !currentId.value)) {
+      contextStats.value = res.data
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function handleManualCompact() {
+  if (!currentId.value || compacting.value || analyzing.value) return
+  compacting.value = true
+  compactFeedback.value = ''
+  try {
+    const res = await compactConversation(currentId.value)
+    if (res.ok && res.data) {
+      contextStats.value = res.data
+      compactFeedback.value = res.data.compacted ? `已释放 ~${formatTokenCount(res.data.tokens_saved || 0)}` : '暂无需压缩'
+      window.setTimeout(() => {
+        compactFeedback.value = ''
+      }, 3200)
+    }
+  } catch {
+    compactFeedback.value = '压缩失败'
+  } finally {
+    compacting.value = false
   }
 }
 
@@ -333,6 +397,7 @@ function applyJobToTurn(job: any) {
     stopTracking(job.job_id)
     if (job.status === 'completed') {
       refreshConversations().catch(() => {})
+      loadContextStats().catch(() => {})
       // LLM 异步生成会话标题后，延迟再刷新一次侧边栏标题
       window.setTimeout(() => {
         refreshConversations().catch(() => {})
@@ -741,6 +806,7 @@ async function restoreFromQuery(id?: string) {
     turns.value = []
     currentId.value = ''
     currentThreadId.value = ''
+    contextStats.value = null
     return
   }
   if (skipRestoreFor.value === convId) {
@@ -789,6 +855,7 @@ async function restoreFromQuery(id?: string) {
       jobOwners.set(last.jobId, { sessionId: convId, turnId: last.id })
       startStream(last.jobId)
     }
+    loadContextStats(convId).catch(() => {})
   } finally {
     loadingSession.value = false
   }
@@ -1075,6 +1142,26 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <span class="spacer"></span>
+          <span
+            v-if="contextStats"
+            class="ctx-pill"
+            :class="{ 'is-summarized': contextStats.has_summary }"
+            :title="contextPillTitle"
+          >
+            {{ contextPillLabel }}
+            <template v-if="contextStats.has_summary"> · 已摘要</template>
+          </span>
+          <button
+            v-if="contextStats?.can_compact"
+            class="menu-chip ctx-compact-btn"
+            type="button"
+            :disabled="compacting || analyzing"
+            title="保留最近 2 轮完整对话，将更早轮次折叠进滚动工作摘要"
+            @click="handleManualCompact"
+          >
+            {{ compacting ? '压缩中…' : '压缩上下文' }}
+          </button>
+          <span v-if="compactFeedback" class="ctx-feedback">{{ compactFeedback }}</span>
           <button class="send" type="button" :disabled="!canSend || !draft.trim()" @click="submitFollow" aria-label="发送">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>

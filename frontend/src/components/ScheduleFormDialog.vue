@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { QUICK_TASKS, createSchedule, previewSchedule, updateSchedule } from '../api/client'
+import { QUICK_TASKS, createSchedule, previewSchedule, testScheduleWebhook, updateSchedule } from '../api/client'
 
 const props = defineProps<{
   open: boolean
@@ -24,6 +24,8 @@ const WEEKDAYS = [
 const saving = ref(false)
 let locked = false
 const error = ref('')
+const testingWebhook = ref(false)
+const webhookFeedback = ref<{ ok: boolean; text: string } | null>(null)
 const preview = ref<any>(null)
 const form = reactive({
   name: '',
@@ -35,6 +37,7 @@ const form = reactive({
   weekdays: ['mon'] as string[],
   interval_hours: 4,
   notify_policy: 'new_or_worsened',
+  webhook_url: '',
 })
 
 const isEdit = computed(() => !!props.task?.id)
@@ -43,6 +46,7 @@ const title = computed(() => (isEdit.value ? '编辑巡检任务' : '创建巡�
 function resetFrom(task?: any) {
   error.value = ''
   saving.value = false
+  webhookFeedback.value = null
   form.name = task?.name || ''
   form.scenario = task?.scenario || 'led'
   form.instruction = task?.instruction || ''
@@ -52,6 +56,7 @@ function resetFrom(task?: any) {
   form.weekdays = Array.isArray(task?.weekdays) ? [...task.weekdays] : (typeof task?.weekdays === 'string' && task.weekdays.startsWith('[') ? JSON.parse(task.weekdays) : ['mon'])
   form.interval_hours = task?.interval_hours || 4
   form.notify_policy = task?.notify_policy || 'new_or_worsened'
+  form.webhook_url = task?.webhook_url || ''
 }
 
 watch(
@@ -83,7 +88,30 @@ function validate() {
   if (form.frequency === 'weekly' && !form.weekdays.length) return '请选择至少一天作为每周执行日'
   if (form.frequency === 'interval' && (!form.interval_hours || form.interval_hours < 1)) return '间隔小时数至少为 1'
   if ((form.frequency === 'daily' || form.frequency === 'weekly') && !form.run_time) return '请选择执行时间'
+  const wh = form.webhook_url.trim()
+  if (wh && !/^https?:\/\/\S+/.test(wh)) return 'Webhook 地址需以 http:// 或 https:// 开头'
   return ''
+}
+
+async function handleTestWebhook() {
+  const wh = form.webhook_url.trim()
+  if (!wh || testingWebhook.value) return
+  testingWebhook.value = true
+  webhookFeedback.value = null
+  try {
+    const res = await testScheduleWebhook(wh)
+    webhookFeedback.value = {
+      ok: !!res.ok,
+      text: res.message || (res.ok ? '测试推送成功' : '测试推送失败'),
+    }
+  } catch (e: any) {
+    webhookFeedback.value = {
+      ok: false,
+      text: e?.response?.data?.message || e?.message || '测试推送失败',
+    }
+  } finally {
+    testingWebhook.value = false
+  }
 }
 
 async function refreshPreview() {
@@ -124,6 +152,7 @@ async function onSubmit() {
     interval_hours: form.interval_hours,
     timezone: 'Asia/Shanghai',
     notify_policy: form.notify_policy,
+    webhook_url: form.webhook_url.trim() || null,
     enabled: props.task?.enabled ?? true,
   }
   try {
@@ -225,7 +254,37 @@ async function onSubmit() {
               <button type="button" :class="{ on: form.notify_policy === 'none' }" @click="form.notify_policy = 'none'; refreshPreview()">不产生提醒</button>
             </div>
           </div>
-          <p class="note">{{ preview?.notify_note || '发现新增风险或已有风险恶化时，将写入站内风险事件。当前尚未开通消息推送。' }}</p>
+          <label v-if="form.notify_policy !== 'none'">外部 Webhook 推送地址（可选，自动识别企微 / 钉钉 / 飞书 / 通用 JSON）
+            <div style="display: flex; gap: 8px; align-items: center; margin-top: 4px">
+              <input
+                v-model="form.webhook_url"
+                style="flex: 1"
+                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+              />
+              <button
+                type="button"
+                class="btn ghost"
+                :disabled="!form.webhook_url.trim() || testingWebhook"
+                @click="handleTestWebhook"
+              >
+                {{ testingWebhook ? '发送中…' : '测试推送' }}
+              </button>
+            </div>
+          </label>
+          <p
+            v-if="webhookFeedback"
+            class="note"
+            :style="{ color: webhookFeedback.ok ? 'var(--ok, #1b7f4d)' : 'var(--danger, #c0392b)' }"
+          >
+            {{ webhookFeedback.text }}
+          </p>
+          <p class="note">
+            {{
+              form.webhook_url.trim() && form.notify_policy !== 'none'
+                ? '发现新增风险或已有风险恶化时，将同步推送到上述 Webhook 并写入站内风险中心。'
+                : (preview?.notify_note || '发现新增风险或已有风险恶化时，将写入站内风险事件。填写 Webhook 可同步推送至外部群机器人。')
+            }}
+          </p>
         </section>
         <p v-if="error" class="error-text">{{ error }}</p>
       </div>
