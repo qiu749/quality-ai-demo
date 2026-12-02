@@ -164,6 +164,8 @@ export const TOOL_LABELS: Record<string, string> = {
   analyze_measurement_process: '测量值过程分析',
   ask_user_clarification: '人工澄清确认',
   propose_scheduled_patrol: '审批创建巡检任务',
+  save_memory: '写入长期记忆',
+  search_historical_risks: '查询历史风险台账',
 }
 
 export const QUICK_TASKS = [
@@ -304,5 +306,30 @@ export async function deleteKnowledgeDocument(id: string) {
 
 export async function searchKnowledgeDocuments(params: Record<string, unknown> = {}) {
   const { data } = await api.get<Envelope<any>>('/knowledge/search', { params })
+  return data
+}
+
+export async function listMemories(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/memories', { params })
+  return data
+}
+
+export async function createMemory(payload: {
+  content: string
+  category?: string
+  scenario?: string
+  ttl_days?: number | null
+}) {
+  const { data } = await api.post<Envelope<any>>('/memories', payload)
+  return data
+}
+
+export async function updateMemory(id: string, payload: Record<string, unknown>) {
+  const { data } = await api.patch<Envelope<any>>(`/memories/${id}`, payload)
+  return data
+}
+
+export async function deleteMemory(id: string) {
+  const { data } = await api.delete<Envelope<any>>(`/memories/${id}`)
   return data
 }

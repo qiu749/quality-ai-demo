@@ -132,6 +132,12 @@ function chatKnowledge(turn?: Turn): Array<{ title: string; source_label?: strin
   return out.slice(0, 5)
 }
 
+function recalledMemories(turn?: Turn): Array<{ id: string; category_label?: string; content: string }> {
+  const list = turn?.result?.recalled_memories
+  if (!Array.isArray(list)) return []
+  return list.filter((m) => m && m.content).slice(0, 4)
+}
+
 function chatSuggestions(turn?: Turn): string[] {
   const list = turn?.result?.suggestions
   return Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x.trim()) : []
@@ -908,6 +914,20 @@ onBeforeUnmount(() => {
                   <span v-for="(k, idx) in chatKnowledge(turn)" :key="idx" class="chat-cite-pill">
                     {{ k.title }}<template v-if="k.page"> · 第 {{ k.page }} 页</template>
                   </span>
+                </div>
+                <div v-if="recalledMemories(turn).length" class="chat-citations">
+                  <span class="chat-cite-label">参考记忆：</span>
+                  <button
+                    v-for="m in recalledMemories(turn)"
+                    :key="m.id"
+                    type="button"
+                    class="chat-cite-pill"
+                    style="border:0;cursor:pointer"
+                    :title="m.content + '（点击管理长期记忆）'"
+                    @click="router.push('/memories')"
+                  >
+                    {{ m.category_label || '记忆' }} · {{ m.content.length > 24 ? m.content.slice(0, 24) + '…' : m.content }}
+                  </button>
                 </div>
                 <div v-if="chatSuggestions(turn).length" class="chat-suggestions">
                   <button

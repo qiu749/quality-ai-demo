@@ -10,10 +10,21 @@ from typing import Any
 from app.config import get_settings
 from app.constants import COPILOT_DISCLAIMER, DEMO_RULE_DISCLAIMER, normalize_scenario
 from app.core.agent.llm_client import LLMClientError, chat_completion_turn
+from app.core.agent.memory import (
+    format_active_risks_for_prompt,
+    format_memories_for_prompt,
+    load_conversation_memory,
+    retrieve_long_term_memories,
+    save_long_term_memory,
+    search_historical_risks,
+)
 from app.core.agent.tool_schemas import (
     DATA_TOOLS,
     HITL_TOOLS,
     HITL_TOOL_NAMES,
+    MEMORY_READ_TOOLS,
+    MEMORY_TOOL_NAMES,
+    MEMORY_WRITE_TOOLS,
     OPENAI_TOOLS,
     build_tool_kwargs,
     compact_tool_result_for_llm,
@@ -41,6 +52,8 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "analyze_measurement_process": "分析推拉力测量值过程",
     "ask_user_clarification": "向用户确认排查方向",
     "propose_scheduled_patrol": "提交自动巡检方案待审批",
+    "save_memory": "写入跨会话长期记忆",
+    "search_historical_risks": "查询历史风险台账",
 }
 
 _GROUP_ZH = {
@@ -101,9 +114,11 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 同检验项目包含不同产品规格时，绝不把不同规格型号的均值差当成异常，也绝不混规格谈总 Cpk；
    - 现场未做机台数采，不要建议调整机台超声/键合力/程序号等设定参数；
    - 正文中禁止出现系统内部术语（如 `GetFGYieldRate`、`fail_qty`、`coverage_class`、`yield_drop`、`DEMO`、函数名）。
-6. **人工介入（Human-in-the-Loop）规则**：
+6. **人工介入（Human-in-the-Loop）与记忆规则**：
    - 当用户要求**创建定时巡检任务**（如「帮我每天早上 8 点巡检 LED 推拉力」「把这个建个定时任务」）时，必须调用 `propose_scheduled_patrol` 展示完整巡检方案并等待用户点击批准，切勿口头假装已创建；
-   - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户。
+   - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户；
+   - **长期记忆（`save_memory`）**：仅在用户明确要求「记住以后……」「备注一下……」或给出明确可复用的偏好/产线前提（如“平时优先看 BS250G”“WB-03 本周停机维护”）时调用 `save_memory`，写入后在回复中告知用户已记住且可在左侧「长期记忆」随时修改或删除；临时停机/检修类背景务必设置合理 `ttl_days`；**严禁**把未经核实的推测当作长期记忆写入，也**严禁**把召回的历史记忆当作当前批次 MOM 实测事实；
+   - **历史风险联动（`search_historical_risks`）**：当用户询问历史风险状态、某对象是否反复出现异常，或需要对比历史已发现/已关闭风险时，调用 `search_historical_risks`。
 7. **输出风格与数字精度**：
    - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），不要堆砌 4 位小数数字墙；
    - 日常对话、知识问答与单点查数：直接用清晰简洁的中文回答（2～5 句即可）；
@@ -340,6 +355,7 @@ def run_tool_calling_agent(
     event_cb=None,
     hitl_cb=None,
     cancel_event=None,
+    allow_memory_write: bool = True,
     thread_id: str,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -352,9 +368,20 @@ def run_tool_calling_agent(
     active_provider = provider if provider is not None else provider_for(case_id=case_id)
     started_at = time.monotonic()
 
-    history = _load_recent_history(conversation_id, current_user_text=task)
+    rolling_summary, history = load_conversation_memory(conversation_id, current_user_text=task)
+    recalled_memories = retrieve_long_term_memories(query=task, scenario=norm_scenario, limit=6)
+    system_blocks = [TOOL_AGENT_SYSTEM_PROMPT]
+    mem_block = format_memories_for_prompt(recalled_memories)
+    if mem_block:
+        system_blocks.append(mem_block)
+    risks_block = format_active_risks_for_prompt(norm_scenario, limit=5)
+    if risks_block:
+        system_blocks.append(risks_block)
+    if rolling_summary:
+        system_blocks.append(f"[本会话早期对话滚动摘要（自动压缩）]\n{rolling_summary}")
+
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": TOOL_AGENT_SYSTEM_PROMPT},
+        {"role": "system", "content": "\n\n".join(system_blocks)},
         *history,
         {
             "role": "user",
@@ -710,7 +737,105 @@ def run_tool_calling_agent(
         _emit_progress(tool_name, res.message or f"已完成 {label}")
         return payload, compact_tool_result_for_llm(res)
 
-    active_tools = OPENAI_TOOLS + (HITL_TOOLS if callable(hitl_cb) else [])
+    def _execute_memory_tool(tool_name: str, raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        step_no = len(calls) + 1
+        label = _tool_label(tool_name)
+        t0 = time.monotonic()
+        if tool_name == "save_memory":
+            arg_summary = str(raw_args.get("content") or "")[:24]
+        else:
+            arg_summary = str(raw_args.get("query") or raw_args.get("status") or "活跃风险")[:24]
+        _emit_event(
+            "tool_start",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "round": round_no,
+                "reason": reason,
+            },
+        )
+        try:
+            if tool_name == "save_memory":
+                saved = save_long_term_memory(
+                    content=str(raw_args.get("content") or ""),
+                    category=str(raw_args.get("category") or "preference"),
+                    scenario=str(raw_args.get("scenario") or norm_scenario),
+                    source="agent",
+                    source_conversation_id=conversation_id,
+                    ttl_days=raw_args.get("ttl_days"),
+                )
+                mem = saved.get("memory") or {}
+                act_zh = "已更新已有长期记忆" if saved.get("action") == "updated" else "已写入跨会话长期记忆"
+                exp_zh = f"（有效期至 {mem['expires_at'][:10]}）" if mem.get("expires_at") else ""
+                msg = f"{act_zh}「{mem.get('content', '')[:36]}」{exp_zh}"
+                outcome = {"ok": True, **saved, "message": msg}
+                source_label = "长期记忆库"
+                sample_size = 1
+            else:
+                res_risks = search_historical_risks(
+                    scenario=raw_args.get("scenario") or norm_scenario,
+                    status=raw_args.get("status"),
+                    query=raw_args.get("query"),
+                    limit=int(raw_args.get("limit") or 8),
+                )
+                sample_size = len(res_risks.get("records") or [])
+                msg = f"命中 {sample_size} 条历史风险记录（总计 {res_risks.get('total', sample_size)} 条）"
+                outcome = {"ok": True, **res_risks, "message": msg}
+                source_label = "历史风险台账"
+            status_val = "done"
+            avail = True
+        except Exception as exc:  # noqa: BLE001
+            msg = f"记忆工具执行失败：{exc}"
+            outcome = {"ok": False, "message": msg}
+            source_label = "记忆模块异常"
+            sample_size = 0
+            status_val = "unavailable"
+            avail = False
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        calls.append(
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "reason": reason,
+                "source": "memory",
+                "source_label": source_label,
+                "sample_size": sample_size,
+                "data_quality": "ok" if avail else "unavailable",
+                "available": avail,
+                "message": msg,
+                "gaps": [],
+                "duration_ms": duration_ms,
+                "result": outcome,
+            }
+        )
+        _emit_event(
+            "tool_end",
+            {
+                "step": step_no,
+                "tool": tool_name,
+                "label": label,
+                "arg_summary": arg_summary,
+                "status": status_val,
+                "message": msg,
+                "source_label": source_label,
+                "sample_size": sample_size,
+                "duration_ms": duration_ms,
+            },
+        )
+        return json.dumps(outcome, ensure_ascii=False, default=str)
+
+    active_tools = (
+        OPENAI_TOOLS
+        + MEMORY_READ_TOOLS
+        + (MEMORY_WRITE_TOOLS if allow_memory_write else [])
+        + (HITL_TOOLS if callable(hitl_cb) else [])
+    )
 
     with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE, cancel_event=cancel_event):
         for round_idx in range(MAX_AGENT_ROUNDS):
@@ -788,6 +913,22 @@ def run_tool_calling_agent(
                 fn = tc.get("function") or {}
                 tool_name = str(fn.get("name") or "").strip()
                 raw_args = parse_tool_arguments(fn.get("arguments"))
+
+                if tool_name in MEMORY_TOOL_NAMES:
+                    mem_out = _execute_memory_tool(
+                        tool_name,
+                        raw_args,
+                        reason=f"第 {round_idx + 1} 轮记忆操作",
+                        round_no=round_idx + 1,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": mem_out,
+                        }
+                    )
+                    continue
 
                 if tool_name in HITL_TOOL_NAMES:
                     hitl_out = _execute_hitl(
@@ -892,6 +1033,15 @@ def run_tool_calling_agent(
                 "hypotheses": [],
                 "risks": [],
                 "knowledge": knowledge_items,
+                "recalled_memories": [
+                    {
+                        "id": m.get("id"),
+                        "category": m.get("category"),
+                        "category_label": m.get("category_label"),
+                        "content": m.get("content"),
+                    }
+                    for m in recalled_memories
+                ],
                 "categories": [],
                 "llm_used": True,
                 "degraded": False,
@@ -1020,6 +1170,15 @@ def run_tool_calling_agent(
         "hypotheses": hypotheses,
         "risks": state["risks"],
         "knowledge": knowledge_items,
+        "recalled_memories": [
+            {
+                "id": m.get("id"),
+                "category": m.get("category"),
+                "category_label": m.get("category_label"),
+                "content": m.get("content"),
+            }
+            for m in recalled_memories
+        ],
         "categories": categories or list(_categories(state)),
         "llm_used": True,
         "degraded": False,

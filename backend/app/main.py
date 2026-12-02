@@ -18,6 +18,7 @@ from app.api.routes_conversations import router as conversations_router
 from app.api.routes_schedules import router as schedules_router
 from app.api.routes_risks import router as risks_router
 from app.api.routes_knowledge import router as knowledge_router
+from app.api.routes_memories import router as memories_router
 from app.config import get_settings
 from app.core.scheduler import start_scheduler, stop_scheduler
 
@@ -66,6 +67,7 @@ app.include_router(conversations_router, prefix="/api")
 app.include_router(schedules_router, prefix="/api")
 app.include_router(risks_router, prefix="/api")
 app.include_router(knowledge_router, prefix="/api")
+app.include_router(memories_router, prefix="/api")
 
 
 @app.get("/")

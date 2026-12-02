@@ -109,6 +109,24 @@ CREATE TABLE IF NOT EXISTS risk_events (
 );
 CREATE INDEX IF NOT EXISTS idx_risk_status ON risk_events(status, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_risk_fp ON risk_events(fingerprint);
+
+CREATE TABLE IF NOT EXISTS agent_memories (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT 'preference',
+    scenario TEXT NOT NULL DEFAULT 'general',
+    content TEXT NOT NULL,
+    keywords TEXT,
+    source TEXT NOT NULL DEFAULT 'agent',
+    source_conversation_id TEXT,
+    embedding BLOB,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_used_at TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mem_scope ON agent_memories(enabled, scenario, category, updated_at DESC);
 """
 
 
@@ -142,6 +160,9 @@ _RISK_MIGRATIONS = [
 ]
 _CONV_MIGRATIONS = [
     ("client_request_id", "TEXT"),
+    ("summary", "TEXT"),
+    ("summary_upto_message_id", "TEXT"),
+    ("summary_updated_at", "TEXT"),
 ]
 
 
@@ -1264,5 +1285,264 @@ def list_empty_unlinked_conversations() -> list[dict[str, Any]]:
             """
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_conversation_summary(
+    conversation_id: str,
+    *,
+    summary: str,
+    upto_message_id: str | None,
+) -> None:
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """UPDATE conversations
+               SET summary = ?, summary_upto_message_id = ?, summary_updated_at = ?
+               WHERE id = ?""",
+            (summary or "", upto_message_id, now, conversation_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- agent long-term memories (L2) ----------
+
+MEMORY_CATEGORY_LABELS = {
+    "preference": "分析偏好",
+    "line_context": "产线背景",
+    "verified_note": "核实结论",
+}
+
+MEMORY_SCENARIO_LABELS = {
+    "led": "LED 封装",
+    "smt": "SMT 演示",
+    "general": "通用",
+}
+
+
+def _public_memory(row: dict[str, Any], *, include_embedding: bool = False) -> dict[str, Any]:
+    item = dict(row)
+    if not include_embedding:
+        item.pop("embedding", None)
+    item["enabled"] = bool(item.get("enabled", 1))
+    item["category_label"] = MEMORY_CATEGORY_LABELS.get(str(item.get("category") or ""), "分析偏好")
+    item["scenario_label"] = MEMORY_SCENARIO_LABELS.get(str(item.get("scenario") or ""), "通用")
+    exp = item.get("expires_at")
+    item["expired"] = bool(exp and str(exp) <= _now())
+    try:
+        item["keywords"] = json.loads(item["keywords"]) if item.get("keywords") else []
+    except Exception:
+        item["keywords"] = []
+    return item
+
+
+def create_memory(
+    *,
+    content: str,
+    category: str = "preference",
+    scenario: str = "general",
+    keywords: list[str] | None = None,
+    source: str = "agent",
+    source_conversation_id: str | None = None,
+    embedding: bytes | None = None,
+    enabled: bool = True,
+    expires_at: str | None = None,
+) -> dict[str, Any]:
+    cat = category if category in MEMORY_CATEGORY_LABELS else "preference"
+    sc = scenario if scenario in MEMORY_SCENARIO_LABELS else "general"
+    clean = (content or "").strip()
+    if not clean:
+        raise ValueError("记忆内容不能为空")
+    now = _now()
+    mid = uuid.uuid4().hex
+    kw_json = json.dumps(list(keywords or []), ensure_ascii=False)
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """INSERT INTO agent_memories(
+                   id, category, scenario, content, keywords, source,
+                   source_conversation_id, embedding, enabled, expires_at,
+                   created_at, updated_at, last_used_at, use_count
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                mid,
+                cat,
+                sc,
+                clean[:600],
+                kw_json,
+                source or "agent",
+                source_conversation_id,
+                embedding,
+                1 if enabled else 0,
+                expires_at,
+                now,
+                now,
+                None,
+                0,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM agent_memories WHERE id = ?", (mid,)).fetchone()
+        return _public_memory(dict(row))
+    finally:
+        conn.close()
+
+
+def get_memory(memory_id: str, *, include_embedding: bool = False) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM agent_memories WHERE id = ?", (memory_id,)).fetchone()
+        return _public_memory(dict(row), include_embedding=include_embedding) if row else None
+    finally:
+        conn.close()
+
+
+def list_memories(
+    *,
+    category: str | None = None,
+    scenario: str | None = None,
+    scenarios: list[str] | None = None,
+    include_disabled: bool = False,
+    include_expired: bool = False,
+    include_embedding: bool = False,
+    q: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if not include_disabled:
+        where.append("enabled = 1")
+    if not include_expired:
+        where.append("(expires_at IS NULL OR expires_at = '' OR expires_at > ?)")
+        params.append(_now())
+    if category:
+        where.append("category = ?")
+        params.append(category)
+    if scenarios:
+        placeholders = ",".join("?" for _ in scenarios)
+        where.append(f"scenario IN ({placeholders})")
+        params.extend(scenarios)
+    elif scenario:
+        where.append("scenario = ?")
+        params.append(scenario)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        where.append("(content LIKE ? OR keywords LIKE ?)")
+        params.extend([like, like])
+    sql = "SELECT * FROM agent_memories"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY updated_at DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 500)))
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(sql, params).fetchall()
+        return [_public_memory(dict(r), include_embedding=include_embedding) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_memory(memory_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = {"category", "scenario", "content", "keywords", "enabled", "expires_at", "embedding"}
+    values: dict[str, Any] = {}
+    for k in allowed:
+        if k not in payload:
+            continue
+        v = payload[k]
+        if k == "category":
+            if v not in MEMORY_CATEGORY_LABELS:
+                continue
+        elif k == "scenario":
+            if v not in MEMORY_SCENARIO_LABELS:
+                continue
+        elif k == "content":
+            v = str(v or "").strip()[:600]
+            if not v:
+                continue
+        elif k == "keywords" and isinstance(v, (list, tuple)):
+            v = json.dumps(list(v), ensure_ascii=False)
+        elif k == "enabled":
+            v = 1 if v else 0
+        values[k] = v
+    if not values:
+        return get_memory(memory_id)
+    values["updated_at"] = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        sets = ", ".join(f"{k} = ?" for k in values)
+        cur = conn.execute(f"UPDATE agent_memories SET {sets} WHERE id = ?", [*values.values(), memory_id])
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM agent_memories WHERE id = ?", (memory_id,)).fetchone()
+        return _public_memory(dict(row)) if row else None
+    finally:
+        conn.close()
+
+
+def delete_memory(memory_id: str) -> bool:
+    conn = connect()
+    try:
+        _ensure(conn)
+        cur = conn.execute("DELETE FROM agent_memories WHERE id = ?", (memory_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def touch_memories_used(memory_ids: list[str]) -> None:
+    ids = [m for m in memory_ids if m]
+    if not ids:
+        return
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE agent_memories SET last_used_at = ?, use_count = use_count + 1 WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def memory_overview() -> dict[str, int]:
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute("SELECT category, enabled, expires_at FROM agent_memories").fetchall()
+        total = len(rows)
+        active = 0
+        expired = 0
+        by_cat = {"preference": 0, "line_context": 0, "verified_note": 0}
+        for r in rows:
+            is_exp = bool(r["expires_at"] and str(r["expires_at"]) <= now)
+            if is_exp:
+                expired += 1
+            if r["enabled"] and not is_exp:
+                active += 1
+                if r["category"] in by_cat:
+                    by_cat[r["category"]] += 1
+        return {
+            "total": total,
+            "active": active,
+            "expired": expired,
+            "preference_count": by_cat["preference"],
+            "line_context_count": by_cat["line_context"],
+            "verified_note_count": by_cat["verified_note"],
+        }
     finally:
         conn.close()

@@ -264,6 +264,59 @@ HITL_TOOLS: list[dict[str, Any]] = [
 
 HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol"})
 
+MEMORY_READ_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_historical_risks",
+            "description": "查询历史风险事件台账（跨会话情景记忆），了解某对象/检验项/机台之前是否已发现过风险、累计出现次数、当前处理状态（待确认/跟踪中/已关闭）及历史证据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scenario": {"type": "string", "enum": ["led", "smt"], "description": "可选：按业务场景筛选"},
+                    "status": {"type": "string", "enum": ["pending", "tracking", "closed"], "description": "可选：按风险状态筛选"},
+                    "query": {"type": "string", "description": "可选：搜索风险标题、对象名或检验项（如 BS250G、WP100g、WB-01）"},
+                    "limit": {"type": "integer", "description": "返回条数上限（1-20），默认 8"},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+MEMORY_WRITE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "保存一条跨会话长期记忆（如用户的分析习惯/偏好、产线停机维护等临时背景、人工已核实的长期结论）。仅在用户明确要求“记住……”或陈述明确、可复用的产线前提/偏好时调用，绝不把未经核实的推测或单次临时指标写入长期记忆。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "简洁明确的单条记忆正文（建议 10-80 字，包含具体型号/机台/规则名）"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["preference", "line_context", "verified_note"],
+                        "description": "分类：preference(分析偏好/关注重点)、line_context(产线临时背景如停机维护/试产)、verified_note(人工已确认的历史结论)",
+                    },
+                    "scenario": {
+                        "type": "string",
+                        "enum": ["led", "smt", "general"],
+                        "description": "适用场景：led、smt 或 general（跨场景通用）",
+                    },
+                    "ttl_days": {
+                        "type": "integer",
+                        "description": "可选有效天数（1-365）。对于临时停机、本周检修等时效性产线背景，强烈建议设置 7～30 天自动过期；长期偏好可不填。",
+                    },
+                },
+                "required": ["content", "category"],
+            },
+        },
+    },
+]
+
+MEMORY_TOOL_NAMES = frozenset({"search_historical_risks", "save_memory"})
+
 
 def parse_tool_arguments(raw_args: str | dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(raw_args, dict):

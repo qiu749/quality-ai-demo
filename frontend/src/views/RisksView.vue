@@ -192,31 +192,31 @@ watch(() => [props.id, route.params.id], () => {
     <LoadingState v-else-if="loading && !records.length" text="正在加载风险事件…" />
     <EmptyState v-else-if="!records.length" text="当前没有风险事件。" />
     <DataTable v-else :rows="records" :loading="loading" @row-click="(row) => openDrawer(row.id)">
-      <el-table-column prop="title" label="名称" min-width="200">
+      <el-table-column prop="title" label="名称" min-width="180">
         <template #default="{ row }">
           <button class="text-action" type="button" @click.stop="openDrawer(row.id)">{{ row.title }}</button>
         </template>
       </el-table-column>
-      <el-table-column label="场景" width="110">
+      <el-table-column label="场景" width="92">
         <template #default="{ row }">{{ row.scenario_label || row.scenario || '—' }}</template>
       </el-table-column>
-      <el-table-column label="对象" min-width="140">
+      <el-table-column label="对象" min-width="110" show-overflow-tooltip>
         <template #default="{ row }">{{ row.object_display || row.object || '—' }}</template>
       </el-table-column>
-      <el-table-column label="严重程度" width="90">
+      <el-table-column label="严重程度" width="88" align="center">
         <template #default="{ row }"><StatusBadge :status="row.severity" :label="row.severity_label" /></template>
       </el-table-column>
-      <el-table-column label="状态" width="90">
+      <el-table-column label="状态" width="88" align="center">
         <template #default="{ row }"><StatusBadge :status="row.status" :label="row.status_label" /></template>
       </el-table-column>
-      <el-table-column label="数据来源" min-width="140" show-overflow-tooltip>
+      <el-table-column label="数据来源" width="104" show-overflow-tooltip>
         <template #default="{ row }">{{ row.evidence_source || '—' }}</template>
       </el-table-column>
-      <el-table-column label="最近发现" width="170">
+      <el-table-column label="最近发现" width="156">
         <template #default="{ row }">{{ fmt(row.last_seen_at) }}</template>
       </el-table-column>
-      <el-table-column label="出现次数" width="90" prop="occurrence_count" />
-      <el-table-column label="操作" width="160" fixed="right">
+      <el-table-column label="出现次数" width="86" align="center" prop="occurrence_count" />
+      <el-table-column label="操作" width="88" fixed="right" align="center">
         <template #default="{ row }">
           <el-button link type="primary" @click.stop="openDrawer(row.id)">查看详情</el-button>
         </template>
@@ -300,6 +300,6 @@ watch(() => [props.id, route.params.id], () => {
 
 <style scoped>
 .section-title { margin: 20px 0 8px; font-size: 16px; font-weight: 650; }
-.text-action { border: 0; background: none; padding: 0; color: var(--brand, #163a5f); font-weight: 600; }
+.text-action { border: 0; background: none; padding: 0; color: var(--brand, #163a5f); font-weight: 600; text-align: left; line-height: 1.45; }
 .note { color: var(--muted); font-size: 13px; }
 </style>

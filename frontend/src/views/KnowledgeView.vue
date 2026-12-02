@@ -223,31 +223,31 @@ onMounted(load)
     <LoadingState v-else-if="loading && !records.length" text="正在加载知识文档…" />
     <EmptyState v-else-if="!records.length" text="当前没有知识文档。" />
     <DataTable v-else :rows="records" :loading="loading" data-qa="knowledge-table" @row-click="(row) => openDrawer(row.id)">
-      <el-table-column prop="title" label="标题" min-width="240">
+      <el-table-column prop="title" label="标题" min-width="200">
         <template #default="{ row }">
-          <button class="text-action" type="button" @click.stop="openDrawer(row.id)">{{ row.title }}</button>
+          <button class="text-action" style="text-align:left;line-height:1.45" type="button" @click.stop="openDrawer(row.id)">{{ row.title }}</button>
         </template>
       </el-table-column>
-      <el-table-column label="格式" width="100">
+      <el-table-column label="格式" width="84">
         <template #default="{ row }">
           <span :data-qa="row.media_kind === 'pdf' ? 'knowledge-kind-pdf' : 'knowledge-kind-text'">{{ row.kind_label || row.media_kind || '—' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="场景" width="120">
+      <el-table-column label="场景" width="104">
         <template #default="{ row }">{{ row.scenario_label || row.scenario || '—' }}</template>
       </el-table-column>
-      <el-table-column label="类型" width="100">
+      <el-table-column label="类型" width="90">
         <template #default="{ row }">{{ row.type_label || row.doc_type || '—' }}</template>
       </el-table-column>
-      <el-table-column label="来源" width="110">
+      <el-table-column label="来源" width="100" align="center">
         <template #default="{ row }">
           <StatusBadge :status="row.source === 'builtin_demo' ? 'warn' : 'ok'" :label="row.source_label || (row.source === 'builtin_demo' ? 'DEMO' : '用户上传')" />
         </template>
       </el-table-column>
-      <el-table-column label="更新时间" width="180">
+      <el-table-column label="更新时间" width="160">
         <template #default="{ row }">{{ fmt(row.updated_at) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="140" fixed="right">
+      <el-table-column label="操作" width="110" fixed="right" align="center">
         <template #default="{ row }">
           <el-button link type="primary" @click.stop="openDrawer(row.id)">查看</el-button>
           <el-button v-if="row.deletable" link type="danger" data-qa="knowledge-delete" @click.stop="askDelete(row)">删除</el-button>

@@ -1193,6 +1193,7 @@ def run_analysis(
                 event_cb=event_cb,
                 hitl_cb=hitl_cb,
                 cancel_event=cancel_event,
+                allow_memory_write=not force_analysis,
                 thread_id=tid,
                 conversation_id=conversation_id,
             )
