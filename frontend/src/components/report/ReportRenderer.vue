@@ -64,7 +64,9 @@ function buildMarkdown(): string {
   ].filter(Boolean)
   if (metaParts.length) lines.push(`> ${metaParts.join(' | ')}`, '')
 
-  if (m.executive?.length) {
+  if (m.bodyMarkdown) {
+    lines.push(m.bodyMarkdown, '')
+  } else if (m.executive?.length) {
     lines.push('## 核心结论', '')
     for (const p of m.executive) lines.push(String(p), '')
   }
@@ -237,7 +239,7 @@ function continueInvestigate(risk: any) {
       </template>
     </div>
 
-    <ExecutiveSummary :paragraphs="model.executive" />
+    <ExecutiveSummary :paragraphs="model.executive" :body-markdown="model.bodyMarkdown" />
     <MetricSummary :items="model.metricItems" :note="model.yieldNote" :indicators="model.indicators" />
     <ChartRenderer :charts="model.charts" />
     <RiskTable :rows="model.risks" @open="openRisk" />

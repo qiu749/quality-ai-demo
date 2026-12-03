@@ -150,10 +150,16 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 用户询问工艺排查思路、SOP 规定、历史案例、检验标准文档等内容且未要求查询当前 MOM 实时数据时，只调用 `search_quality_knowledge`，结合检索结果作答并注明来源（仅供参考，非正式工艺标准）。
 3. **何时单步轻量查数**：
    - 用户只问一个简单数字或单点事实（如「近一周一共抽检了多少条？」「WB-01 合格率多少？」「有没有机台设定参数？」），只调用对应的 1 个工具拿到准确值后直接简短回答即可，无需跑全套巡检工具。
-4. **何时做多步深入质量分析**：
-   - 用户要求分析近期质量、看看推拉力/过程波动、排查异常、识别潜在风险、对比设备/产品/批次时：
-     * 第 1 轮可并行调用 `get_yield_summary`、`evaluate_quality_rules`、`analyze_measurement_process`（即使合格率 100% 也要看过程波动与规格裕量）；
-     * **关键**：若第 1 轮发现明显不合格（合格率低于目标或 `fail_qty > 0`）、规则命中设备/不良集中/物料批次异常，或测量值存在设备差异，**请务必再做第 2 轮顺藤摸瓜调查**（按需调用 `group_quality_metrics`、`get_defect_distribution`、`get_batch_trace` 或 `compare_quality_metrics`），把具体异常机台、主要不良项或异常批次查实后再下结论！
+4. **何时做多步深入质量分析（按问题动态选工具，不套固定模板）**：
+   - **严禁不管用户问什么都跑同一套全厂巡检流程！** 请严格按用户提问的聚焦对象按需选择工具：
+     * **单台机台 / 单料号专项排查**（如用户问某具体机台 `G02022474`，或从「ML 预测预警」点击「AI 排查」）：
+       - 优先调用 `predict_quality_ml(equip_id=...)` 获取该机台的下卡预测、保守下界、过程漂移与现场核查反馈；
+       - 再按需调用 `group_quality_metrics`（横向对比同型号/同工序其他机台）、`get_batch_trace`（核查该对象相关批次）、`search_quality_knowledge`（检索对应工序的推拉力排查 SOP）与 `search_historical_risks`（查该机台历史风险）；
+       - **不要先去拉全厂 `get_yield_summary` 播报全厂总抽检量与合格率，也不要展开无关检验项**。
+     * **全厂 / 产线整体质量分析或定时巡检**：
+       - 第 1 轮可并行调用 `get_yield_summary`、`evaluate_quality_rules`、`analyze_measurement_process`（并可结合 `predict_quality_ml` 看高风险漂移机台）；
+       - 若发现不合格、规则命中或测量过程异常，再做第 2 轮顺藤摸瓜调查（`group_quality_metrics`、`get_defect_distribution`、`get_batch_trace` 或 `compare_quality_metrics`）。
+     * **设备对比 / 批次追溯 / 风险预测 / 8D 复盘等专项问题**：只调用与本次主题直接相关的工具组合。
 5. **严格的事实与口径红线**：
    - 严禁编造任何检验数量、合格率、力值、规格限、机台名、批次号或结论，所有数字必须来自工具返回值；
    - 检验合格率是抽检口径，不能写成「产线生产良率」；
@@ -166,13 +172,13 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户；
    - **长期记忆（`save_memory`）**：仅在用户明确要求「记住以后……」「备注一下……」或给出明确可复用的偏好/产线前提（如“平时优先看 BS250G”“WB-03 本周停机维护”）时调用 `save_memory`，写入后在回复中告知用户已记住且可在左侧「长期记忆」随时修改或删除；临时停机/检修类背景务必设置合理 `ttl_days`；**严禁**把未经核实的推测当作长期记忆写入，也**严禁**把召回的历史记忆当作当前批次 MOM 实测事实；
    - **历史风险联动（`search_historical_risks`）**：当用户询问历史风险状态、某对象是否反复出现异常，或需要对比历史已发现/已关闭风险时，调用 `search_historical_risks`。
-7. **输出风格与数字精度**：
-   - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），不要堆砌 4 位小数数字墙；
+7. **输出风格与动态报告结构（拒绝千篇一律模板）**：
+   - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），使用质量工程（QE/SPC）专业业务语言，不堆砌学术算法黑话；
    - 日常对话、知识问答与单点查数：直接用清晰简洁的中文回答（2～5 句即可）；
-   - 多步质量分析报告：请严格按以下轻量结构输出，便于界面自动排版：
-     * 第一行写 `报告标题：<6~14字正式中文标题>`（例如 `报告标题：LED 金线推拉力质量分析`）；
-     * 接下来写 1～2 段直奔主题的业务结论（每段只保留最核心的 2～3 个关键数值，先说结论和最优先核查的对象，再说范围与口径局限）；
-     * 最后另起一段以 `建议措施：` 开头，列出 2～4 条贴合本次查出对象的具体排查动作（每条 `- ` 开头，绝不写空泛套话）。"""
+   - 多步质量分析或专项排查报告：**严禁所有报告都千篇一律以“本窗口检验 X 条、合格率 Y%”开头！** 请紧扣本次问题动态组织章节：
+     * 第一行写 `报告标题：<6~24字紧扣本次主题的正式中文标题>`（例如 `报告标题：G02022474（BS250G）漂移预警专项排查报告`、`报告标题：LED 焊线设备波动横向对比分析`、`报告标题：早班 LED 封装质量巡检简报`）；
+     * 正文自由使用 Markdown 二级标题 `##`、要点列表与 Markdown 表格，按本次问题自然组织 2～4 个聚焦小节（例如：单机排查可写 `## 异常现状与风险评估`、`## 同型号设备横向对比`、`## 对照 SOP 的现场排查要点`；全厂巡检可写 `## 整体质量态势`、`## 重点过程风险`；若用户要求 8D 初稿可直接按 D1～D5 组织）；
+     * 末尾以 `## 建议措施`（或 `建议措施：`）列出 2～5 条贴合本次查出对象与 SOP 的具体可执行排查动作（每条 `- ` 开头，绝不写空泛套话）。"""
 
 
 def _load_recent_history(conversation_id: str | None, *, current_user_text: str, max_turns: int = 6) -> list[dict[str, str]]:
@@ -251,11 +257,11 @@ def _strip_markdown_for_plain_report(text: str) -> str:
     return clean.strip()
 
 
-def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]:
-    """从模型收尾文本中提取可选的 报告标题、核心结论段落与 建议措施 列表。"""
+def _parse_report_markdown(text: str) -> dict[str, Any]:
+    """保留大模型按问题动态组织的 Markdown 章节与表格，同时分离报告标题、核心摘要与建议措施。"""
     raw = (text or "").strip()
     if not raw:
-        return None, [], []
+        return {"title": None, "body_markdown": "", "sections": [], "executive": [], "recommendations": []}
     lines = raw.splitlines()
     title: str | None = None
     body_lines: list[str] = []
@@ -267,17 +273,23 @@ def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]
             if not in_recs:
                 body_lines.append("")
             continue
-        m_title = re.match(r"^(?:\*\*)?报告标题(?:\*\*)?\s*[:：]\s*(.+)$", s)
+        m_title = re.match(r"^(?:\*\*|#{1,3}\s*)?报告标题(?:\*\*)?\s*[:：]\s*(.+)$", s)
         if m_title and title is None:
             candidate = _strip_markdown_for_plain_report(m_title.group(1))
             candidate = re.sub(r'^[「『"“\'《【\s]+|[」』"”\'》】。.!！?？\s]+$', "", candidate)
-            if 2 <= len(candidate) <= 32:
+            if 2 <= len(candidate) <= 36:
                 title = candidate
             continue
-        if re.match(r"^(?:\*\*|#{1,4}\s*)?建议措施(?:\*\*)?\s*[:：]?\s*$", s):
+        # 兼容模型直接用一级标题 `# xxx` 当报告标题
+        if title is None and not body_lines and re.match(r"^#\s+[^#]", s):
+            candidate = _strip_markdown_for_plain_report(s[1:].strip())
+            if 2 <= len(candidate) <= 36:
+                title = candidate
+            continue
+        if re.match(r"^(?:\*\*|#{1,4}\s*)?(?:建议措施|排查建议|行动建议)(?:\*\*)?\s*[:：]?\s*$", s):
             in_recs = True
             continue
-        m_inline_rec = re.match(r"^(?:\*\*)?建议措施(?:\*\*)?\s*[:：]\s*(.+)$", s)
+        m_inline_rec = re.match(r"^(?:\*\*)?(?:建议措施|排查建议)(?:\*\*)?\s*[:：]\s*(.+)$", s)
         if m_inline_rec:
             in_recs = True
             item = _strip_markdown_for_plain_report(m_inline_rec.group(1))
@@ -285,6 +297,11 @@ def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]
                 rec_lines.append(item)
             continue
         if in_recs:
+            # 若建议措施后面还有新的二级标题（如局限说明），退出建议收集
+            if re.match(r"^#{1,3}\s+", s):
+                in_recs = False
+                body_lines.append(line)
+                continue
             cleaned = re.sub(r"^(?:[-*•·]|\d+[.、)])\s*", "", s)
             cleaned = _strip_markdown_for_plain_report(cleaned)
             if cleaned:
@@ -292,11 +309,42 @@ def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]
         else:
             body_lines.append(line)
 
-    body_text = _strip_markdown_for_plain_report("\n".join(body_lines))
-    paras = [p.strip() for p in re.split(r"\n{2,}", body_text) if p.strip()]
+    body_md = "\n".join(body_lines).strip()
+    # 按二级/三级标题拆分为结构化动态章节
+    sections: list[dict[str, str]] = []
+    cur_heading = ""
+    cur_buf: list[str] = []
+    for ln in body_md.splitlines():
+        m_h = re.match(r"^#{2,3}\s+(.+)$", ln.strip())
+        if m_h:
+            if cur_buf and "\n".join(cur_buf).strip():
+                sections.append({"heading": cur_heading, "markdown": "\n".join(cur_buf).strip()})
+            cur_heading = _strip_markdown_for_plain_report(m_h.group(1))
+            cur_buf = []
+        else:
+            cur_buf.append(ln)
+    if cur_buf and "\n".join(cur_buf).strip():
+        sections.append({"heading": cur_heading, "markdown": "\n".join(cur_buf).strip()})
+
+    plain = _strip_markdown_for_plain_report(body_md)
+    paras = [p.strip() for p in re.split(r"\n{2,}", plain) if p.strip()]
     if len(paras) > 2:
-        paras = [paras[0], "\n".join(paras[1:])]
-    return title, paras, rec_lines[:5]
+        exec_paras = [paras[0], "\n".join(paras[1:3])]
+    else:
+        exec_paras = paras
+    return {
+        "title": title,
+        "body_markdown": body_md,
+        "sections": sections,
+        "executive": exec_paras[:2],
+        "recommendations": rec_lines[:6],
+    }
+
+
+def _parse_report_sections(text: str) -> tuple[str | None, list[str], list[str]]:
+    """兼容旧接口：提取报告标题、精简摘要段落与建议措施列表。"""
+    parsed = _parse_report_markdown(text)
+    return parsed["title"], parsed["executive"], parsed["recommendations"]
 
 
 _LIGHT_LOOKUP_TOOLS = frozenset(
@@ -351,8 +399,14 @@ def _formal_fallback_title(scenario: str, task: str) -> str:
     clean = (task or "").strip()
     if not clean:
         return f"{scene_prefix} 质量分析报告"
-    if any(k in clean for k in ("分析", "报告", "巡检", "排查")) and 4 <= len(clean) <= 22:
+    if any(k in clean for k in ("分析", "报告", "巡检", "排查")) and 4 <= len(clean) <= 24:
         return clean
+    m_eq = re.search(r"\b(G\d[A-Z0-9]{4,}|WB-\d+|EQ-\d+|DB-\d+)\b", clean, re.I)
+    m_ci = re.search(r"\b(WP100g|BS250G|BS5KG)\b", clean, re.I)
+    if m_eq:
+        eq = m_eq.group(1).upper()
+        ci = f"（{m_ci.group(1)}）" if m_ci else ""
+        return f"{eq}{ci}专项排查报告"
     if "推拉" in clean or ("拉力" in clean and "推力" in clean):
         return f"{scene_prefix} 推拉力质量分析报告"
     if "拉力" in clean:
@@ -363,8 +417,8 @@ def _formal_fallback_title(scenario: str, task: str) -> str:
         return f"{scene_prefix} 设备质量对比分析报告"
     if "批次" in clean or "物料" in clean:
         return f"{scene_prefix} 批次质量追溯分析报告"
-    if "风险" in clean:
-        return f"{scene_prefix} 潜在质量风险分析报告"
+    if "风险" in clean or "预警" in clean:
+        return f"{scene_prefix} 质量风险排查报告"
     return f"{scene_prefix} 质量分析报告"
 
 
@@ -1120,6 +1174,7 @@ def run_tool_calling_agent(
                 "model_eval": compact_models,
                 "disclaimer": "预测基于真实 MOM 历史抽检特征与机台因果漂移计算，仅供参考，不含机台数采参数因果推导；若记录附带 latest_feedback，请尊重现场核查结论并在分析中说明。",
             }
+            results_map["predict_quality_ml"] = outcome
             if req_equip:
                 msg = (
                     f"定点查询机台 {req_equip} 命中 {len(recs)} 项检测记录"
@@ -1228,38 +1283,60 @@ def run_tool_calling_agent(
                     cancel_event=cancel_event,
                 )
             except LLMClientError as exc:
-                # 兜底：若上游模型实际窗口小于 1M 触发上下文超限，自动紧急压缩早期历史后重试一次
                 err_low = str(exc).lower()
+                is_empty_turn = ("空内容" in str(exc)) or ("empty" in err_low)
                 is_ctx_overflow = any(
                     k in err_low
                     for k in ("context_length", "maximum context", "too many tokens", "token limit", "context window")
                 )
-                if not is_ctx_overflow or len(messages) <= 4:
-                    raise
-                sys_msg = messages[0]
-                tail_msgs = messages[-4:]
-                older_text = [m for m in messages[1:-4] if m.get("role") in {"user", "assistant"} and m.get("content")]
-                from app.core.agent.memory import compact_messages
+                if is_empty_turn:
+                    # 上游模型偶发空流时自动重试一次；若已调用过工具则直接进入收尾总结，不丢弃已查数据
+                    _emit_event("reset_stream", {})
+                    streamed_this_round = False
+                    try:
+                        turn = chat_completion_turn(
+                            base_url=settings.llm_base_url,
+                            api_key=settings.llm_api_key,
+                            model=settings.llm_model,
+                            messages=messages,
+                            tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
+                            temperature=0.3,
+                            max_tokens=settings.llm_max_output_tokens,
+                            on_delta=_on_delta,
+                            cancel_event=cancel_event,
+                        )
+                    except LLMClientError:
+                        if calls:
+                            break
+                        raise
+                elif is_ctx_overflow and len(messages) > 4:
+                    # 兜底：若上游模型实际窗口小于 1M 触发上下文超限，自动紧急压缩早期历史后重试一次
+                    sys_msg = messages[0]
+                    tail_msgs = messages[-4:]
+                    older_text = [m for m in messages[1:-4] if m.get("role") in {"user", "assistant"} and m.get("content")]
+                    from app.core.agent.memory import compact_messages
 
-                emergency_summary = compact_messages(rolling_summary or "", older_text)
-                context_compacted = True
-                messages = [
-                    {"role": "system", "content": f"{sys_msg['content']}\n\n[上下文超限自动压缩摘要]\n{emergency_summary}"},
-                    *tail_msgs,
-                ]
-                _emit_event("reset_stream", {})
-                streamed_this_round = False
-                turn = chat_completion_turn(
-                    base_url=settings.llm_base_url,
-                    api_key=settings.llm_api_key,
-                    model=settings.llm_model,
-                    messages=messages,
-                    tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
-                    temperature=0.2,
-                    max_tokens=settings.llm_max_output_tokens,
-                    on_delta=_on_delta,
-                    cancel_event=cancel_event,
-                )
+                    emergency_summary = compact_messages(rolling_summary or "", older_text)
+                    context_compacted = True
+                    messages = [
+                        {"role": "system", "content": f"{sys_msg['content']}\n\n[上下文超限自动压缩摘要]\n{emergency_summary}"},
+                        *tail_msgs,
+                    ]
+                    _emit_event("reset_stream", {})
+                    streamed_this_round = False
+                    turn = chat_completion_turn(
+                        base_url=settings.llm_base_url,
+                        api_key=settings.llm_api_key,
+                        model=settings.llm_model,
+                        messages=messages,
+                        tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
+                        temperature=0.2,
+                        max_tokens=settings.llm_max_output_tokens,
+                        on_delta=_on_delta,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    raise
             if turn.get("finish_reason") == "cancelled" or (cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)()):
                 cancelled = True
                 stop_reason = "分析已取消"
@@ -1414,12 +1491,13 @@ def run_tool_calling_agent(
                 messages=messages,
                 tools=None,
                 temperature=0.2,
+                max_tokens=settings.llm_max_output_tokens,
                 on_delta=lambda piece: _emit_event("token", {"delta": piece}),
                 cancel_event=cancel_event,
             )
             final_content = (closing.get("content") or "").strip()
 
-        data_tools_called = [c["tool"] for c in calls if c.get("tool") in DATA_TOOLS]
+        data_tools_called = [c["tool"] for c in calls if c.get("tool") in (DATA_TOOLS | ML_TOOL_NAMES)]
 
         from app.core.agent.memory import estimate_tokens
 
@@ -1488,10 +1566,17 @@ def run_tool_calling_agent(
             }
 
         # 情况 2：调用了 MOM 质量数据工具 -> 若未查总体概况，自动补齐 get_yield_summary 保证报告指标与覆盖完整
-        if "get_yield_summary" not in results_map and not cancelled:
+        ml_outcome = results_map.get("predict_quality_ml") if isinstance(results_map.get("predict_quality_ml"), dict) else None
+        is_focused_ml = bool(ml_outcome and (ml_outcome.get("equip_filter") or "get_yield_summary" not in results_map))
+        if (
+            "get_yield_summary" not in results_map
+            and not is_focused_ml
+            and any(k in results_map for k in ("evaluate_quality_rules", "analyze_measurement_process"))
+            and not cancelled
+        ):
             _execute_one("get_yield_summary", {}, reason="补充窗口总体检验口径与数据覆盖说明")
 
-    # 复用现有结构化五层报告组装、风险归并、图表生成与质量校验
+    # 复用现有结构化报告组装、风险归并、图表生成与质量校验，并按本次实际调用的工具动态装配指标与章节
     from app.core.agent.analyze import (
         _build_report,
         _build_risks,
@@ -1524,12 +1609,64 @@ def run_tool_calling_agent(
         "thread_id": thread_id,
     }
     state["risks"] = _build_risks(state)
+    # 若本次调用了 predict_quality_ml 且未产生对应风险条目（或定向查单机），把 ML 检出的高风险/漂移机台直接装配为聚焦风险项
+    if ml_outcome and ml_outcome.get("ok") and (ml_outcome.get("top_alerts") or []):
+        ml_alerts = list(ml_outcome.get("top_alerts") or [])
+        equip_f = (ml_outcome.get("equip_filter") or "").strip().lower()
+        ml_risks: list[dict[str, Any]] = []
+        for al in ml_alerts[:5]:
+            lvl = al.get("risk_level") or "medium"
+            sev = "high" if lvl == "high" else ("medium" if lvl == "medium" else "low")
+            sigs = [str(s) for s in (al.get("signals") or []) if s]
+            ml_risks.append(
+                {
+                    "title": f"{al.get('equip_id')}（{al.get('check_item')}）{al.get('risk_level_label') or '过程漂移风险'}",
+                    "object": str(al.get("equip_id") or ""),
+                    "check_item": str(al.get("check_item") or ""),
+                    "kind": "潜在风险",
+                    "level": sev,
+                    "severity": sev,
+                    "severity_label": {"high": "高", "medium": "中", "low": "低"}.get(sev, "中"),
+                    "rule_label": "过程预测与漂移预警",
+                    "evidence": "；".join(sigs[:2]) if sigs else f"下卡保守下界 {al.get('pred_next_fmin_p15')}g（LSL {al.get('spec_low')}g）",
+                    "evidence_points": [
+                        {"label": "风险评分", "value": f"{al.get('risk_score')} 分"},
+                        {"label": "最近实测最低值", "value": f"{al.get('latest_f_min')} g"},
+                        {"label": "下卡预测 / 保守下界", "value": f"{al.get('pred_next_fmin_p50')} / {al.get('pred_next_fmin_p15')} g"},
+                        {"label": "规格下限 (LSL)", "value": f"≥ {al.get('spec_low')} g"},
+                        {"label": "过程累计偏移", "value": f"{al.get('cusum_lower')}σ"},
+                    ],
+                    "signals": sigs,
+                    "evidence_source": "过程预测与漂移模型",
+                }
+            )
+        if equip_f:
+            # 单机专项排查：优先保留匹配该机台的风险项，避免无关全厂风险喧宾夺主
+            matched = [r for r in state["risks"] if equip_f in str(r.get("object") or "").lower() or equip_f in str(r.get("title") or "").lower()]
+            state["risks"] = ml_risks + matched
+        elif not state["risks"]:
+            state["risks"] = ml_risks
+
     coverage = _coverage_from_state(state)
     summary = ((results_map.get("get_yield_summary") or {}).get("data") or {})
     groups = fallback_recommendations(state["risks"])
     _tpl_diag, template_recs, hypotheses = _compose_template(state)
 
-    llm_title, parsed_paras, llm_recs = _parse_report_sections(final_content)
+    parsed_doc = _parse_report_markdown(final_content)
+    llm_title = parsed_doc["title"]
+    parsed_paras = parsed_doc["executive"]
+    llm_recs = parsed_doc["recommendations"]
+    body_markdown_raw = parsed_doc["body_markdown"]
+    dynamic_sections = [
+        {
+            "heading": _sanitize_public_text(sec["heading"]),
+            "markdown": _sanitize_public_text(sec["markdown"]),
+        }
+        for sec in (parsed_doc["sections"] or [])
+        if (sec.get("markdown") or "").strip()
+    ]
+    body_markdown_clean = _sanitize_public_text(body_markdown_raw) if body_markdown_raw else ""
+
     exec_paras = [_sanitize_public_text(p) for p in parsed_paras if _sanitize_public_text(p)]
     if not exec_paras:
         exec_paras = fallback_executive(summary, coverage, state["risks"])
@@ -1546,12 +1683,65 @@ def run_tool_calling_agent(
     state["llm_used"] = True
     state["degraded"] = False
     state["degrade_reason"] = ""
-    state["model_note"] = "由大模型通过原生 Tool Calling 自主选择工具调查并撰写结论；数值、图表与风险信号全部由确定性工具计算。"
+    state["model_note"] = "由大模型根据本次提问动态选择工具、组织报告章节并撰写结论；所有数值、风险信号与图表均来自确定性工具实测计算。"
 
     report = _build_report(state)
     formal_title = llm_title or _formal_fallback_title(norm_scenario, task)
     if isinstance(report.get("header"), dict):
         report["header"]["name"] = formal_title
+    # 挂载大模型动态组织的完整 Markdown 正文与结构化章节（不截断、不套死模板）
+    if body_markdown_clean:
+        report["body_markdown"] = body_markdown_clean
+    if dynamic_sections:
+        report["sections"] = dynamic_sections
+
+    # 动态指标装配：单机专项 / 纯 ML 预测 / 纯分组对比时，用本次实际工具指标替代无关的全厂 944 条概览
+    if is_focused_ml and ml_outcome and ml_outcome.get("ok"):
+        alerts = ml_outcome.get("top_alerts") or []
+        if ml_outcome.get("equip_filter") and alerts:
+            top = alerts[0]
+            report["metrics"] = {
+                "items": [
+                    {"key": "risk_score", "label": "综合风险评分", "value": f"{top.get('risk_score')} 分", "kind": "text"},
+                    {"key": "latest_f_min", "label": "最近实测最低值", "value": f"{top.get('latest_f_min')} g", "kind": "text"},
+                    {"key": "pred_p50", "label": "下卡预测力值", "value": f"{top.get('pred_next_fmin_p50')} g", "kind": "text"},
+                    {"key": "pred_p15", "label": "保守下界", "value": f"{top.get('pred_next_fmin_p15')} g", "kind": "text"},
+                    {"key": "spec_low", "label": "规格下限 (LSL)", "value": f"≥ {top.get('spec_low')} g", "kind": "text"},
+                    {"key": "cusum", "label": "过程累计偏移", "value": f"{top.get('cusum_lower')}σ", "kind": "text"},
+                ]
+            }
+            if isinstance(report.get("header"), dict):
+                report["header"]["completeness"] = f"单机专项 · {top.get('sample_count', 0)} 卡历史"
+                report["header"]["completeness_class"] = "focused"
+            if isinstance(report.get("summary"), dict):
+                report["summary"]["headline"] = formal_title
+        elif alerts and not summary.get("qty"):
+            report["metrics"] = {
+                "items": [
+                    {"key": "total_machines", "label": "监控机台次", "value": ml_outcome.get("total_machines", 0), "kind": "number"},
+                    {"key": "active_high", "label": "待处理高风险", "value": ml_outcome.get("active_high_risk_count", 0), "kind": "number"},
+                    {"key": "medium_risk", "label": "过程漂移关注", "value": ml_outcome.get("medium_risk_count", 0), "kind": "number"},
+                    {"key": "top_equip", "label": "最高风险机台", "value": str(alerts[0].get("equip_id") or "—"), "kind": "text"},
+                ]
+            }
+            if isinstance(report.get("header"), dict):
+                report["header"]["completeness"] = "真实 MOM 预测与漂移扫描"
+                report["header"]["completeness_class"] = "focused"
+            if isinstance(report.get("summary"), dict):
+                report["summary"]["headline"] = formal_title
+    elif not summary.get("qty") and any(k.startswith("group_quality_metrics") for k in results_map):
+        gkey = next(k for k in results_map if k.startswith("group_quality_metrics"))
+        grows = ((results_map.get(gkey) or {}).get("data") or {}).get("groups") or []
+        if grows:
+            tot_n = sum(int(g.get("qty") or g.get("count") or 0) for g in grows)
+            report["metrics"] = {
+                "items": [
+                    {"key": "group_count", "label": "纳入对比对象", "value": len(grows), "kind": "number"},
+                    {"key": "sample_qty", "label": "纳入检验样本", "value": tot_n, "kind": "number"},
+                ]
+            }
+            if isinstance(report.get("summary"), dict):
+                report["summary"]["headline"] = formal_title
     checked = quality_check(
         executive=list((report.get("summary") or {}).get("executive") or exec_paras[:2]),
         metrics=report.get("metrics") or {},

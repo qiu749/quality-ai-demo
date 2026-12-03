@@ -249,7 +249,7 @@ export function normalizeReport(input: any, steps?: any[]) {
         { key: 'watch_risk_count', label: '待关注风险数量', value: metrics.watch_risk_count ?? allRisks.filter((r: any) => r.kind === '已发生异常' || r.kind === '潜在风险').length, kind: 'number' },
         { key: 'vs_target', label: '相对目标', value: metrics.vs_target, kind: 'pp' },
       ].filter((m) => m.value != null && m.value !== '')
-  if (Number(metrics.inspected_qty || 0) === 0) {
+  if (!items.length && Number(metrics.inspected_qty || 0) === 0) {
     metricItems = metricItems.filter((m: any) => m.key === 'inspected_qty')
   }
 
@@ -257,6 +257,8 @@ export function normalizeReport(input: any, steps?: any[]) {
     ? conclusion.executive
     : [conclusion.quality_status, [conclusion.occurred_anomalies, conclusion.potential_risks, conclusion.top_issue ? `建议优先关注：${conclusion.top_issue}。` : ''].filter(Boolean).join(' ')]
   ).filter((p: any) => p && String(p).trim()).slice(0, 2)
+  const bodyMarkdown = String(report.body_markdown || '').trim()
+  const sections = Array.isArray(report.sections) ? report.sections : []
 
   const charts = (report.charts || []).filter(chartHasData)
   const toolRuns = report.tool_runs || report.investigation || report.evidence || steps || result?.tool_calls || []
@@ -275,14 +277,17 @@ export function normalizeReport(input: any, steps?: any[]) {
   const operatorLimits = uniq(report.limitations || [])
   const technicalLimits = uniq(report.details?.limitations || []).filter((line) => !operatorLimits.includes(line))
 
+  const isFocusedMetrics = items.length > 0 && !items.some((m: any) => m.key === 'inspection_pass_rate')
   return {
     result,
     report,
     header,
     executive,
+    bodyMarkdown,
+    sections,
     metrics,
     metricItems,
-    yieldNote: metrics.yield_note || '检验合格率由拉力、推力等抽检结果计算，不等于产线生产良率。',
+    yieldNote: isFocusedMetrics ? '' : (metrics.yield_note || '检验合格率由拉力、推力等抽检结果计算，不等于产线生产良率。'),
     indicators: metrics.measurement_indicators || [],
     charts,
     risks: allRisks,

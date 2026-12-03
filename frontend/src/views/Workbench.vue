@@ -100,7 +100,7 @@ async function onRetrain() {
 function askAiToInvestigate(row: any) {
   const sigText = (row.signals || []).join('；')
   const fbTxt = row.latest_feedback ? `；近期现场核查：${row.latest_feedback.verdict_label}${row.latest_feedback.note ? `（${row.latest_feedback.note}）` : ''}` : ''
-  const prompt = `机器学习漂移与分位数预测模型标记机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）为「${row.risk_level_label}」（风险分 ${row.risk_score}）：最新最弱点 ${row.latest_f_min}，预测下卡 P50=${row.pred_next_fmin_p50} / P15=${row.pred_next_fmin_p15}（下限 ${row.spec_low}），信号：${sigText}${fbTxt}。请结合真实 MOM 抽检记录和知识库 SOP 深入核查并给出排查建议。`
+  const prompt = `请对机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）做单机专项排查：当前风险分 ${row.risk_score}（${row.risk_level_label}），最近实测最低值 ${row.latest_f_min}g，下卡预测 ${row.pred_next_fmin_p50}g / 保守下界 ${row.pred_next_fmin_p15}g（规格下限 LSL ≥ ${row.spec_low}g），预警原因：${sigText}${fbTxt}。请定点核查该机台的预测与过程漂移、对比同型号其他机台表现，并结合知识库对应工序 SOP 给出具体现场排查步骤。`
   setInvestigationContext({ prompt, riskTitle: `${row.equip_id} ${row.check_item} 漂移预警`, object: row.equip_id })
   router.push('/')
 }

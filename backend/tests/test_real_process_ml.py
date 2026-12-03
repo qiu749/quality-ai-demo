@@ -280,3 +280,32 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
     # 清理 _RUNNING_TASKS 避免残留
     with scheduler._RUN_GUARD:
         scheduler._RUNNING_TASKS.discard(t_hit["id"])
+
+
+def test_dynamic_report_markdown_parser_preserves_sections_and_tables():
+    from app.core.agent.tool_agent import _formal_fallback_title, _parse_report_markdown
+
+    sample = """报告标题：G02022474（BS250G）漂移预警专项排查报告
+
+## 异常现状与风险判定
+机台 `G02022474` 最近实测最低值 **39.02 g**，保守下界 39.83 g 仅余 4.8% 安全裕量。
+
+## 同型号机台横向对比
+| 机台 | 均值 | 离散度 |
+| --- | --- | --- |
+| G02022474 | 41.2 | 3.8 |
+| G0202A456 | 48.5 | 1.9 |
+
+## 建议措施
+- 核对 G02022474 近期瓷嘴寿命与金线批号
+- 复测同工单下一卡最低值并登记核查结论
+"""
+    parsed = _parse_report_markdown(sample)
+    assert parsed["title"] == "G02022474（BS250G）漂移预警专项排查报告"
+    assert len(parsed["sections"]) == 2
+    assert parsed["sections"][0]["heading"] == "异常现状与风险判定"
+    assert "| G02022474 | 41.2 | 3.8 |" in parsed["body_markdown"]
+    assert len(parsed["recommendations"]) == 2
+    assert "瓷嘴" in parsed["recommendations"][0]
+    assert "建议措施" not in parsed["body_markdown"]
+    assert _formal_fallback_title("led", "请排查机台 G02022474 的 BS250G 异常") == "G02022474（BS250G）专项排查报告"
