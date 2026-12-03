@@ -309,14 +309,15 @@ def _parse_report_markdown(text: str) -> dict[str, Any]:
                 rec_lines.append(item)
             continue
         if in_recs:
-            # 若建议措施后面还有新的二级标题（如局限说明），退出建议收集
-            if re.match(r"^#{1,3}\s+", s):
+            # 若建议措施后面还有新的二级标题或水平分隔线，退出建议收集
+            if re.match(r"^#{1,3}\s+", s) or re.match(r"^[-*_]{3,}$", s):
                 in_recs = False
-                body_lines.append(line)
+                if re.match(r"^#{1,3}\s+", s):
+                    body_lines.append(line)
                 continue
             cleaned = re.sub(r"^(?:[-*•·]|\d+[.、)])\s*", "", s)
             cleaned = _strip_markdown_for_plain_report(cleaned)
-            if cleaned:
+            if cleaned and re.search(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned):
                 rec_lines.append(cleaned)
         else:
             body_lines.append(line)
@@ -1186,6 +1187,8 @@ def run_tool_calling_agent(
                 "model_eval": compact_models,
                 "note": "若记录附带 latest_feedback，请在分析中结合现场核查结论说明。",
             }
+            if req_equip:
+                results_map["predict_quality_ml_focused"] = outcome
             results_map["predict_quality_ml"] = outcome
             if req_equip:
                 msg = (
@@ -1578,7 +1581,11 @@ def run_tool_calling_agent(
             }
 
         # 情况 2：调用了 MOM 质量数据工具 -> 若未查总体概况，自动补齐 get_yield_summary 保证报告指标与覆盖完整
-        ml_outcome = results_map.get("predict_quality_ml") if isinstance(results_map.get("predict_quality_ml"), dict) else None
+        ml_outcome = (
+            results_map.get("predict_quality_ml_focused")
+            if isinstance(results_map.get("predict_quality_ml_focused"), dict)
+            else (results_map.get("predict_quality_ml") if isinstance(results_map.get("predict_quality_ml"), dict) else None)
+        )
         is_focused_ml = bool(ml_outcome and (ml_outcome.get("equip_filter") or "get_yield_summary" not in results_map))
         if (
             "get_yield_summary" not in results_map
