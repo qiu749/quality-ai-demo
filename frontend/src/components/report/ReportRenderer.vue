@@ -64,19 +64,19 @@ function buildMarkdown(): string {
   ].filter(Boolean)
   if (metaParts.length) lines.push(`> ${metaParts.join(' | ')}`, '')
 
-  if (m.bodyMarkdown) {
-    lines.push(m.bodyMarkdown, '')
-  } else if (m.executive?.length) {
-    lines.push('## 核心结论', '')
-    for (const p of m.executive) lines.push(String(p), '')
-  }
-
   if (m.metricItems?.length) {
     lines.push('## 关键指标', '', '| 指标 | 数值 |', '| --- | --- |')
     for (const item of m.metricItems) {
       lines.push(`| ${item.label} | ${formatMetricVal(item)} |`)
     }
     lines.push('')
+  }
+
+  if (m.bodyMarkdown) {
+    lines.push(m.bodyMarkdown, '')
+  } else if (m.executive?.length) {
+    lines.push('## 核心结论', '')
+    for (const p of m.executive) lines.push(String(p), '')
   }
 
   if (m.risks?.length) {
@@ -239,8 +239,8 @@ function continueInvestigate(risk: any) {
       </template>
     </div>
 
-    <ExecutiveSummary :paragraphs="model.executive" :body-markdown="model.bodyMarkdown" />
     <MetricSummary :items="model.metricItems" :note="model.yieldNote" :indicators="model.indicators" />
+    <ExecutiveSummary :paragraphs="model.executive" :body-markdown="model.bodyMarkdown" />
     <ChartRenderer :charts="model.charts" />
     <RiskTable :rows="model.risks" @open="openRisk" />
     <RecommendationList :groups="model.recommendationGroups" :risks="model.risks" @investigate="continueInvestigate" />

@@ -171,15 +171,16 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户；
    - **长期记忆（`save_memory`）**：仅在用户明确要求「记住以后……」「备注一下……」或给出明确可复用的偏好/产线前提（如“平时优先看 BS250G”“WB-03 本周停机维护”）时调用 `save_memory`，写入后在回复中告知用户已记住且可在左侧「长期记忆」随时修改或删除；临时停机/检修类背景务必设置合理 `ttl_days`；**严禁**把未经核实的推测当作长期记忆写入，也**严禁**把召回的历史记忆当作当前批次 MOM 实测事实；
    - **历史风险联动（`search_historical_risks`）**：当用户询问历史风险状态、某对象是否反复出现异常，或需要对比历史已发现/已关闭风险时，调用 `search_historical_risks`。
-7. **输出风格与动态报告结构（像资深 QE 一样说干货，严禁 AI 车轱辘话）**：
-   - 所有力值、均值、标准差、百分比统一保留 **1～2 位小数**（Cpk 保留 2 位），全程使用质量工程（QE/SPC）业务语言；
-   - **严禁复述用户提问里已给出的报警条件当“结论”！** 第一节结论必须直接给出**你查完 MOM 明细、同型号横向对比、历史记录和知识库 SOP 后得出的新判断**（例如：明确定性是**单机个体退化**还是**同型号/同批次共性波动**、给出与同型号正常机台的具体差值、点出是否历史复发以及现场最优先检查项）；
-   - **严禁写空洞免责腔和算法黑话**：正文中不要出现 `P15`、`P50`、`模型单边预警`、`这不是抽检不合格驱动的报警`、`抽检合格率不能等同于过程受控`、`需人工复核确认` 等车轱辘套话（页面底部已有统一口径栏，正文只保留硬核数据对比、工程定性与具体排查动作）；
-   - 日常对话、知识问答与单点查数：直接用清晰简洁的中文回答（2～5 句即可）；
-   - 多步质量分析或专项排查报告：**严禁所有报告千篇一律以“本窗口检验 X 条、合格率 Y%”开头！** 请紧扣本次问题动态组织章节：
-     * 第一行写 `报告标题：<6~24字紧扣本次主题的正式中文标题>`（例如 `报告标题：G02022474（BS250G）漂移预警专项排查报告`、`报告标题：LED 焊线设备波动横向对比分析`）；
-     * 正文自由使用 Markdown 二级标题 `##`、要点列表与 Markdown 表格，按本次问题自然组织 2～4 个聚焦小节（如单机排查可写 `## 核心定性`、`## 同型号设备横向对比`、`## 对照 SOP 的现场排查要点`；全厂巡检可写 `## 整体质量态势`、`## 重点过程风险`；若用户要求 8D 初稿可直接按 D1～D5 组织）；
-     * 末尾以 `## 建议措施`（或 `建议措施：`）列出 2～5 条贴合本次查出对象与 SOP 的具体可执行排查动作（每条 `- ` 开头，绝不写空泛套话）。"""
+7. **输出风格与排版红线（一页纸干货原则，极致可读、拒绝废话与重复）**：
+   - **篇幅控制**：报告正文严格控制在 **300～500 字**，短句直给，每个小节最多 **3 条要点**，每条不超过 **2 句话**；绝不写长篇流水账。
+   - **首句给新定性**：严禁复述用户已给出的报警条件。第一节第一句直接给出**查证后的工程定性**（如「结论：属于单机过程退化，非同型号批量波动」），随后仅用 2～3 条最硬的对比数据支撑。
+   - **表格精简红线**：表格只列**有实测数值的关键对比行**（最多 5 行），**严禁把“工具未提供 / —”的空行堆进表格**；其余无力值数据的机台如确需提及，一句带过即可。
+   - **杜绝重复红线**：现场排查步骤**只写在末尾 `## 建议措施`（3～4 条，按优先级 P1→P3 排序）**，正文里不要再写一遍“排查步骤/排查优先级”小节，避免报告上下内容重复。
+   - **禁绝内部黑话与免责碎碎念**：正文严禁出现 `P15`、`P50`、`spec_low`、`lsl=`、`EWMA z=`、`工具未提供`、`演示场景知识`、`两者样本口径不同`、`模型单边预警`、`抽检合格率不能等同于过程受控`、`需人工复核确认`、`（说明：本轮数据为部分抽样……）` 等算法/系统碎碎念（数据口径与免责统一在页面底部展示，正文只留干货）。
+   - **结构**：
+     * 第一行：`报告标题：<6~22字紧扣主题的正式中文标题>`
+     * 正文：用 `##` 分 2～3 个紧凑小节（如单机排查：`## 核心定性`、`## 同型号实测对比`、`## 线材批次与历史记录`；全厂巡检：`## 整体态势`、`## 重点过程风险`）
+     * 末尾：`## 建议措施`（3～4 条 `- ` 开头的可执行现场动作，不夹带免责括注）。"""
 
 
 def _load_recent_history(conversation_id: str | None, *, current_user_text: str, max_turns: int = 6) -> list[dict[str, str]]:
@@ -256,6 +257,16 @@ def _strip_markdown_for_plain_report(text: str) -> str:
     clean = re.sub(r"__(.+?)__", r"\1", clean)
     clean = re.sub(r"`([^`]+)`", r"\1", clean)
     return clean.strip()
+
+
+def _clean_report_prose(text: str) -> str:
+    """清理正文中偶发的算法/字段缩写，保持质量工程中文可读性。"""
+    out = text or ""
+    out = re.sub(r"\bspec_low\b", "规格下限", out, flags=re.I)
+    out = re.sub(r"\blsl\s*=\s*", "规格下限 ", out, flags=re.I)
+    out = re.sub(r"\bEWMA\s*z\s*=\s*", "过程均值偏移 ", out, flags=re.I)
+    out = re.sub(r"（说明：本轮数据为部分抽样[^）]*）", "", out)
+    return out.strip()
 
 
 def _parse_report_markdown(text: str) -> dict[str, Any]:
@@ -1660,21 +1671,30 @@ def run_tool_calling_agent(
     body_markdown_raw = parsed_doc["body_markdown"]
     dynamic_sections = [
         {
-            "heading": _sanitize_public_text(sec["heading"]),
-            "markdown": _sanitize_public_text(sec["markdown"]),
+            "heading": _clean_report_prose(_sanitize_public_text(sec["heading"])),
+            "markdown": _clean_report_prose(_sanitize_public_text(sec["markdown"])),
         }
         for sec in (parsed_doc["sections"] or [])
         if (sec.get("markdown") or "").strip()
     ]
-    body_markdown_clean = _sanitize_public_text(body_markdown_raw) if body_markdown_raw else ""
+    body_markdown_clean = _clean_report_prose(_sanitize_public_text(body_markdown_raw)) if body_markdown_raw else ""
 
-    exec_paras = [_sanitize_public_text(p) for p in parsed_paras if _sanitize_public_text(p)]
+    exec_paras = [_clean_report_prose(_sanitize_public_text(p)) for p in parsed_paras if _sanitize_public_text(p)]
     if not exec_paras:
         exec_paras = fallback_executive(summary, coverage, state["risks"])
     if llm_recs:
-        clean_llm_recs = [_sanitize_public_text(r) for r in llm_recs if _sanitize_public_text(r)]
+        clean_llm_recs = [
+            _clean_report_prose(_sanitize_public_text(r))
+            for r in llm_recs
+            if _clean_report_prose(_sanitize_public_text(r))
+        ]
+        # 过滤模型末尾误夹带的纯免责括号行或反问句
+        clean_llm_recs = [
+            r for r in clean_llm_recs
+            if not r.startswith("（说明：") and not r.endswith("吗？") and not r.endswith("吗?")
+        ]
         if clean_llm_recs:
-            groups["methods"] = clean_llm_recs
+            groups["methods"] = clean_llm_recs[:5]
 
     state["executive"] = exec_paras[:2]
     state["diagnosis"] = _sanitize_public_text("\n\n".join(exec_paras[:2]))
@@ -1690,11 +1710,28 @@ def run_tool_calling_agent(
     formal_title = llm_title or _formal_fallback_title(norm_scenario, task)
     if isinstance(report.get("header"), dict):
         report["header"]["name"] = formal_title
+        # 修复未调 get_yield_summary 时 header 缺少数据源与上海时间格式的问题
+        if not report["header"].get("data_source"):
+            report["header"]["data_source"] = getattr(active_provider, "source_label", "") or "真实 MOM（只读）"
+            report["header"]["data_source_code"] = getattr(active_provider, "source", "") or "real"
+        st_sh = to_shanghai_iso(start_time) if start_time else ""
+        et_sh = to_shanghai_iso(end_time) if end_time else ""
+        if st_sh and et_sh:
+            report["header"]["time_range_label"] = f"{st_sh[:16].replace('T', ' ')} 至 {et_sh[:16].replace('T', ' ')}"
     # 挂载大模型动态组织的完整 Markdown 正文与结构化章节（不截断、不套死模板）
     if body_markdown_clean:
         report["body_markdown"] = body_markdown_clean
     if dynamic_sections:
         report["sections"] = dynamic_sections
+    # 若已有真实工具正文，防止 _build_report 在未调 get_yield_summary 时用“没有可纳入的检验记录”覆盖 summary.executive
+    if exec_paras and isinstance(report.get("summary"), dict):
+        cur_exec = report["summary"].get("executive") or []
+        if not cur_exec or any("没有可纳入的检验记录" in str(x) for x in cur_exec):
+            report["summary"]["executive"] = exec_paras[:2]
+            report["summary"]["narrative"] = "\n".join(exec_paras[:2])
+            if isinstance(report.get("conclusion"), dict):
+                report["conclusion"]["executive"] = exec_paras[:2]
+                report["conclusion"]["narrative"] = report["summary"]["narrative"]
 
     # 动态指标装配：单机专项 / 纯 ML 预测 / 纯分组对比时，用本次实际工具指标替代无关的全厂 944 条概览
     if is_focused_ml and ml_outcome and ml_outcome.get("ok"):
