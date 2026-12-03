@@ -148,6 +148,44 @@ function maxImp(list: any[]): number {
   return Math.max(...vals, 0.0001)
 }
 
+function factorSharePct(fi: any, list: any[]): number {
+  const top = (list || []).slice(0, 4)
+  const total = top.reduce((acc, x) => acc + Math.max(0, Number(x.importance || 0)), 0)
+  if (total <= 0) return 0
+  return Math.round((Math.max(0, Number(fi.importance || 0)) / total) * 100)
+}
+
+function cardStatusBadge(card: any): { cls: string; text: string } {
+  const auc = Number(card?.metrics?.low_margin_auc || 0)
+  const mape = Number(card?.metrics?.fmin_mape_pct || 99)
+  if (auc >= 0.85 && mape <= 15) return { cls: 'good', text: '可直接用于巡检预警' }
+  if (auc >= 0.85) return { cls: 'good', text: '适用高风险排序筛选' }
+  if (mape <= 12) return { cls: 'mid', text: '力值精准 · 预警配趋势' }
+  return { cls: 'mid', text: '建议结合趋势联判' }
+}
+
+function trendTags(row: any): Array<{ text: string; cls: string; title: string }> {
+  const tags: Array<{ text: string; cls: string; title: string }> = []
+  const cusum = Number(row.cusum_lower || 0)
+  const ewma = Number(row.ewma_z || 0)
+  const vol = Number(row.vol_ratio || 1)
+  if (cusum >= 3.5) {
+    tags.push({ text: '均值下漂', cls: 'bad', title: `累计下侧偏移 ${cusum}σ` })
+  } else if (ewma <= -2.0) {
+    tags.push({ text: '中心偏低', cls: 'warn', title: `近期均值偏移 ${ewma}σ` })
+  }
+  if (vol >= 1.5) {
+    tags.push({ text: `离散放大 ${vol.toFixed(1)}×`, cls: 'warn', title: `后半段标准差为前半段的 ${vol} 倍` })
+  }
+  if (row.days_to_limit != null) {
+    tags.push({ text: `约 ${row.days_to_limit} 天触限`, cls: 'bad', title: `按当前下滑斜率（${row.slope_per_day} g/天）估算` })
+  }
+  if (!tags.length) {
+    tags.push({ text: '趋势受控', cls: 'ok', title: `累计偏移 ${cusum}σ，波动比 ${vol}×` })
+  }
+  return tags
+}
+
 onMounted(() => {
   loadAll()
 })
@@ -157,17 +195,17 @@ onMounted(() => {
   <div class="ml-page" data-qa="ml-workbench">
     <header class="ml-head">
       <div>
-        <h1>真实 MOM 机器学习预测与机台漂移预警</h1>
+        <h1>机台过程风险预测与漂移预警</h1>
         <p>
-          分检验项独立建模（经验贝叶斯同型号基线 + Conformal 残差 HistGradientBoosting + 无监督 EWMA/CUSUM/IsolationForest 漂移监控）。所有评估指标均来自严格未来 20% 时间留出集，零数据泄漏。
+          基于真实 MOM 历史抽检记录，按检验项（WP100g / BS250G / BS5KG）预测下一卡最低力值与安全裕量，结合过程均值漂移与离散度变化，提前识别逼近规格下限（LSL）的异常机台。
         </p>
       </div>
       <div class="ml-actions">
         <button class="btn ghost" type="button" :disabled="loading" @click="loadAll">
-          {{ loading ? '刷新中…' : '刷新预警' }}
+          {{ loading ? '刷新中…' : '刷新数据' }}
         </button>
         <button v-if="canTrain" class="btn primary" type="button" :disabled="training" @click="onRetrain">
-          {{ training ? '正在拉数并训练…' : '拉取真实 MOM 重训模型' }}
+          {{ training ? '正在拉数并更新模型…' : '拉取最新 MOM 重训' }}
         </button>
       </div>
     </header>
@@ -175,82 +213,15 @@ onMounted(() => {
     <p v-if="feedback" class="ml-banner ok">{{ feedback }}</p>
     <p v-if="error" class="ml-banner err">{{ error }}</p>
 
-    <!-- 1. 三项独立模型离线评估卡片 -->
-    <section v-if="modelCards.length" class="ml-sec">
-      <div class="sec-head">
-        <h2>分检验项独立模型表现（严格未来时间留出集验证）</h2>
-        <span class="sec-meta" v-if="summary">
-          样本 {{ summary.valid_record_count }} 条 · 窗口 {{ fmtTime(summary.time_start) }} 至 {{ fmtTime(summary.time_end) }} · 训练于 {{ fmtTime(summary.trained_at) }}
-        </span>
-      </div>
-      <div class="model-grid">
-        <article v-for="card in modelCards" :key="card.check_item" class="model-card">
-          <div class="mc-top">
-            <div>
-              <h3>{{ card.label }}</h3>
-              <span class="mc-sub">总样本 {{ card.n_total }}（训练 {{ card.n_train }} / 未来留出 {{ card.n_test_future }}）</span>
-            </div>
-            <span class="mc-pill" :class="(card.metrics?.low_margin_auc || 0) >= 0.85 ? 'good' : 'mid'">
-              低裕量 AUC {{ card.metrics?.low_margin_auc ?? '—' }}
-            </span>
-          </div>
-
-          <div class="mc-kpis">
-            <div>
-              <strong>{{ card.metrics?.low_margin_accuracy_pct ?? '—' }}%</strong>
-              <span>预警准确率（查准 {{ card.metrics?.low_margin_precision_pct ?? '—' }}%）</span>
-            </div>
-            <div>
-              <strong>{{ card.metrics?.fmin_mape_pct ?? '—' }}%</strong>
-              <span>平均误差 MAPE（±15%命中 {{ card.metrics?.fmin_within_15_pct ?? '—' }}%）</span>
-            </div>
-            <div>
-              <strong>{{ ((card.metrics?.p15_coverage || 0) * 100).toFixed(1) }}%</strong>
-              <span>P15 下界守住率（目标~85%）</span>
-            </div>
-            <div>
-              <strong>{{ card.metrics?.fmin_r2 }}</strong>
-              <span>最弱点 R²（基线 {{ card.metrics?.baseline_fmin_r2 }}）</span>
-            </div>
-            <div>
-              <strong>{{ card.metrics?.fmin_mae }}</strong>
-              <span>最弱点 MAE（{{ card.metrics?.fmin_mae_gain_pct >= 0 ? '+' : '' }}{{ card.metrics?.fmin_mae_gain_pct }}%）</span>
-            </div>
-            <div>
-              <strong>{{ card.metrics?.top20_hit_rate_pct ?? '—' }}%</strong>
-              <span>Top20% 高风险抓中率</span>
-            </div>
-          </div>
-
-          <div v-if="card.feature_importances?.length" class="mc-feats">
-            <div class="mc-feat-title">未来测试集特征贡献（Permutation Importance）</div>
-            <div v-for="fi in card.feature_importances.slice(0, 4)" :key="fi.feature" class="feat-row">
-              <span class="feat-name">{{ fi.label }}</span>
-              <div class="feat-bar-bg">
-                <div class="feat-bar" :style="{ width: Math.max(6, (fi.importance / maxImp(card.feature_importances)) * 100) + '%' }"></div>
-              </div>
-              <span class="feat-val">{{ fi.importance.toFixed(3) }}</span>
-            </div>
-          </div>
-
-          <p class="mc-verdict">{{ card.verdict }}</p>
-        </article>
-      </div>
-    </section>
-
-    <section v-else-if="!loading" class="ml-empty">
-      尚未找到已训练的真实 MOM 过程预测模型，请点击右上角「拉取真实 MOM 重训模型」。
-    </section>
-
-    <!-- 2. 实时机台漂移与下批 P15 保守下界预警表 -->
+    <!-- 1. 实时机台过程风险预警榜（置顶：QE 进页面先看重点机台） -->
     <section class="ml-sec">
       <div class="sec-head">
         <div>
-          <h2>实时机台漂移与下卡预测预警榜</h2>
+          <h2>实时机台风险预警榜</h2>
           <span class="sec-meta" v-if="forecast">
-            共监控 {{ forecast.total_machines }} 台次 · 活跃高风险 <strong>{{ forecast.active_high_risk_count ?? forecast.high_risk_count }}</strong>
-            <template v-if="forecast.dismissed_recent_count">（已核查消警 {{ forecast.dismissed_recent_count }}）</template>
-            · 关注漂移 <strong>{{ forecast.medium_risk_count }}</strong>
+            当前监控 {{ forecast.total_machines }} 台次 · 待处理高风险 <strong>{{ forecast.active_high_risk_count ?? forecast.high_risk_count }}</strong>
+            <template v-if="forecast.dismissed_recent_count">（近期已核查消警 {{ forecast.dismissed_recent_count }}）</template>
+            · 过程漂移关注 <strong>{{ forecast.medium_risk_count }}</strong>
           </span>
         </div>
         <div class="ml-filters">
@@ -279,15 +250,15 @@ onMounted(() => {
         <table class="ml-table">
           <thead>
             <tr>
-              <th>风险评分</th>
-              <th>检验项</th>
-              <th>机台/工位</th>
-              <th>当前产品型号</th>
-              <th>最新最弱点</th>
-              <th>预测下卡 P50 / P15</th>
-              <th>规格下限</th>
-              <th>CUSUM / 波动比</th>
-              <th>触发信号</th>
+              <th>风险等级</th>
+              <th>检验项目</th>
+              <th>机台 / 工位</th>
+              <th>产品型号</th>
+              <th>最近实测最低值</th>
+              <th>下卡预测 / 保守下界</th>
+              <th>规格下限 (LSL)</th>
+              <th>过程趋势</th>
+              <th>预警原因</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -299,15 +270,24 @@ onMounted(() => {
               <td><code>{{ r.check_item }}</code></td>
               <td><strong>{{ r.equip_id }}</strong></td>
               <td class="mono-sm" :title="r.part_model">{{ r.part_model.length > 22 ? r.part_model.slice(0, 22) + '…' : r.part_model }}</td>
-              <td>{{ r.latest_f_min }}</td>
-              <td>
-                <span>{{ r.pred_next_fmin_p50 }}</span>
-                <span class="p15-val" :class="{ tight: r.pred_p15_margin_pct < 12 }"> / P15 {{ r.pred_next_fmin_p15 }}</span>
+              <td>{{ r.latest_f_min }} g</td>
+              <td :title="`预期值 ${r.pred_next_fmin_p50}g；保守下界 ${r.pred_next_fmin_p15}g（安全裕量 ${r.pred_p15_margin_pct}%）`">
+                <span>{{ r.pred_next_fmin_p50 }} g</span>
+                <div class="p15-val" :class="{ tight: r.pred_p15_margin_pct < 12 }">
+                  下界 {{ r.pred_next_fmin_p15 }} g
+                </div>
               </td>
-              <td>{{ r.spec_low }}</td>
+              <td>≥ {{ r.spec_low }} g</td>
               <td>
-                <span>{{ r.cusum_lower }}σ</span>
-                <span class="muted-sm"> / {{ r.vol_ratio }}×</span>
+                <div class="trend-list">
+                  <span
+                    v-for="t in trendTags(r)"
+                    :key="t.text"
+                    class="tr-tag"
+                    :class="t.cls"
+                    :title="t.title"
+                  >{{ t.text }}</span>
+                </div>
               </td>
               <td class="sig-cell">
                 <div>{{ (r.signals || []).slice(0, 2).join('；') }}</div>
@@ -334,8 +314,74 @@ onMounted(() => {
         </table>
       </div>
       <p class="ml-disclaimer">
-        口径说明：所有预测基于真实 MOM 历史抽检记录、封装尺寸/线径物理规格与机台/工单严格因果滚动特征；现场暂无焊线/固晶机台实时参数数采，输出用于提前识别过程退化与裕量收紧风险，不替代现场工艺设定与人工复检。
+        口径说明：当前预测基于真实 MOM 抽检记录、料号封装/线径规格及机台近期过程趋势计算；现场尚未接入机台实时工艺参数数采，输出结果用于辅助提前识别过程退化与安全裕量收紧风险，不替代现场工艺调机与复检判定。
       </p>
+    </section>
+
+    <!-- 2. 分检验项预测模型验证评估（未来时间留出样本检验） -->
+    <section v-if="modelCards.length" class="ml-sec">
+      <div class="sec-head">
+        <h2>预测模型可靠度验证（历史回测 · 未来样本盲测）</h2>
+        <span class="sec-meta" v-if="summary">
+          有效抽检 {{ summary.valid_record_count }} 卡 · 数据周期 {{ fmtTime(summary.time_start) }} 至 {{ fmtTime(summary.time_end) }} · 更新于 {{ fmtTime(summary.trained_at) }}
+        </span>
+      </div>
+      <div class="model-grid">
+        <article v-for="card in modelCards" :key="card.check_item" class="model-card">
+          <div class="mc-top">
+            <div>
+              <h3>{{ card.label }}</h3>
+              <span class="mc-sub">回测样本 {{ card.n_total }} 卡（历史训练 {{ card.n_train }} / 未来盲测 {{ card.n_test_future }}）</span>
+            </div>
+            <span class="mc-pill" :class="cardStatusBadge(card).cls">
+              {{ cardStatusBadge(card).text }}
+            </span>
+          </div>
+
+          <div class="mc-kpis">
+            <div>
+              <strong>{{ card.metrics?.low_margin_accuracy_pct ?? '—' }}%</strong>
+              <span>低裕量预警准确率（命中精确 {{ card.metrics?.low_margin_precision_pct ?? '—' }}%）</span>
+            </div>
+            <div>
+              <strong>±{{ card.metrics?.fmin_mape_pct ?? '—' }}%</strong>
+              <span>下卡力值预测误差（{{ card.metrics?.fmin_within_15_pct ?? '—' }}% 在 ±15% 内）</span>
+            </div>
+            <div>
+              <strong>{{ ((card.metrics?.p15_coverage || 0) * 100).toFixed(1) }}%</strong>
+              <span>保守下界兜底率（实测不破下界，目标 ~85%）</span>
+            </div>
+          </div>
+
+          <div v-if="card.feature_importances?.length" class="mc-feats">
+            <div class="mc-feat-title">主要影响因素权重</div>
+            <div v-for="fi in card.feature_importances.slice(0, 4)" :key="fi.feature" class="feat-row">
+              <span class="feat-name">{{ fi.label }}</span>
+              <div class="feat-bar-bg">
+                <div class="feat-bar" :style="{ width: Math.max(8, (fi.importance / maxImp(card.feature_importances)) * 100) + '%' }"></div>
+              </div>
+              <span class="feat-val">{{ factorSharePct(fi, card.feature_importances) }}%</span>
+            </div>
+          </div>
+
+          <p class="mc-verdict">{{ card.verdict }}</p>
+
+          <details class="mc-tech">
+            <summary>查看算法技术指标（AUC / R² / MAE）</summary>
+            <div class="tech-grid">
+              <span>排序区分度 AUC：<b>{{ card.metrics?.low_margin_auc ?? '—' }}</b></span>
+              <span>Top20% 风险捕获率：<b>{{ card.metrics?.top20_hit_rate_pct ?? '—' }}%</b></span>
+              <span>最弱点拟合 R²：<b>{{ card.metrics?.fmin_r2 }}</b>（基线 {{ card.metrics?.baseline_fmin_r2 }}）</span>
+              <span>最弱点 MAE：<b>{{ card.metrics?.fmin_mae }}</b>（增益 {{ card.metrics?.fmin_mae_gain_pct >= 0 ? '+' : '' }}{{ card.metrics?.fmin_mae_gain_pct }}%）</span>
+              <span>低裕量召回率：<b>{{ card.metrics?.low_margin_recall_pct ?? '—' }}%</b></span>
+            </div>
+          </details>
+        </article>
+      </div>
+    </section>
+
+    <section v-else-if="!loading" class="ml-empty">
+      尚未训练过程预测模型，请点击右上角「拉取最新 MOM 重训」。
     </section>
 
     <!-- 3. 现场核查回流弹窗（真异常 / 误报 / 已处置 -> 同步团队长期记忆） -->
@@ -490,6 +536,16 @@ onMounted(() => {
 .fb-field textarea { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; resize: vertical; font-family: inherit; box-sizing: border-box; }
 .fb-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--muted); line-height: 1.5; cursor: pointer; }
 .fb-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--line); }
+.trend-list { display: flex; flex-wrap: wrap; gap: 4px; max-width: 150px; }
+.tr-tag { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.tr-tag.bad { background: #fdecec; color: #c0392b; }
+.tr-tag.warn { background: #fef5e7; color: #b9770e; }
+.tr-tag.ok { background: #e8f5ee; color: #1b7f4d; }
+.mc-tech { border-top: 1px dashed var(--line); padding-top: 8px; font-size: 12px; color: var(--muted); }
+.mc-tech summary { cursor: pointer; user-select: none; font-weight: 500; }
+.mc-tech summary:hover { color: var(--ink); }
+.tech-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 8px; font-size: 11.5px; line-height: 1.5; }
+.tech-grid b { color: var(--ink); font-weight: 600; }
 .empty-td { text-align: center; padding: 28px; color: var(--muted); }
 .ml-empty { background: #fff; border: 1px dashed var(--line); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); margin-bottom: 20px; }
 .ml-disclaimer { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }

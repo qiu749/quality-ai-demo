@@ -436,12 +436,14 @@ def _train_single_item(sub: pd.DataFrame, check_item: str) -> tuple[dict[str, An
 
     force_gain = round((base_force_mae - force_mae) / max(base_force_mae, 1e-6) * 100.0, 1)
     fmin_gain = round((base_fmin_mae - fmin_mae) / max(base_fmin_mae, 1e-6) * 100.0, 1)
-    if (low_margin_auc or 0.0) >= 0.85 and low_margin_acc_pct >= 85.0:
-        verdict = f"可直接用于辅助巡检预警（低裕量准确率 {low_margin_acc_pct}%，Top20% 抓中率 {top20_hit_pct}%，误差 {fmin_mape_pct}%）"
-    elif fmin_r2 >= 0.45 and low_margin_acc_pct >= 80.0:
-        verdict = f"预警准确率较高（{low_margin_acc_pct}%，查准率 {low_margin_prec_pct}%），适合与无监督机台漂移联合使用"
+    if (low_margin_auc or 0.0) >= 0.85 and fmin_mape_pct <= 15.0:
+        verdict = f"综合表现优秀，可直接用于日常巡检预警（低裕量识别准确率 {low_margin_acc_pct}%，预测误差 ±{fmin_mape_pct}%）"
+    elif (low_margin_auc or 0.0) >= 0.85:
+        verdict = f"高风险排序识别准确（准确率 {low_margin_acc_pct}%，保守下界兜底 {round(p15_coverage * 100, 1)}%），适合做风险筛选排序"
+    elif fmin_mape_pct <= 12.0:
+        verdict = f"下卡力值估算精准（误差 ±{fmin_mape_pct}%，{fmin_within_15_pct}% 样本在 ±15% 内），贴线预警建议结合过程趋势联判"
     else:
-        verdict = f"力值本身误差 {fmin_mape_pct}%，但贴线细微波动偏随机（预警准确率 {low_margin_acc_pct}%），主靠 CUSUM 漂移抓退化机台"
+        verdict = f"预测误差 ±{fmin_mape_pct}%，当前建议以过程均值漂移与离散度监控为主"
 
     report = {
         "check_item": check_item,
@@ -630,13 +632,13 @@ def _ewma_cusum_drift(z_vals: np.ndarray, ts_days: np.ndarray, fmin_vals: np.nda
 
     signals: list[str] = []
     if c_minus >= 3.5:
-        signals.append(f"下侧 CUSUM 漂移告警 ({c_minus:.1f}σ)")
+        signals.append(f"过程均值持续下漂（累计偏移 {c_minus:.1f}σ）")
     elif ewma_z <= -2.0:
-        signals.append(f"EWMA 均值偏低 ({ewma_z:.1f}σ)")
+        signals.append(f"近期过程中心偏低（{ewma_z:.1f}σ）")
     if vol_ratio >= 1.6 and n >= 8:
-        signals.append(f"近期波动放大 {vol_ratio:.1f}×")
+        signals.append(f"近期离散度放大 {vol_ratio:.1f} 倍")
     if days_to_limit is not None:
-        signals.append(f"按当前下滑斜率约 {days_to_limit} 天逼近规格下限")
+        signals.append(f"按当前下滑斜率约 {days_to_limit} 天触及规格下限")
 
     return {
         "ewma_z": round(ewma_z, 2),
@@ -801,11 +803,11 @@ def run_live_ml_forecast(
             recent_iso = float(grp["iso_anomaly"].tail(3).mean())
             signals = list(drift["drift_signals"])
             if pred_fmin_p15 <= spec_low:
-                signals.insert(0, f"P15 保守下界({pred_fmin_p15})已触及规格下限({spec_low})")
+                signals.insert(0, f"下卡保守下界({pred_fmin_p15}g)已触及规格下限({spec_low}g)")
             elif pred_p15_margin_pct < 15.0:
-                signals.insert(0, f"P15 保守下界裕量偏紧({pred_p15_margin_pct}%)")
+                signals.insert(0, f"下卡安全裕量仅余 {pred_p15_margin_pct}%（逼近 LSL）")
             if recent_iso >= 0.65:
-                signals.append(f"孤立森林多维异常偏高({recent_iso:.2f})")
+                signals.append("综合过程特征偏离历史常规分布")
 
             # 综合风险分 (0-100)：融合 P15 裕量紧迫度 + CUSUM 漂移 + 方差放大 + IsolationForest
             margin_risk = max(0.0, min(45.0, (25.0 - pred_p15_margin_pct) * 1.6))
