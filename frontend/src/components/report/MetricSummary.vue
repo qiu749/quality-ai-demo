@@ -11,10 +11,14 @@ function display(item: any) {
   return item.value
 }
 function tone(item: any) {
-  if (item.key === 'fail_qty' && Number(item.value) > 0) return 'is-danger'
-  if (item.key === 'high_risk_count' && Number(item.value) > 0) return 'is-danger'
-  if (item.key === 'watch_risk_count' && Number(item.value) > 0) return 'is-warn'
-  if (item.kind === 'pp' && Number(item.value) < 0) return 'is-danger'
+  const num = parseFloat(String(item.value ?? '').replace(/[^0-9.-]/g, ''))
+  if (item.key === 'fail_qty' && num > 0) return 'is-danger'
+  if (item.key === 'high_risk_count' && num > 0) return 'is-danger'
+  if (item.key === 'risk_score' && num >= 55) return 'is-danger'
+  if (item.key === 'risk_score' && num >= 30) return 'is-warn'
+  if (item.key === 'cusum' && num >= 3.5) return 'is-danger'
+  if (item.key === 'watch_risk_count' && num > 0) return 'is-warn'
+  if (item.kind === 'pp' && num < 0) return 'is-danger'
   return ''
 }
 </script>
@@ -23,8 +27,8 @@ function tone(item: any) {
     <h3 class="rpt-h">关键指标</h3>
     <div class="rpt-metrics">
       <div v-for="item in items" :key="item.key" class="rpt-metric" :class="tone(item)">
-        <div class="n">{{ display(item) }}</div>
         <div class="l">{{ item.label }}</div>
+        <div class="n">{{ display(item) }}</div>
         <div v-if="item.hint" class="h">{{ item.hint }}</div>
       </div>
     </div>

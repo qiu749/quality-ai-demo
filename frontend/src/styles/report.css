@@ -1,41 +1,51 @@
 /* Shared analysis report document layout */
 .report-doc {
-  max-width: 1200px;
+  max-width: 1120px;
   margin: 0 auto;
-  padding: 8px 0 32px;
+  padding: 24px 28px 32px;
   color: var(--ink);
-  background: transparent;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
 }
 .report-page {
   background: var(--content);
   min-height: 100%;
 }
-.report-page .report-doc { padding: 8px 4px 48px; }
-.rpt-header { padding: 0 0 16px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
-.rpt-title { margin: 0 0 8px; font-size: var(--title-size); font-weight: 650; letter-spacing: -0.02em; line-height: 1.3; color: var(--ink); }
-.rpt-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0; color: var(--muted); font-size: var(--sub-size); line-height: 1.5; }
+.report-page .report-doc { padding: 24px 28px 40px; }
+.rpt-header { padding: 0; border-bottom: none; margin-bottom: 0; flex: 1; min-width: 260px; }
+.rpt-title { margin: 0 0 8px; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.35; color: var(--ink); }
+.rpt-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 .rpt-meta span + span::before { content: ""; }
 .rpt-section { margin: 0 0 24px; padding: 0; }
-.rpt-h { margin: 0 0 12px; font-size: var(--section-size); font-weight: 650; color: var(--ink); }
+.rpt-h { margin: 0 0 12px; font-size: 15px; font-weight: 700; color: var(--ink); }
 .rpt-sub { margin: 16px 0 8px; font-size: 14px; font-weight: 650; color: var(--ink); }
-.rpt-body { margin: 0 0 8px; font-size: 15px; line-height: 1.7; color: var(--ink); max-width: 72em; }
+.rpt-body { margin: 0 0 8px; font-size: 14px; line-height: 1.75; color: var(--ink); max-width: 72em; }
 .rpt-body:last-child { margin-bottom: 0; }
 .rpt-note { margin: 8px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
 .rpt-chip { display: inline-block; margin-right: 12px; }
 .rpt-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-  padding: 12px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  border: none;
+  padding: 0;
 }
-.rpt-metric { min-width: 120px; padding: 0 20px 0 0; }
-.rpt-metric .n { font-size: 22px; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--ink); }
-.rpt-metric .l { margin-top: 4px; font-size: 12px; color: var(--muted); }
-.rpt-metric .h { margin-top: 2px; font-size: 12px; color: var(--faint); }
-.rpt-metric.is-danger .n { color: var(--danger); }
-.rpt-metric.is-warn .n { color: var(--warn); }
+.rpt-metric {
+  min-width: 0;
+  padding: 12px 14px;
+  background: #f8fafc;
+  border: 1px solid #e6ebf2;
+  border-radius: 10px;
+}
+.rpt-metric .l { margin-top: 0; margin-bottom: 5px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.rpt-metric .n { font-size: 20px; font-weight: 700; line-height: 1.25; font-variant-numeric: tabular-nums; color: var(--ink); }
+.rpt-metric .h { margin-top: 3px; font-size: 11.5px; color: var(--faint); }
+.rpt-metric.is-danger { background: #fdf5f5; border-color: #f3d2d2; }
+.rpt-metric.is-danger .n { color: var(--danger, #c0392b); }
+.rpt-metric.is-warn { background: #fefaf2; border-color: #f3e2bf; }
+.rpt-metric.is-warn .n { color: var(--warn, #b9770e); }
 .rpt-charts { display: grid; grid-template-columns: 1fr; gap: 16px 24px; }
 .rpt-charts.multi { grid-template-columns: 1fr 1fr; }
 .rpt-chart { min-width: 0; }
@@ -133,9 +143,13 @@
 /* Report action toolbar & skill/memory attribution */
 .rpt-head-row {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 16px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 18px;
 }
 .rpt-head-row .rpt-header {
   margin-bottom: 0;
@@ -145,6 +159,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 .rpt-act-btn {
   border: 1px solid var(--line);

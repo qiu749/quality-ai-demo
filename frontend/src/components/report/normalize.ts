@@ -226,11 +226,16 @@ export function normalizeReport(input: any, steps?: any[]) {
     }
   })
   allRisks.sort((a: any, b: any) => severityRank(a.level) - severityRank(b.level))
-  const candidateName = (report.header && report.header.name) || result?.task || ''
-  const nameIsRisk = allRisks.some((r: any) => r.title === candidateName) || candidateName === conclusion.headline || candidateName === conclusion.top_issue
+  const rawHeaderName = String(report.header?.name || '').trim()
+  const fallbackTaskName = String(result?.task || '').trim()
+  const safeTaskTitle = fallbackTaskName && fallbackTaskName.length <= 36 ? fallbackTaskName : ''
+  const nameIsRisk = !!rawHeaderName && allRisks.some((r: any) => r.title === rawHeaderName)
+  const resolvedName = (!nameIsRisk && rawHeaderName && rawHeaderName.length <= 48)
+    ? rawHeaderName
+    : (safeTaskTitle || '质量分析报告')
   const timeRange = (report.header && report.header.time_range_label) || coverage?.window_label || [coverage?.details?.window_start_shanghai || coverage?.window_start_shanghai || result?.start_time_shanghai, coverage?.details?.window_end_shanghai || coverage?.window_end_shanghai || result?.end_time_shanghai].filter(Boolean).join(' — ')
   const header = {
-    name: (!nameIsRisk && candidateName) ? candidateName : (result?.task || '质量分析报告'),
+    name: resolvedName,
     scene: (report.header && report.header.scene) || ({ led: 'LED 封装', smt: 'SMT 演示' } as any)[String(result?.scenario || '')] || result?.scenario || '',
     time_range_label: timeRange,
     data_source: (report.header && report.header.data_source) || result?.source_label || '',

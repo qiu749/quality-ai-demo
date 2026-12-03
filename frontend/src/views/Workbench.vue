@@ -98,9 +98,9 @@ async function onRetrain() {
 }
 
 function askAiToInvestigate(row: any) {
-  const sigText = (row.signals || []).join('；')
-  const fbTxt = row.latest_feedback ? `；近期现场核查：${row.latest_feedback.verdict_label}${row.latest_feedback.note ? `（${row.latest_feedback.note}）` : ''}` : ''
-  const prompt = `请对机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）做单机专项排查（当前触发${row.risk_level_label}：最近实测最低 ${row.latest_f_min}g，下卡保守下界 ${row.pred_next_fmin_p15}g，LSL ≥ ${row.spec_low}g，${sigText}${fbTxt}）。不要复述上述预警条件，请直接查证并回答：① 这是单机个体退化还是同型号多机台共性波动（给出同型号各机台实测对比表）？② 关联线材/批次或历史记录有无集中异常？③ 结合知识库 SOP 给出按优先级排序的现场排查步骤。`
+  const sigText = (row.signals || []).slice(0, 2).join('、')
+  const fbTxt = row.latest_feedback ? `（近期核查：${row.latest_feedback.verdict_label}）` : ''
+  const prompt = `专项排查机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）${fbTxt}：核查${sigText || '逼近规格下限与过程漂移'}属于单机个体退化还是同型号共性波动，对比同型号机台并结合 SOP 给出排查步骤。`
   setInvestigationContext({ prompt, riskTitle: `${row.equip_id} ${row.check_item} 漂移预警`, object: row.equip_id })
   router.push('/')
 }
@@ -210,7 +210,7 @@ onMounted(() => {
       </div>
     </header>
 
-    <p v-if="feedback" class="ml-banner ok">{{ feedback }}</p>
+    <p v-if="feedback" class="ml-banner ok" :class="{ 'is-pulsing': training }">{{ feedback }}</p>
     <p v-if="error" class="ml-banner err">{{ error }}</p>
 
     <!-- 1. 实时机台过程风险预警榜（置顶：QE 进页面先看重点机台） -->
@@ -223,6 +223,7 @@ onMounted(() => {
             <template v-if="forecast.dismissed_recent_count">（近期已核查消警 {{ forecast.dismissed_recent_count }}）</template>
             · 过程漂移关注 <strong>{{ forecast.medium_risk_count }}</strong>
           </span>
+          <span v-else-if="loading" class="sk-inline" aria-hidden="true"></span>
         </div>
         <div class="ml-filters">
           <input
@@ -246,87 +247,146 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="ml-table-wrap">
-        <table class="ml-table">
-          <thead>
-            <tr>
-              <th>风险等级</th>
-              <th>检验项目</th>
-              <th>机台 / 工位</th>
-              <th>产品型号</th>
-              <th>最近实测最低值</th>
-              <th>下卡预测 / 保守下界</th>
-              <th>规格下限 (LSL)</th>
-              <th>过程趋势</th>
-              <th>预警原因</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in filteredAlerts" :key="r.check_item + ':' + r.equip_id">
-              <td>
-                <span class="rk-badge" :class="r.risk_level">{{ r.risk_level_label }} · {{ r.risk_score }}</span>
-              </td>
-              <td><code>{{ r.check_item }}</code></td>
-              <td><strong>{{ r.equip_id }}</strong></td>
-              <td class="mono-sm" :title="r.part_model">{{ r.part_model.length > 22 ? r.part_model.slice(0, 22) + '…' : r.part_model }}</td>
-              <td>{{ r.latest_f_min }} g</td>
-              <td :title="`预期值 ${r.pred_next_fmin_p50}g；保守下界 ${r.pred_next_fmin_p15}g（安全裕量 ${r.pred_p15_margin_pct}%）`">
-                <span>{{ r.pred_next_fmin_p50 }} g</span>
-                <div class="p15-val" :class="{ tight: r.pred_p15_margin_pct < 12 }">
-                  下界 {{ r.pred_next_fmin_p15 }} g
-                </div>
-              </td>
-              <td>≥ {{ r.spec_low }} g</td>
-              <td>
-                <div class="trend-list">
+      <Transition name="ml-fade" mode="out-in">
+        <!-- 首次加载骨架图 -->
+        <div v-if="loading && !forecast" key="tbl-skeleton" class="ml-table-wrap sk-wrap" aria-label="正在加载预警榜">
+          <div class="sk-progress-bar"></div>
+          <div class="sk-table">
+            <div class="sk-thead">
+              <span v-for="w in [92, 62, 86, 130, 74, 96, 68, 92, 160, 64]" :key="w" class="sk-bar sk-th" :style="{ width: w + 'px' }"></span>
+            </div>
+            <div v-for="rowIdx in 6" :key="rowIdx" class="sk-tr">
+              <span class="sk-bar sk-pill" style="width: 96px"></span>
+              <span class="sk-bar" style="width: 58px"></span>
+              <span class="sk-bar" style="width: 84px"></span>
+              <span class="sk-bar" style="width: 136px"></span>
+              <span class="sk-bar" style="width: 56px"></span>
+              <span class="sk-bar" style="width: 88px"></span>
+              <span class="sk-bar" style="width: 54px"></span>
+              <span class="sk-bar sk-pill" style="width: 78px"></span>
+              <span class="sk-bar" style="width: 170px"></span>
+              <span class="sk-bar" style="width: 56px"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 真实数据表（刷新时平滑淡入 + 顶部细进度条） -->
+        <div v-else key="tbl-real" class="ml-table-wrap" :class="{ 'is-refreshing': loading || training }">
+          <div v-if="loading || training" class="sk-progress-bar"></div>
+          <table class="ml-table">
+            <thead>
+              <tr>
+                <th>风险等级</th>
+                <th>检验项目</th>
+                <th>机台 / 工位</th>
+                <th>产品型号</th>
+                <th>最近实测最低值</th>
+                <th>下卡预测 / 保守下界</th>
+                <th>规格下限 (LSL)</th>
+                <th>过程趋势</th>
+                <th>预警原因</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in filteredAlerts" :key="r.check_item + ':' + r.equip_id">
+                <td>
+                  <span class="rk-badge" :class="r.risk_level">{{ r.risk_level_label }} · {{ r.risk_score }}</span>
+                </td>
+                <td><code>{{ r.check_item }}</code></td>
+                <td><strong>{{ r.equip_id }}</strong></td>
+                <td class="mono-sm" :title="r.part_model">{{ r.part_model.length > 22 ? r.part_model.slice(0, 22) + '…' : r.part_model }}</td>
+                <td>{{ r.latest_f_min }} g</td>
+                <td :title="`预期值 ${r.pred_next_fmin_p50}g；保守下界 ${r.pred_next_fmin_p15}g（安全裕量 ${r.pred_p15_margin_pct}%）`">
+                  <span>{{ r.pred_next_fmin_p50 }} g</span>
+                  <div class="p15-val" :class="{ tight: r.pred_p15_margin_pct < 12 }">
+                    下界 {{ r.pred_next_fmin_p15 }} g
+                  </div>
+                </td>
+                <td>≥ {{ r.spec_low }} g</td>
+                <td>
+                  <div class="trend-list">
+                    <span
+                      v-for="t in trendTags(r)"
+                      :key="t.text"
+                      class="tr-tag"
+                      :class="t.cls"
+                      :title="t.title"
+                    >{{ t.text }}</span>
+                  </div>
+                </td>
+                <td class="sig-cell">
+                  <div>{{ (r.signals || []).slice(0, 2).join('；') }}</div>
                   <span
-                    v-for="t in trendTags(r)"
-                    :key="t.text"
-                    class="tr-tag"
-                    :class="t.cls"
-                    :title="t.title"
-                  >{{ t.text }}</span>
-                </div>
-              </td>
-              <td class="sig-cell">
-                <div>{{ (r.signals || []).slice(0, 2).join('；') }}</div>
-                <span
-                  v-if="r.latest_feedback"
-                  class="fb-chip"
-                  :class="r.latest_feedback.verdict"
-                  :title="r.latest_feedback.note || r.latest_feedback.verdict_label"
-                >
-                  {{ r.latest_feedback.verdict_label }}<template v-if="r.latest_feedback.note"> · {{ r.latest_feedback.note.slice(0, 18) }}</template>
-                </span>
-              </td>
-              <td>
-                <div class="row-ops">
-                  <button type="button" class="ai-link" @click="askAiToInvestigate(r)">AI 排查</button>
-                  <button type="button" class="fb-link" @click="openFeedback(r)">现场核查</button>
-                </div>
-              </td>
-            </tr>
-            <tr v-if="!filteredAlerts.length">
-              <td colspan="10" class="empty-td">当前筛选条件下暂无预警机台</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+                    v-if="r.latest_feedback"
+                    class="fb-chip"
+                    :class="r.latest_feedback.verdict"
+                    :title="r.latest_feedback.note || r.latest_feedback.verdict_label"
+                  >
+                    {{ r.latest_feedback.verdict_label }}<template v-if="r.latest_feedback.note"> · {{ r.latest_feedback.note.slice(0, 18) }}</template>
+                  </span>
+                </td>
+                <td>
+                  <div class="row-ops">
+                    <button type="button" class="ai-link" @click="askAiToInvestigate(r)">AI 排查</button>
+                    <button type="button" class="fb-link" @click="openFeedback(r)">现场核查</button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!filteredAlerts.length">
+                <td colspan="10" class="empty-td">当前筛选条件下暂无预警机台</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </Transition>
       <p class="ml-disclaimer">
         口径说明：当前预测基于真实 MOM 抽检记录、料号封装/线径规格及机台近期过程趋势计算；现场尚未接入机台实时工艺参数数采，输出结果用于辅助提前识别过程退化与安全裕量收紧风险，不替代现场工艺调机与复检判定。
       </p>
     </section>
 
     <!-- 2. 分检验项预测模型验证评估（未来时间留出样本检验） -->
-    <section v-if="modelCards.length" class="ml-sec">
-      <div class="sec-head">
-        <h2>预测模型可靠度验证（历史回测 · 未来样本盲测）</h2>
-        <span class="sec-meta" v-if="summary">
-          有效抽检 {{ summary.valid_record_count }} 卡 · 数据周期 {{ fmtTime(summary.time_start) }} 至 {{ fmtTime(summary.time_end) }} · 更新于 {{ fmtTime(summary.trained_at) }}
-        </span>
-      </div>
-      <div class="model-grid">
+    <Transition name="ml-fade" mode="out-in">
+      <section v-if="loading && !modelCards.length" key="cards-skeleton" class="ml-sec" aria-label="正在加载模型验证卡片">
+        <div class="sec-head">
+          <h2>预测模型可靠度验证（历史回测 · 未来样本盲测）</h2>
+          <span class="sk-inline" style="width: 240px"></span>
+        </div>
+        <div class="model-grid">
+          <article v-for="idx in 3" :key="idx" class="model-card sk-card">
+            <div class="mc-top">
+              <div style="flex: 1">
+                <span class="sk-bar" style="width: 140px; height: 16px"></span>
+                <span class="sk-bar" style="width: 190px; height: 11px; margin-top: 8px"></span>
+              </div>
+              <span class="sk-bar sk-pill" style="width: 110px; height: 22px"></span>
+            </div>
+            <div class="mc-kpis">
+              <div v-for="k in 3" :key="k">
+                <span class="sk-bar" style="width: 64px; height: 20px"></span>
+                <span class="sk-bar" style="width: 90%; height: 10px; margin-top: 8px"></span>
+              </div>
+            </div>
+            <div class="mc-feats">
+              <span class="sk-bar" style="width: 110px; height: 11px; margin-bottom: 10px"></span>
+              <div v-for="b in 4" :key="b" class="sk-feat-row">
+                <span class="sk-bar" style="width: 92px; height: 11px"></span>
+                <span class="sk-bar" :style="{ width: (85 - b * 14) + '%', height: '7px' }"></span>
+              </div>
+            </div>
+            <span class="sk-bar" style="width: 100%; height: 34px; border-radius: 8px"></span>
+          </article>
+        </div>
+      </section>
+
+      <section v-else-if="modelCards.length" key="cards-real" class="ml-sec">
+        <div class="sec-head">
+          <h2>预测模型可靠度验证（历史回测 · 未来样本盲测）</h2>
+          <span class="sec-meta" v-if="summary">
+            有效抽检 {{ summary.valid_record_count }} 卡 · 数据周期 {{ fmtTime(summary.time_start) }} 至 {{ fmtTime(summary.time_end) }} · 更新于 {{ fmtTime(summary.trained_at) }}
+          </span>
+        </div>
+        <div class="model-grid">
         <article v-for="card in modelCards" :key="card.check_item" class="model-card">
           <div class="mc-top">
             <div>
@@ -380,9 +440,10 @@ onMounted(() => {
       </div>
     </section>
 
-    <section v-else-if="!loading" class="ml-empty">
+    <section v-else-if="!loading" key="cards-empty" class="ml-empty">
       尚未训练过程预测模型，请点击右上角「拉取最新 MOM 重训」。
     </section>
+    </Transition>
 
     <!-- 3. 现场核查回流弹窗（真异常 / 误报 / 已处置 -> 同步团队长期记忆） -->
     <div v-if="fbModalRow" class="fb-mask" @click.self="!fbSaving && (fbModalRow = null)">
@@ -549,4 +610,77 @@ onMounted(() => {
 .empty-td { text-align: center; padding: 28px; color: var(--muted); }
 .ml-empty { background: #fff; border: 1px dashed var(--line); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); margin-bottom: 20px; }
 .ml-disclaimer { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+/* 骨架屏与平滑过渡动画 */
+.ml-table-wrap { position: relative; transition: opacity 0.2s ease; }
+.ml-table-wrap.is-refreshing { opacity: 0.68; pointer-events: none; }
+.sk-wrap { overflow: hidden; }
+.sk-progress-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: #e6eef7;
+  overflow: hidden;
+  z-index: 2;
+}
+.sk-progress-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  background: linear-gradient(90deg, transparent, var(--brand, #163a5f), transparent);
+  animation: ml-slide 1.2s ease-in-out infinite;
+}
+.sk-table { padding: 10px 14px 14px; display: flex; flex-direction: column; gap: 12px; }
+.sk-thead, .sk-tr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+.sk-thead { border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.sk-tr { border-bottom: 1px solid #f1f4f8; padding: 9px 0; }
+.sk-tr:last-child { border-bottom: none; }
+.sk-bar {
+  display: block;
+  height: 13px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #eef2f7 25%, #f7f9fc 50%, #eef2f7 75%);
+  background-size: 200% 100%;
+  animation: ml-shimmer 1.4s ease-in-out infinite;
+}
+.sk-th { height: 11px; opacity: 0.7; }
+.sk-pill { border-radius: 999px; height: 22px; }
+.sk-inline {
+  display: inline-block;
+  width: 200px;
+  height: 12px;
+  border-radius: 6px;
+  vertical-align: middle;
+  background: linear-gradient(90deg, #eef2f7 25%, #f7f9fc 50%, #eef2f7 75%);
+  background-size: 200% 100%;
+  animation: ml-shimmer 1.4s ease-in-out infinite;
+}
+.sk-feat-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.ml-banner.is-pulsing { animation: ml-pulse 1.6s ease-in-out infinite; }
+.ml-fade-enter-active, .ml-fade-leave-active {
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+.ml-fade-enter-from { opacity: 0; transform: translateY(5px); }
+.ml-fade-leave-to { opacity: 0; transform: translateY(-3px); }
+@keyframes ml-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes ml-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+@keyframes ml-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
 </style>
