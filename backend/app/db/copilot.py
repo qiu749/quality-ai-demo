@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     interval_hours INTEGER,
     timezone TEXT,
     notify_policy TEXT,
-    webhook_url TEXT
+    webhook_url TEXT,
+    ml_radar_trigger INTEGER NOT NULL DEFAULT 0,
+    ml_min_risk_score REAL NOT NULL DEFAULT 55.0
 );
 CREATE INDEX IF NOT EXISTS idx_sched_enabled ON scheduled_tasks(enabled, updated_at DESC);
 
@@ -175,6 +177,22 @@ CREATE TABLE IF NOT EXISTS agent_traces (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_trace_created ON agent_traces(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ml_feedback (
+    id TEXT PRIMARY KEY,
+    equip_id TEXT NOT NULL,
+    check_item TEXT NOT NULL,
+    part_model TEXT,
+    verdict TEXT NOT NULL,
+    note TEXT,
+    risk_score REAL,
+    pred_fmin_p15 REAL,
+    spec_low REAL,
+    memory_id TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ml_fb_equip ON ml_feedback(equip_id, check_item, created_at DESC);
 """
 
 
@@ -190,6 +208,8 @@ _TASK_MIGRATIONS = [
     ("notify_policy", "TEXT"),
     ("webhook_url", "TEXT"),
     ("created_by", "TEXT"),
+    ("ml_radar_trigger", "INTEGER NOT NULL DEFAULT 0"),
+    ("ml_min_risk_score", "REAL NOT NULL DEFAULT 55.0"),
 ]
 _RUN_MIGRATIONS = [
     ("trigger", "TEXT"),
@@ -560,6 +580,8 @@ def _task_defaults(payload: dict[str, Any]) -> dict[str, Any]:
         "notify_policy": payload.get("notify_policy") or "new_or_worsened",
         "webhook_url": (payload.get("webhook_url") or "").strip() or None,
         "created_by": payload.get("created_by"),
+        "ml_radar_trigger": 1 if payload.get("ml_radar_trigger") else 0,
+        "ml_min_risk_score": float(payload.get("ml_min_risk_score") or 55.0),
     }
 
 
@@ -580,6 +602,7 @@ def create_scheduled_task(payload: dict[str, Any]) -> dict[str, Any]:
             "id", "name", "scenario", "instruction", "start_time", "end_time", "window_spec",
             "frequency", "enabled", "conversation_id", "created_at", "updated_at", "last_run_at",
             "last_run_status", "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url", "created_by",
+            "ml_radar_trigger", "ml_min_risk_score",
         )
         placeholders = ",".join("?" * len(cols))
         conn.execute(
@@ -619,6 +642,7 @@ def update_scheduled_task(task_id: str, payload: dict[str, Any]) -> dict[str, An
         "window_spec", "frequency", "enabled", "conversation_id",
         "last_run_at", "last_run_status",
         "run_time", "weekdays", "interval_hours", "timezone", "notify_policy", "webhook_url",
+        "ml_radar_trigger", "ml_min_risk_score",
     }
     values: dict[str, Any] = {}
     for key in allowed:
@@ -628,6 +652,10 @@ def update_scheduled_task(task_id: str, payload: dict[str, Any]) -> dict[str, An
         values["webhook_url"] = (str(values["webhook_url"] or "").strip()) or None
     if "enabled" in values:
         values["enabled"] = 1 if values["enabled"] else 0
+    if "ml_radar_trigger" in values:
+        values["ml_radar_trigger"] = 1 if values["ml_radar_trigger"] else 0
+    if "ml_min_risk_score" in values and values["ml_min_risk_score"] is not None:
+        values["ml_min_risk_score"] = max(20.0, min(95.0, float(values["ml_min_risk_score"])))
     if "weekdays" in values and isinstance(values["weekdays"], (list, tuple)):
         values["weekdays"] = json.dumps(list(values["weekdays"]), ensure_ascii=False)
     if not values:
@@ -1435,6 +1463,7 @@ MEMORY_SOURCE_LABELS = {
     "agent": "对话显式记住",
     "auto_extract": "后台自动提取",
     "user": "手动添加",
+    "ml_feedback": "ML 现场核查回流",
 }
 
 
@@ -2160,5 +2189,115 @@ def agent_trace_summary(*, scenario: str | None = None) -> dict[str, Any]:
             "avg_prompt_tokens_est": round(sum(int(r["prompt_tokens_est"] or 0) for r in rows) / total),
             "top_tools": top_tools,
         }
+    finally:
+        conn.close()
+
+
+# ---------- ML shop-floor feedback loop ----------
+
+ML_FEEDBACK_LABELS = {
+    "confirmed": "已确认真异常",
+    "false_positive": "已标为误报",
+    "resolved": "已处置解决",
+}
+
+
+def create_ml_feedback(
+    *,
+    equip_id: str,
+    check_item: str,
+    verdict: str,
+    note: str = "",
+    part_model: str | None = None,
+    risk_score: float | None = None,
+    pred_fmin_p15: float | None = None,
+    spec_low: float | None = None,
+    memory_id: str | None = None,
+    created_by: str | None = None,
+) -> dict[str, Any]:
+    v = verdict if verdict in ML_FEEDBACK_LABELS else "confirmed"
+    fid = uuid.uuid4().hex
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """INSERT INTO ml_feedback(
+                   id, equip_id, check_item, part_model, verdict, note,
+                   risk_score, pred_fmin_p15, spec_low, memory_id, created_by, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                fid,
+                equip_id.strip(),
+                check_item.strip(),
+                (part_model or "").strip() or None,
+                v,
+                (note or "").strip()[:500] or None,
+                risk_score,
+                pred_fmin_p15,
+                spec_low,
+                memory_id,
+                created_by,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM ml_feedback WHERE id = ?", (fid,)).fetchone()
+        item = dict(row)
+        item["verdict_label"] = ML_FEEDBACK_LABELS.get(item["verdict"], item["verdict"])
+        return item
+    finally:
+        conn.close()
+
+
+def list_ml_feedback(
+    *,
+    equip_id: str | None = None,
+    check_item: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if equip_id:
+        clauses.append("equip_id = ?")
+        params.append(equip_id.strip())
+    if check_item:
+        clauses.append("check_item = ?")
+        params.append(check_item.strip())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            f"SELECT * FROM ml_feedback {where} ORDER BY created_at DESC LIMIT ?",
+            [*params, max(1, min(int(limit), 200))],
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["verdict_label"] = ML_FEEDBACK_LABELS.get(item.get("verdict") or "", item.get("verdict") or "")
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+
+
+def latest_ml_feedback_map() -> dict[tuple[str, str], dict[str, Any]]:
+    """返回每个 (equip_id, check_item) 最近一条现场工程师核查反馈。"""
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            "SELECT * FROM ml_feedback ORDER BY created_at DESC LIMIT 500"
+        ).fetchall()
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            key = (str(r["equip_id"]), str(r["check_item"]))
+            if key in out:
+                continue
+            item = dict(r)
+            item["verdict_label"] = ML_FEEDBACK_LABELS.get(item.get("verdict") or "", item.get("verdict") or "")
+            out[key] = item
+        return out
     finally:
         conn.close()

@@ -112,17 +112,96 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
             window_end=end_time,
             conversation_id=conversation_id,
         )
+
+        # 模式 1（业界标准）：ML 雷达前置扫描 -> 仅在检出活跃高风险漂移时唤醒 Agent 深度核查
+        ml_radar_enabled = bool(task.get("ml_radar_trigger")) and (task.get("scenario") == "led")
+        min_risk = float(task.get("ml_min_risk_score") or 55.0)
+        ml_radar_meta: dict[str, Any] | None = None
+        effective_instruction = str(task.get("instruction") or "")
+        if ml_radar_enabled:
+            try:
+                from app.core.ml.process_ml import run_live_ml_forecast
+
+                fc = run_live_ml_forecast(top_k=40)
+                recs = fc.get("records") or []
+                triggered = [
+                    r for r in recs
+                    if not r.get("is_recent_dismissed") and float(r.get("risk_score") or 0.0) >= min_risk
+                ]
+                ml_radar_meta = {
+                    "enabled": True,
+                    "min_risk_score": min_risk,
+                    "total_machines": int(fc.get("total_machines") or 0),
+                    "dismissed_recent_count": int(fc.get("dismissed_recent_count") or 0),
+                    "triggered_count": len(triggered),
+                    "triggered_machines": [
+                        {
+                            "equip_id": r.get("equip_id"),
+                            "check_item": r.get("check_item"),
+                            "risk_score": r.get("risk_score"),
+                            "pred_next_fmin_p15": r.get("pred_next_fmin_p15"),
+                            "spec_low": r.get("spec_low"),
+                            "cusum_lower": r.get("cusum_lower"),
+                        }
+                        for r in triggered[:6]
+                    ],
+                }
+                if not triggered:
+                    calm_summary = (
+                        f"ML 雷达前置扫描平稳：共监控 {ml_radar_meta['total_machines']} 台次，"
+                        f"无活跃高风险漂移（阈值 ≥ {min_risk:.0f}，近期已核查消警 {ml_radar_meta['dismissed_recent_count']} 台），"
+                        "本次跳过 AI 深度分析以节省算力。"
+                    )
+                    store.finish_task_run(
+                        run["id"],
+                        status="succeeded",
+                        summary=calm_summary,
+                        risk_result="no_new_risk",
+                        new_risk_count=0,
+                        worsened_count=0,
+                        logs={"ml_radar": ml_radar_meta, "skipped_llm": True},
+                        conversation_id=conversation_id,
+                    )
+                    with _RUN_GUARD:
+                        _RUNNING_TASKS.discard(task_id)
+                    return {
+                        "run": {**run, "status": "succeeded", "summary": calm_summary, "risk_result": "no_new_risk"},
+                        "job": None,
+                        "ml_radar": ml_radar_meta,
+                    }
+
+                radar_lines = []
+                for r in triggered[:5]:
+                    sigs = "；".join((r.get("signals") or [])[:2])
+                    fb = r.get("latest_feedback")
+                    fb_txt = f"｜历史核查：{fb['verdict_label']}({fb['note']})" if fb and fb.get("note") else ""
+                    radar_lines.append(
+                        f"- 机台 {r['equip_id']}（{r['check_item']}，型号 {r['part_model']}）："
+                        f"风险分 {r['risk_score']}，最新最弱点 {r['latest_f_min']}，预测下卡 P50={r['pred_next_fmin_p50']} / "
+                        f"P15={r['pred_next_fmin_p15']}（下限 {r['spec_low']}），CUSUM {r['cusum_lower']}σ；信号：{sigs}{fb_txt}"
+                    )
+                effective_instruction = (
+                    f"{effective_instruction}\n\n"
+                    f"【ML 雷达前置检出清单（阈值≥{min_risk:.0f}，共触发 {len(triggered)} 台次）】\n"
+                    + "\n".join(radar_lines)
+                    + "\n请重点围绕上述高风险机台，交叉核查真实 MOM 抽检明细（是否换料/换线/同批次并发）、"
+                    "检索知识库对应 SOP，给出按优先级排序的根因判断与现场排查动作。"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ML 雷达前置扫描异常，降级为常规全量巡检：%s", exc)
+                ml_radar_meta = {"enabled": True, "fallback": True, "error": str(exc)}
+
         window_text = window_label(task)
         if start_time and end_time:
             window_text = f"{to_shanghai_iso(start_time) or start_time} 至 {to_shanghai_iso(end_time) or end_time}"
         store.add_message(
             conversation_id,
             role="user",
-            text=f"（自动巡检）{task.get('instruction') or ''}\n数据范围：{window_text}",
+            text=f"（自动巡检）{effective_instruction}\n数据范围：{window_text}",
         )
         request = {
             "scenario": task["scenario"],
-            "task": task["instruction"],
+            "task": effective_instruction,
             "start_time": start_time,
             "end_time": end_time,
             "filters": {},
@@ -136,21 +215,28 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
 
         def _done(job: Any) -> None:
             try:
-                _finalize_run(task, run["id"], job, conversation_id=conversation_id)
+                _finalize_run(task, run["id"], job, conversation_id=conversation_id, ml_radar=ml_radar_meta)
             finally:
                 with _RUN_GUARD:
                     _RUNNING_TASKS.discard(task_id)
 
         job = start_job(request, on_complete=_done)
         store.finish_task_run(run["id"], status="running", job_id=job.get("job_id"), conversation_id=conversation_id)
-        return {"run": {**run, "job_id": job.get("job_id"), "status": "running"}, "job": job}
+        return {"run": {**run, "job_id": job.get("job_id"), "status": "running"}, "job": job, "ml_radar": ml_radar_meta}
     except Exception:
         with _RUN_GUARD:
             _RUNNING_TASKS.discard(task_id)
         raise
 
 
-def _finalize_run(task: dict[str, Any], run_id: str, job: Any, *, conversation_id: str | None) -> None:
+def _finalize_run(
+    task: dict[str, Any],
+    run_id: str,
+    job: Any,
+    *,
+    conversation_id: str | None,
+    ml_radar: dict[str, Any] | None = None,
+) -> None:
     result = job.result or {}
     status = "succeeded" if job.status == "completed" else job.status
     if status == "completed":
@@ -180,6 +266,8 @@ def _finalize_run(task: dict[str, Any], run_id: str, job: Any, *, conversation_i
         risk_result = None
         summary = humanize_error(job.error) or summary
     logs = dict(job.progress or {})
+    if ml_radar is not None:
+        logs["ml_radar"] = ml_radar
     policy = notify_policy_of(task)
     webhook_url = (task.get("webhook_url") or "").strip()
     if (
@@ -278,6 +366,8 @@ def public_task(task: dict[str, Any], *, latest_run: dict[str, Any] | None = Non
     data["plan_summary"] = plan_summary(task)
     data["notify_policy"] = notify_policy_of(task)
     data["notify_policy_label"] = "仅在发现新增风险或已有风险恶化时提醒" if data["notify_policy"] == "new_or_worsened" else "不产生提醒"
+    data["ml_radar_trigger"] = bool(task.get("ml_radar_trigger"))
+    data["ml_min_risk_score"] = float(task.get("ml_min_risk_score") or 55.0)
     webhook_url = (task.get("webhook_url") or "").strip()
     data["webhook_url"] = webhook_url or None
     data["notify_channel"] = "webhook" if webhook_url else "in_app_risk"

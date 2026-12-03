@@ -52,6 +52,8 @@ class ScheduleCreate(BaseModel):
     timezone: str = TIMEZONE_NAME
     notify_policy: str = "new_or_worsened"
     webhook_url: str | None = None
+    ml_radar_trigger: bool = False
+    ml_min_risk_score: float = Field(default=55.0, ge=20.0, le=95.0)
     enabled: bool = True
     conversation_id: str | None = None
 
@@ -70,6 +72,8 @@ class ScheduleUpdate(BaseModel):
     timezone: str | None = None
     notify_policy: str | None = None
     webhook_url: str | None = None
+    ml_radar_trigger: bool | None = None
+    ml_min_risk_score: float | None = Field(default=None, ge=20.0, le=95.0)
     enabled: bool | None = None
     conversation_id: str | None = None
 

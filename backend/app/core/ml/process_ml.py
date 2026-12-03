@@ -652,10 +652,13 @@ def run_live_ml_forecast(
     *,
     records: list[dict[str, Any]] | None = None,
     check_item: str | None = None,
+    equip_id: str | None = None,
     top_k: int = 20,
     provider=None,
 ) -> dict[str, Any]:
-    """对近期真实 MOM 样本运行「残差/分位数下批预测 + EWMA/CUSUM/IsolationForest 机台漂移预警」。"""
+    """对近期真实 MOM 样本运行「残差/分位数下批预测 + EWMA/CUSUM/IsolationForest 机台漂移预警」。
+    支持按 equip_id 定点查询单台机台，并自动关联现场工程师近期核查反馈。
+    """
     summary = load_ml_summary()
     if records is None:
         snap = load_cached_snapshot()
@@ -667,7 +670,28 @@ def run_live_ml_forecast(
 
     df = build_feature_frame(records)
     if df.empty:
-        return {"trained": summary is not None, "records": [], "total_machines": 0, "summary": summary}
+        return {
+            "trained": summary is not None,
+            "records": [],
+            "total_machines": 0,
+            "high_risk_count": 0,
+            "active_high_risk_count": 0,
+            "medium_risk_count": 0,
+            "dismissed_recent_count": 0,
+            "summary": summary,
+        }
+
+    # 读取现场工程师近期核查反馈（48h 内标为误报/已处置的不再重复触发雷达告警）
+    feedback_map: dict[tuple[str, str], dict[str, Any]] = {}
+    try:
+        from app.db import copilot as conv_store
+
+        feedback_map = conv_store.latest_ml_feedback_map()
+    except Exception:
+        feedback_map = {}
+
+    now_utc = datetime.now(timezone.utc)
+    equip_query = (equip_id or "").strip().lower()
 
     target_items = [check_item] if (check_item in CHECK_ITEMS) else list(CHECK_ITEMS)
     machine_alerts: list[dict[str, Any]] = []
@@ -791,6 +815,28 @@ def run_live_ml_forecast(
             risk_score = round(min(100.0, margin_risk + cusum_risk + vol_risk + iso_risk), 1)
             risk_level = "high" if risk_score >= 55 else ("medium" if risk_score >= 30 else "low")
 
+            fb = feedback_map.get((str(equip_id), item))
+            is_recent_dismissed = False
+            fb_public: dict[str, Any] | None = None
+            if fb:
+                fb_ts_raw = str(fb.get("created_at") or "")
+                try:
+                    fb_dt = datetime.fromisoformat(fb_ts_raw.replace("Z", "+00:00"))
+                    age_hours = (now_utc - fb_dt).total_seconds() / 3600.0
+                except Exception:
+                    age_hours = 999.0
+                if fb.get("verdict") in {"false_positive", "resolved"} and age_hours <= 48.0:
+                    is_recent_dismissed = True
+                fb_public = {
+                    "id": fb.get("id"),
+                    "verdict": fb.get("verdict"),
+                    "verdict_label": fb.get("verdict_label"),
+                    "note": fb.get("note") or "",
+                    "created_by": fb.get("created_by"),
+                    "created_at": fb_ts_raw,
+                    "is_recent_dismissed": is_recent_dismissed,
+                }
+
             machine_alerts.append(
                 {
                     "equip_id": str(equip_id),
@@ -818,18 +864,29 @@ def run_live_ml_forecast(
                     "risk_level_label": {"high": "高风险预警", "medium": "关注漂移", "low": "过程平稳"}[risk_level],
                     "signals": signals or ["近期过程受控，裕量充足"],
                     "model_used": model_used,
+                    "latest_feedback": fb_public,
+                    "is_recent_dismissed": is_recent_dismissed,
                 }
             )
 
-    machine_alerts.sort(key=lambda x: (-x["risk_score"], x["pred_p15_margin_pct"]))
+    if equip_query:
+        exact = [r for r in machine_alerts if r["equip_id"].lower() == equip_query]
+        machine_alerts = exact if exact else [r for r in machine_alerts if equip_query in r["equip_id"].lower()]
+
+    machine_alerts.sort(key=lambda x: (1 if x["is_recent_dismissed"] else 0, -x["risk_score"], x["pred_p15_margin_pct"]))
     high_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "high")
+    active_high_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "high" and not r["is_recent_dismissed"])
     med_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "medium")
+    dismissed_cnt = sum(1 for r in machine_alerts if r["is_recent_dismissed"])
     return {
         "trained": summary is not None,
         "model_version": MODEL_VERSION,
+        "equip_filter": equip_id or None,
         "total_machines": len(machine_alerts),
         "high_risk_count": high_cnt,
+        "active_high_risk_count": active_high_cnt,
         "medium_risk_count": med_cnt,
+        "dismissed_recent_count": dismissed_cnt,
         "records": machine_alerts[: max(1, int(top_k))],
         "summary": summary,
     }

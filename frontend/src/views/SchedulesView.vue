@@ -155,7 +155,10 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
       >
         <div class="row-title-block">
           <strong class="row-title">{{ row.name }}</strong>
-          <span class="quiet">分析{{ row.window_label || '近期数据' }}</span>
+          <span class="quiet">
+            分析{{ row.window_label || '近期数据' }}
+            <template v-if="row.ml_radar_trigger"> · ML 雷达触发(≥{{ Math.round(row.ml_min_risk_score || 55) }})</template>
+          </span>
         </div>
         <span>{{ row.task_status_label || (row.enabled ? '已启用' : '已暂停') }}</span>
         <span>{{ row.scenario_label || (row.scenario === 'smt' ? 'SMT 演示' : 'LED 封装') }} · {{ row.schedule_label || row.frequency }}</span>

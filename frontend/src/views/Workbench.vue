@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { getMLForecast, getMLStatus, trainMLModels } from '../api/client'
+import { getMLForecast, getMLStatus, submitMLFeedback, trainMLModels } from '../api/client'
 import { hasPerm } from '../stores/auth'
 import { setInvestigationContext } from '../stores/session'
 
@@ -18,6 +18,14 @@ const forecast = ref<any>(null)
 
 const itemFilter = ref<string>('all')
 const levelFilter = ref<string>('all')
+const equipFilter = ref<string>('')
+
+// 现场核查回流弹窗状态
+const fbModalRow = ref<any | null>(null)
+const fbVerdict = ref<'confirmed' | 'false_positive' | 'resolved'>('confirmed')
+const fbNote = ref('')
+const fbSyncMemory = ref(true)
+const fbSaving = ref(false)
 
 const canTrain = computed(() => hasPerm('schedule:write'))
 
@@ -28,9 +36,11 @@ const modelCards = computed(() => {
 
 const filteredAlerts = computed(() => {
   const rows: any[] = forecast.value?.records || []
+  const q = equipFilter.value.trim().toLowerCase()
   return rows.filter((r) => {
     if (itemFilter.value !== 'all' && r.check_item !== itemFilter.value) return false
     if (levelFilter.value !== 'all' && r.risk_level !== levelFilter.value) return false
+    if (q && !String(r.equip_id || '').toLowerCase().includes(q) && !String(r.part_model || '').toLowerCase().includes(q)) return false
     return true
   })
 })
@@ -89,9 +99,48 @@ async function onRetrain() {
 
 function askAiToInvestigate(row: any) {
   const sigText = (row.signals || []).join('；')
-  const prompt = `机器学习漂移与分位数预测模型标记机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）为「${row.risk_level_label}」（风险分 ${row.risk_score}）：最新最弱点 ${row.latest_f_min}，预测下卡 P50=${row.pred_next_fmin_p50} / P15=${row.pred_next_fmin_p15}（下限 ${row.spec_low}），信号：${sigText}。请结合真实 MOM 抽检记录和知识库 SOP 深入核查并给出排查建议。`
+  const fbTxt = row.latest_feedback ? `；近期现场核查：${row.latest_feedback.verdict_label}${row.latest_feedback.note ? `（${row.latest_feedback.note}）` : ''}` : ''
+  const prompt = `机器学习漂移与分位数预测模型标记机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）为「${row.risk_level_label}」（风险分 ${row.risk_score}）：最新最弱点 ${row.latest_f_min}，预测下卡 P50=${row.pred_next_fmin_p50} / P15=${row.pred_next_fmin_p15}（下限 ${row.spec_low}），信号：${sigText}${fbTxt}。请结合真实 MOM 抽检记录和知识库 SOP 深入核查并给出排查建议。`
   setInvestigationContext({ prompt, riskTitle: `${row.equip_id} ${row.check_item} 漂移预警`, object: row.equip_id })
   router.push('/')
+}
+
+function openFeedback(row: any) {
+  fbModalRow.value = row
+  fbVerdict.value = (row.latest_feedback?.verdict as any) || 'confirmed'
+  fbNote.value = row.latest_feedback?.note || ''
+  fbSyncMemory.value = true
+}
+
+async function onSubmitFeedback() {
+  if (!fbModalRow.value || fbSaving.value) return
+  fbSaving.value = true
+  error.value = ''
+  try {
+    const row = fbModalRow.value
+    const res = await submitMLFeedback({
+      equip_id: row.equip_id,
+      check_item: row.check_item,
+      verdict: fbVerdict.value,
+      note: fbNote.value.trim(),
+      part_model: row.part_model,
+      risk_score: row.risk_score,
+      pred_fmin_p15: row.pred_next_fmin_p15,
+      spec_low: row.spec_low,
+      sync_memory: fbSyncMemory.value,
+    })
+    if (!res.ok) {
+      error.value = res.message || '提交现场核查失败'
+      return
+    }
+    feedback.value = res.message || '已记录现场核查结论'
+    fbModalRow.value = null
+    await loadAll()
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '提交现场核查失败'
+  } finally {
+    fbSaving.value = false
+  }
 }
 
 function maxImp(list: any[]): number {
@@ -199,10 +248,19 @@ onMounted(() => {
         <div>
           <h2>实时机台漂移与下卡预测预警榜</h2>
           <span class="sec-meta" v-if="forecast">
-            共监控 {{ forecast.total_machines }} 台次 · 高风险预警 <strong>{{ forecast.high_risk_count }}</strong> · 关注漂移 <strong>{{ forecast.medium_risk_count }}</strong>
+            共监控 {{ forecast.total_machines }} 台次 · 活跃高风险 <strong>{{ forecast.active_high_risk_count ?? forecast.high_risk_count }}</strong>
+            <template v-if="forecast.dismissed_recent_count">（已核查消警 {{ forecast.dismissed_recent_count }}）</template>
+            · 关注漂移 <strong>{{ forecast.medium_risk_count }}</strong>
           </span>
         </div>
         <div class="ml-filters">
+          <input
+            v-model="equipFilter"
+            type="search"
+            class="equip-search"
+            placeholder="搜机台号或料号…"
+            aria-label="按机台或料号筛选"
+          />
           <div class="seg">
             <button type="button" :class="{ on: itemFilter === 'all' }" @click="itemFilter = 'all'">全部</button>
             <button type="button" :class="{ on: itemFilter === 'WP100g' }" @click="itemFilter = 'WP100g'">WP100g</button>
@@ -251,9 +309,22 @@ onMounted(() => {
                 <span>{{ r.cusum_lower }}σ</span>
                 <span class="muted-sm"> / {{ r.vol_ratio }}×</span>
               </td>
-              <td class="sig-cell">{{ (r.signals || []).slice(0, 2).join('；') }}</td>
+              <td class="sig-cell">
+                <div>{{ (r.signals || []).slice(0, 2).join('；') }}</div>
+                <span
+                  v-if="r.latest_feedback"
+                  class="fb-chip"
+                  :class="r.latest_feedback.verdict"
+                  :title="r.latest_feedback.note || r.latest_feedback.verdict_label"
+                >
+                  {{ r.latest_feedback.verdict_label }}<template v-if="r.latest_feedback.note"> · {{ r.latest_feedback.note.slice(0, 18) }}</template>
+                </span>
+              </td>
               <td>
-                <button type="button" class="ai-link" @click="askAiToInvestigate(r)">交给 AI 排查</button>
+                <div class="row-ops">
+                  <button type="button" class="ai-link" @click="askAiToInvestigate(r)">AI 排查</button>
+                  <button type="button" class="fb-link" @click="openFeedback(r)">现场核查</button>
+                </div>
               </td>
             </tr>
             <tr v-if="!filteredAlerts.length">
@@ -263,9 +334,46 @@ onMounted(() => {
         </table>
       </div>
       <p class="ml-disclaimer">
-        口径说明：所有预测基于真实 MOM 历史抽检记录、解析线径/精确规格下限与机台严格因果滚动特征；现场暂无焊线/固晶机台实时参数数采，输出用于提前识别过程退化与裕量收紧风险，不替代现场工艺设定与人工复检。
+        口径说明：所有预测基于真实 MOM 历史抽检记录、封装尺寸/线径物理规格与机台/工单严格因果滚动特征；现场暂无焊线/固晶机台实时参数数采，输出用于提前识别过程退化与裕量收紧风险，不替代现场工艺设定与人工复检。
       </p>
     </section>
+
+    <!-- 3. 现场核查回流弹窗（真异常 / 误报 / 已处置 -> 同步团队长期记忆） -->
+    <div v-if="fbModalRow" class="fb-mask" @click.self="!fbSaving && (fbModalRow = null)">
+      <div class="fb-dlg" role="dialog" aria-modal="true">
+        <header class="fb-head">
+          <div>
+            <h3>现场核查反馈 · {{ fbModalRow.equip_id }}</h3>
+            <p>{{ fbModalRow.check_item_label }} · 型号 {{ fbModalRow.part_model }} · 风险分 {{ fbModalRow.risk_score }}</p>
+          </div>
+          <button type="button" class="icon-btn" :disabled="fbSaving" @click="fbModalRow = null">×</button>
+        </header>
+        <div class="fb-body">
+          <div class="fb-field">
+            <span>核查结论</span>
+            <div class="seg">
+              <button type="button" :class="{ on: fbVerdict === 'confirmed' }" @click="fbVerdict = 'confirmed'">确认真异常</button>
+              <button type="button" :class="{ on: fbVerdict === 'false_positive' }" @click="fbVerdict = 'false_positive'">标为误报</button>
+              <button type="button" :class="{ on: fbVerdict === 'resolved' }" @click="fbVerdict = 'resolved'">已处置解决</button>
+            </div>
+          </div>
+          <label class="fb-field">
+            <span>现场说明（如：刚换新瓷嘴磨合期 / 已调整超声功率）</span>
+            <textarea v-model="fbNote" rows="3" maxlength="500" placeholder="填写现场点检现象或处置动作，方便 AI 后续参考"></textarea>
+          </label>
+          <label class="fb-check">
+            <input type="checkbox" v-model="fbSyncMemory" />
+            <span>同步写入团队长期记忆（48 小时内标为误报/已处置的机台将自动降噪，不再重复触发 ML 雷达巡检）</span>
+          </label>
+        </div>
+        <footer class="fb-foot">
+          <button type="button" class="btn ghost" :disabled="fbSaving" @click="fbModalRow = null">取消</button>
+          <button type="button" class="btn primary" :disabled="fbSaving" @click="onSubmitFeedback">
+            {{ fbSaving ? '提交中…' : '提交核查结论' }}
+          </button>
+        </footer>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -364,6 +472,24 @@ onMounted(() => {
 .sig-cell { font-size: 12.5px; color: var(--ink); max-width: 280px; }
 .ai-link { border: 0; background: none; color: var(--brand, #163a5f); cursor: pointer; font-size: 12.5px; font-weight: 600; white-space: nowrap; padding: 0; }
 .ai-link:hover { text-decoration: underline; }
+.fb-link { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 12px; white-space: nowrap; padding: 0; }
+.fb-link:hover { color: var(--ink); text-decoration: underline; }
+.row-ops { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.equip-search { height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; width: 156px; background: #fff; color: var(--ink); }
+.fb-chip { display: inline-block; margin-top: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+.fb-chip.confirmed { background: #fdecec; color: #c0392b; }
+.fb-chip.false_positive { background: #eef2f6; color: #5b6778; }
+.fb-chip.resolved { background: #e8f5ee; color: #1b7f4d; }
+.fb-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.42); display: flex; align-items: center; justify-content: center; z-index: 60; padding: 16px; }
+.fb-dlg { background: #fff; border-radius: 14px; width: 100%; max-width: 480px; border: 1px solid var(--line); box-shadow: 0 20px 50px rgba(15, 23, 42, 0.2); overflow: hidden; }
+.fb-head { display: flex; justify-content: space-between; align-items: flex-start; padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
+.fb-head h3 { margin: 0; font-size: 15px; color: var(--ink); }
+.fb-head p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.fb-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+.fb-field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink); }
+.fb-field textarea { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; resize: vertical; font-family: inherit; box-sizing: border-box; }
+.fb-check { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--muted); line-height: 1.5; cursor: pointer; }
+.fb-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--line); }
 .empty-td { text-align: center; padding: 28px; color: var(--muted); }
 .ml-empty { background: #fff; border: 1px dashed var(--line); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); margin-bottom: 20px; }
 .ml-disclaimer { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }

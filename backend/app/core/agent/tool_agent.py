@@ -78,7 +78,8 @@ ML_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "调用基于真实 MOM 历史数据训练的分检验项残差/分位数机器学习模型（WP100g / BS250G / BS5KG）"
                 "以及无监督机台 EWMA/CUSUM/IsolationForest 漂移监控，预测各机台下一卡最弱点保守下界(P15)、"
-                "综合风险评分、漂移斜率与预计逼近规格下限天数。适用于「预测哪台机台风险最高」「看看模型预测/漂移预警」等问题。"
+                "综合风险评分、漂移斜率与预计逼近规格下限天数，并附带现场工程师近期核查反馈。"
+                "支持按 equip_id 定点查询单台机台（如「G0202A456 这台机怎么样」），或留空获取全厂高风险排行。"
             ),
             "parameters": {
                 "type": "object",
@@ -86,7 +87,11 @@ ML_TOOLS: list[dict[str, Any]] = [
                     "check_item": {
                         "type": "string",
                         "enum": ["WP100g", "BS250G", "BS5KG"],
-                        "description": "可选：只看指定检验项；不填则综合返回全部三项的高风险机台 Top 榜单。",
+                        "description": "可选：只看指定检验项；不填则返回全部三项。",
+                    },
+                    "equip_id": {
+                        "type": "string",
+                        "description": "可选：定点查询指定机台号（如 G0202A456，支持精确或子串匹配），查看该机台在各检验项下的预测与漂移状态。",
                     },
                     "top_k": {
                         "type": "integer",
@@ -1068,9 +1073,15 @@ def run_tool_calling_agent(
     def _execute_ml_tool(raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
         step_no = len(calls) + 1
         req_item = str(raw_args.get("check_item") or "").strip() or None
+        req_equip = str(raw_args.get("equip_id") or "").strip() or None
         req_top = max(1, min(int(raw_args.get("top_k") or 8), 20))
         label = _tool_label("predict_quality_ml")
-        arg_summary = f"{req_item or '全部三项'} · Top {req_top}"
+        parts = [req_item or "全部三项"]
+        if req_equip:
+            parts.append(f"机台 {req_equip}")
+        else:
+            parts.append(f"Top {req_top}")
+        arg_summary = " · ".join(parts)
         t0 = time.monotonic()
         _emit_event(
             "tool_start",
@@ -1087,7 +1098,7 @@ def run_tool_calling_agent(
         try:
             from app.core.ml.process_ml import run_live_ml_forecast
 
-            fc = run_live_ml_forecast(check_item=req_item, top_k=req_top)
+            fc = run_live_ml_forecast(check_item=req_item, equip_id=req_equip, top_k=req_top)
             recs = fc.get("records") or []
             compact_models = {}
             for k, v in ((fc.get("summary") or {}).get("models") or {}).items():
@@ -1099,14 +1110,24 @@ def run_tool_calling_agent(
             outcome = {
                 "ok": True,
                 "trained": fc.get("trained"),
+                "equip_filter": req_equip,
                 "total_machines": fc.get("total_machines"),
                 "high_risk_count": fc.get("high_risk_count"),
+                "active_high_risk_count": fc.get("active_high_risk_count"),
                 "medium_risk_count": fc.get("medium_risk_count"),
+                "dismissed_recent_count": fc.get("dismissed_recent_count"),
                 "top_alerts": recs,
                 "model_eval": compact_models,
-                "disclaimer": "预测基于真实 MOM 历史抽检特征与机台因果漂移计算，仅供参考，不含机台数采参数因果推导。",
+                "disclaimer": "预测基于真实 MOM 历史抽检特征与机台因果漂移计算，仅供参考，不含机台数采参数因果推导；若记录附带 latest_feedback，请尊重现场核查结论并在分析中说明。",
             }
-            msg = f"监控 {fc.get('total_machines', 0)} 台次，识别高风险预警 {fc.get('high_risk_count', 0)} 台、关注漂移 {fc.get('medium_risk_count', 0)} 台"
+            if req_equip:
+                msg = (
+                    f"定点查询机台 {req_equip} 命中 {len(recs)} 项检测记录"
+                    if recs
+                    else f"定点查询机台 {req_equip} 在近期有效缓存中样本不足（<3 卡）"
+                )
+            else:
+                msg = f"监控 {fc.get('total_machines', 0)} 台次，高风险预警 {fc.get('active_high_risk_count', fc.get('high_risk_count', 0))} 台（近期已核查消警 {fc.get('dismissed_recent_count', 0)} 台）、关注漂移 {fc.get('medium_risk_count', 0)} 台"
             avail = True
             sample_size = fc.get("total_machines")
         except Exception as exc:  # noqa: BLE001

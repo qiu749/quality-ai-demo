@@ -154,6 +154,7 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
 
     for target in (
         "app.config.get_settings",
+        "app.db.predictions.get_settings",
         "app.core.ml.real_dataset.get_settings",
         "app.core.ml.process_ml.get_settings",
         "app.core.auth.get_settings",
@@ -197,3 +198,85 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
     assert fr.status_code == 200
     assert fr.json()["ok"] is True
     assert fr.json()["data"]["records"][0]["check_item"] == "BS250G"
+
+    # 验证单机定点查询 equip_id
+    eq_res = client.get("/api/ml/forecast?equip_id=EQ-01&top_k=10")
+    assert eq_res.status_code == 200
+    eq_rows = eq_res.json()["data"]["records"]
+    assert len(eq_rows) == 3
+    assert all(r["equip_id"] == "EQ-01" for r in eq_rows)
+
+    # 验证现场核查回流 -> 写入团队长期记忆 + 48h 降噪消警
+    from app.db import copilot as conv_store
+
+    fb_res = client.post(
+        "/api/ml/feedback",
+        json={
+            "equip_id": "EQ-01",
+            "check_item": "WP100g",
+            "verdict": "false_positive",
+            "note": "刚换新瓷嘴前 3 卡磨合，现场复测正常",
+            "part_model": "LED-M1",
+            "risk_score": 70.0,
+            "sync_memory": True,
+        },
+    )
+    assert fb_res.status_code == 200
+    fb_data = fb_res.json()["data"]
+    assert fb_data["feedback"]["verdict"] == "false_positive"
+    assert fb_data["memory_id"]
+    mems = conv_store.list_memories(scenario="led", category="verified_note")
+    assert any("EQ-01" in m["content"] and "瓷嘴" in m["content"] for m in mems)
+
+    # 48h 内消警后，再次拉取 WP100g 预测：EQ-01 应带 latest_feedback 且 is_recent_dismissed=True
+    fc_after = process_ml.run_live_ml_forecast(records=recs, check_item="WP100g", top_k=10)
+    assert fc_after["dismissed_recent_count"] >= 1
+    eq1_after = [r for r in fc_after["records"] if r["equip_id"] == "EQ-01"][0]
+    assert eq1_after["is_recent_dismissed"] is True
+    assert eq1_after["latest_feedback"]["verdict"] == "false_positive"
+
+    # 验证模式 1：定时巡检 ML 雷达前置触发（未超阈值跳过 LLM；检出高风险时向 Agent 注入清单）
+    from app.core import scheduler
+
+    captured_reqs: list[dict[str, Any]] = []
+
+    def _fake_start_job(req: dict[str, Any], on_complete=None):
+        captured_reqs.append(req)
+        return {"job_id": "fake-job-1", "status": "running"}
+
+    monkeypatch.setattr("app.core.agent.jobs.start_job", _fake_start_job)
+
+    # 1) 高阈值（95）：无人触发 -> 跳过 AI 深度分析
+    t_calm = conv_store.create_scheduled_task(
+        {
+            "name": "ML 雷达平稳跳过测试",
+            "scenario": "led",
+            "instruction": "排查高风险漂移机台",
+            "ml_radar_trigger": True,
+            "ml_min_risk_score": 95.0,
+        }
+    )
+    res_calm = scheduler.execute_task(t_calm["id"], reason="manual")
+    assert res_calm["job"] is None
+    assert res_calm["run"]["status"] == "succeeded"
+    assert res_calm["ml_radar"]["triggered_count"] == 0
+    assert len(captured_reqs) == 0
+
+    # 2) 合理阈值（25）：检出活跃漂移机台 -> 唤醒 Agent 并注入 ML 雷达前置检出清单
+    t_hit = conv_store.create_scheduled_task(
+        {
+            "name": "ML 雷达命中触发测试",
+            "scenario": "led",
+            "instruction": "排查高风险漂移机台",
+            "ml_radar_trigger": True,
+            "ml_min_risk_score": 25.0,
+        }
+    )
+    res_hit = scheduler.execute_task(t_hit["id"], reason="manual")
+    assert res_hit["job"] is not None
+    assert res_hit["ml_radar"]["triggered_count"] >= 1
+    assert len(captured_reqs) == 1
+    assert "ML 雷达前置检出清单" in captured_reqs[0]["task"]
+    # 清理 _RUNNING_TASKS 避免残留
+    with scheduler._RUN_GUARD:
+        scheduler._RUNNING_TASKS.discard(t_hit["id"])

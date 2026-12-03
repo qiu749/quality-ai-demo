@@ -98,6 +98,26 @@ export async function trainMLModels(payload: { refresh_snapshot?: boolean; pages
   return data
 }
 
+export async function submitMLFeedback(payload: {
+  equip_id: string
+  check_item: string
+  verdict: 'confirmed' | 'false_positive' | 'resolved'
+  note?: string
+  part_model?: string
+  risk_score?: number
+  pred_fmin_p15?: number
+  spec_low?: number
+  sync_memory?: boolean
+}) {
+  const { data } = await api.post<Envelope<any>>('/ml/feedback', payload)
+  return data
+}
+
+export async function listMLFeedback(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/ml/feedback', { params })
+  return data
+}
+
 export async function getSamples(params: Record<string, unknown>) {
   const { data } = await api.get<Envelope<any>>('/samples', { params })
   return data

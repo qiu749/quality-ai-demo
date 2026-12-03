@@ -38,6 +38,8 @@ const form = reactive({
   interval_hours: 4,
   notify_policy: 'new_or_worsened',
   webhook_url: '',
+  ml_radar_trigger: false,
+  ml_min_risk_score: 55,
 })
 
 const isEdit = computed(() => !!props.task?.id)
@@ -57,6 +59,8 @@ function resetFrom(task?: any) {
   form.interval_hours = task?.interval_hours || 4
   form.notify_policy = task?.notify_policy || 'new_or_worsened'
   form.webhook_url = task?.webhook_url || ''
+  form.ml_radar_trigger = !!task?.ml_radar_trigger
+  form.ml_min_risk_score = Number(task?.ml_min_risk_score || 55)
 }
 
 watch(
@@ -153,6 +157,8 @@ async function onSubmit() {
     timezone: 'Asia/Shanghai',
     notify_policy: form.notify_policy,
     webhook_url: form.webhook_url.trim() || null,
+    ml_radar_trigger: form.scenario === 'led' ? !!form.ml_radar_trigger : false,
+    ml_min_risk_score: Math.max(20, Math.min(95, Number(form.ml_min_risk_score || 55))),
     enabled: props.task?.enabled ?? true,
   }
   try {
@@ -239,6 +245,16 @@ async function onSubmit() {
           </div>
           <label v-if="form.frequency === 'interval'">间隔小时
             <input type="number" min="1" max="168" v-model.number="form.interval_hours" @change="refreshPreview" />
+          </label>
+          <div class="field" v-if="form.scenario === 'led'">
+            <span>ML 雷达前置触发（业界模式：先扫机台漂移，再唤醒 AI 深查）</span>
+            <div class="seg">
+              <button type="button" :class="{ on: !form.ml_radar_trigger }" @click="form.ml_radar_trigger = false">常规全量巡检</button>
+              <button type="button" :class="{ on: form.ml_radar_trigger }" @click="form.ml_radar_trigger = true">ML 雷达高风险触发</button>
+            </div>
+          </div>
+          <label v-if="form.scenario === 'led' && form.ml_radar_trigger">触发 AI 深查的风险分阈值（20–95，默认 55；无高风险漂移时跳过 AI 节省算力）
+            <input type="number" min="20" max="95" step="5" v-model.number="form.ml_min_risk_score" />
           </label>
           <div class="plan-box" data-qa="plan-summary">
             <strong>执行计划摘要</strong>

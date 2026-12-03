@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
@@ -30,6 +32,18 @@ class MLTrainRequest(BaseModel):
     pages_per_process: int = Field(default=35, ge=5, le=80)
 
 
+class MLFeedbackRequest(BaseModel):
+    equip_id: str = Field(..., min_length=1, max_length=64)
+    check_item: str = Field(..., min_length=1, max_length=32)
+    verdict: Literal["confirmed", "false_positive", "resolved"] = "confirmed"
+    note: str = Field(default="", max_length=500)
+    part_model: str | None = None
+    risk_score: float | None = None
+    pred_fmin_p15: float | None = None
+    spec_low: float | None = None
+    sync_memory: bool = True
+
+
 @router.get("/ml/status")
 def ml_status(user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
     ensure_scenario_access(user, "led")
@@ -47,6 +61,7 @@ def ml_status(user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
 @router.get("/ml/forecast")
 async def ml_forecast(
     check_item: str | None = Query(default=None, description="WP100g | BS250G | BS5KG，留空返回全部"),
+    equip_id: str | None = Query(default=None, description="可选：定点查询单台机台（支持精确或子串匹配）"),
     top_k: int = Query(default=30, ge=1, le=100),
     user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
 ):
@@ -55,11 +70,98 @@ async def ml_forecast(
         data = await asyncio.to_thread(
             run_live_ml_forecast,
             check_item=check_item or None,
+            equip_id=equip_id or None,
             top_k=top_k,
         )
     except Exception as exc:  # noqa: BLE001
         return fail(f"运行机台预测与漂移预警失败：{exc}", status_code=500)
     return ok(data, message="已完成机台过程预测与漂移预警", disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.get("/ml/feedback")
+def ml_feedback_list(
+    equip_id: str | None = Query(default=None),
+    check_item: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
+):
+    ensure_scenario_access(user, "led")
+    from app.db import copilot as conv_store
+
+    rows = conv_store.list_ml_feedback(equip_id=equip_id, check_item=check_item, limit=limit)
+    return ok({"records": rows, "total": len(rows)}, disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/ml/feedback")
+def ml_feedback_submit(
+    req: MLFeedbackRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
+):
+    """现场工程师对 ML 预警进行确认/误报/已处置回流，并自动沉淀到团队长期记忆供 Agent 后续参考。"""
+    ensure_scenario_access(user, "led")
+    from app.core.agent.memory import save_long_term_memory
+    from app.db import copilot as conv_store
+
+    verdict_zh = conv_store.ML_FEEDBACK_LABELS.get(req.verdict, req.verdict)
+    actor = user.username if user.auth_enabled else "engineer"
+    memory_id: str | None = None
+    memory_action: str | None = None
+
+    if req.sync_memory:
+        note_part = f"；现场说明：{req.note.strip()}" if req.note.strip() else ""
+        model_part = f"（型号 {req.part_model}）" if req.part_model else ""
+        mem_text = (
+            f"机台 {req.equip_id.strip()} 在 {req.check_item.strip()}{model_part} 的 ML 漂移预警经现场核查结论为「{verdict_zh}」"
+            f"{note_part}。后续巡检与分析请结合该现场核查背景判断，避免重复误报。"
+        )
+        ttl = 14 if req.verdict in {"false_positive", "resolved"} else 30
+        try:
+            mem_res = save_long_term_memory(
+                content=mem_text,
+                category="verified_note",
+                scenario="led",
+                source="ml_feedback",
+                ttl_days=ttl,
+                scope="team",
+                created_by=actor,
+            )
+            memory_action = mem_res.get("action")
+            memory_id = (mem_res.get("memory") or {}).get("id")
+        except Exception:
+            memory_id = None
+
+    saved = conv_store.create_ml_feedback(
+        equip_id=req.equip_id,
+        check_item=req.check_item,
+        verdict=req.verdict,
+        note=req.note,
+        part_model=req.part_model,
+        risk_score=req.risk_score,
+        pred_fmin_p15=req.pred_fmin_p15,
+        spec_low=req.spec_low,
+        memory_id=memory_id,
+        created_by=actor,
+    )
+    if user.auth_enabled:
+        record_audit(
+            user,
+            action="ml.feedback_submit",
+            resource_type="ml_feedback",
+            resource_id=saved["id"],
+            detail={
+                "equip_id": req.equip_id,
+                "check_item": req.check_item,
+                "verdict": req.verdict,
+                "memory_id": memory_id,
+            },
+            request=request,
+        )
+    return ok(
+        {"feedback": saved, "memory_id": memory_id, "memory_action": memory_action},
+        message=f"已记录机台 {req.equip_id} 核查结果「{verdict_zh}」" + ("并同步到团队长期记忆" if memory_id else ""),
+        disclaimer=COPILOT_DISCLAIMER,
+    )
 
 
 @router.post("/ml/train")
