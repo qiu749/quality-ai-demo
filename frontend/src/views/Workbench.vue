@@ -100,7 +100,7 @@ async function onRetrain() {
 function askAiToInvestigate(row: any) {
   const sigText = (row.signals || []).join('；')
   const fbTxt = row.latest_feedback ? `；近期现场核查：${row.latest_feedback.verdict_label}${row.latest_feedback.note ? `（${row.latest_feedback.note}）` : ''}` : ''
-  const prompt = `请对机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）做单机专项排查：当前风险分 ${row.risk_score}（${row.risk_level_label}），最近实测最低值 ${row.latest_f_min}g，下卡预测 ${row.pred_next_fmin_p50}g / 保守下界 ${row.pred_next_fmin_p15}g（规格下限 LSL ≥ ${row.spec_low}g），预警原因：${sigText}${fbTxt}。请定点核查该机台的预测与过程漂移、对比同型号其他机台表现，并结合知识库对应工序 SOP 给出具体现场排查步骤。`
+  const prompt = `请对机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）做单机专项排查（当前触发${row.risk_level_label}：最近实测最低 ${row.latest_f_min}g，下卡保守下界 ${row.pred_next_fmin_p15}g，LSL ≥ ${row.spec_low}g，${sigText}${fbTxt}）。不要复述上述预警条件，请直接查证并回答：① 这是单机个体退化还是同型号多机台共性波动（给出同型号各机台实测对比表）？② 关联线材/批次或历史记录有无集中异常？③ 结合知识库 SOP 给出按优先级排序的现场排查步骤。`
   setInvestigationContext({ prompt, riskTitle: `${row.equip_id} ${row.check_item} 漂移预警`, object: row.equip_id })
   router.push('/')
 }
