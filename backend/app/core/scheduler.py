@@ -410,16 +410,109 @@ def public_task(task: dict[str, Any], *, latest_run: dict[str, Any] | None = Non
     return data
 
 
+_ML_RETRAIN_JOB_ID = "ml-auto-retrain"
+_ML_RETRAIN_LOCK = threading.Lock()
+
+
+def _ml_retrain_schedule_dict(cfg: dict[str, Any]) -> dict[str, Any]:
+    freq = str(cfg.get("frequency") or "weekly").lower()
+    return {
+        "frequency": freq if freq in {"daily", "weekly"} else "weekly",
+        "weekdays": [str(cfg.get("weekday") or "sun").lower()],
+        "run_time": str(cfg.get("run_time") or "03:00"),
+        "timezone": TIMEZONE_NAME,
+        "enabled": bool(cfg.get("enabled")),
+    }
+
+
+def public_ml_retrain_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = dict(cfg or store.get_ml_retrain_config())
+    sched_dict = _ml_retrain_schedule_dict(data)
+    nxt = next_run_iso(sched_dict) if data.get("enabled") else None
+    data["schedule_label"] = schedule_label(sched_dict)
+    data["next_run_time"] = nxt
+    data["next_run_time_shanghai"] = to_shanghai_iso(nxt) if nxt else None
+    return data
+
+
+def execute_ml_retrain(*, reason: str = "schedule", created_by: str | None = None) -> dict[str, Any]:
+    """执行一次 ML 滚动重训（多实例下由 Redis 分布式锁防重入）。"""
+    from app.core.ml.process_ml import MODEL_VERSION, train_real_process_models
+
+    if reason == "schedule":
+        from app.core.redis_bus import acquire_lock
+
+        if acquire_lock("ml_retrain_fire", ttl_sec=180) is None:
+            logger.info("ML 定时滚动重训已被其他节点抢占，跳过重复执行")
+            return {"skipped": True, "reason": "distributed_lock"}
+
+    if not _ML_RETRAIN_LOCK.acquire(blocking=False):
+        return {"skipped": True, "reason": "already_running"}
+
+    cfg = store.get_ml_retrain_config()
+    pages = int(cfg.get("pages_per_process") or 35)
+    try:
+        summary = train_real_process_models(
+            refresh_snapshot=True,
+            pages_per_process=pages,
+            trigger=reason,
+            created_by=created_by or ("scheduler" if reason == "schedule" else "engineer"),
+        )
+        return {"ok": True, "summary": summary}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ML 定时滚动重训失败：%s", exc)
+        try:
+            store.record_ml_training_run(
+                model_version=MODEL_VERSION,
+                trigger=reason,
+                valid_record_count=0,
+                status="failed",
+                error=str(exc),
+                created_by=created_by or ("scheduler" if reason == "schedule" else "engineer"),
+            )
+        except Exception:
+            pass
+        return {"ok": False, "error": str(exc)}
+    finally:
+        _ML_RETRAIN_LOCK.release()
+
+
+def sync_ml_retrain_job(cfg: dict[str, Any] | None = None) -> None:
+    if not scheduler_enabled():
+        return
+    sched = get_scheduler()
+    if sched.get_job(_ML_RETRAIN_JOB_ID):
+        sched.remove_job(_ML_RETRAIN_JOB_ID)
+    data = cfg or store.get_ml_retrain_config()
+    if not data.get("enabled") or not sched.running:
+        return
+    sched_dict = _ml_retrain_schedule_dict(data)
+    sched.add_job(
+        execute_ml_retrain,
+        trigger=_trigger_for(sched_dict),
+        kwargs={"reason": "schedule"},
+        id=_ML_RETRAIN_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
 def restore_jobs() -> None:
     if not scheduler_enabled():
         return
     sched = get_scheduler()
     for job in list(sched.get_jobs()):
-        if str(job.id).startswith("quality-task-"):
+        if str(job.id).startswith("quality-task-") or str(job.id) == _ML_RETRAIN_JOB_ID:
             sched.remove_job(job.id)
     for task in store.list_scheduled_tasks():
         if task.get("enabled"):
             sync_task_job(task)
+    try:
+        sync_ml_retrain_job()
+    except Exception:
+        logger.exception("failed to restore ml auto-retrain job")
 
 
 def start_scheduler() -> None:

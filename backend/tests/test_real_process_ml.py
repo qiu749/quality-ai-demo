@@ -281,6 +281,54 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
     with scheduler._RUN_GUARD:
         scheduler._RUNNING_TASKS.discard(t_hit["id"])
 
+    # 验证 B1：ROI 成效看板统计（含现场核查有效率、ML 雷达巡检平稳跳过次数、训练历史记录）
+    fb_conf = client.post(
+        "/api/ml/feedback",
+        json={
+            "equip_id": "EQ-02",
+            "check_item": "BS250G",
+            "verdict": "confirmed",
+            "note": "复测确认偏低",
+            "part_model": "LED-M2",
+            "sync_memory": False,
+        },
+    )
+    assert fb_conf.status_code == 200
+    roi_res = client.get("/api/ml/roi?days=30")
+    assert roi_res.status_code == 200
+    roi_payload = roi_res.json()["data"]
+    roi = roi_payload["roi"]
+    assert roi["total_feedback"] == 2
+    assert roi["confirmed_count"] == 1
+    assert roi["false_positive_count"] == 1
+    assert roi["verified_precision_pct"] == 50.0
+    assert roi["radar_scans_total"] >= 1
+    assert roi["radar_calm_skips"] >= 1
+    assert len(roi_payload["training_runs"]) >= 1
+    assert roi_payload["training_runs"][0]["metrics"]["WP100g"]["low_margin_accuracy_pct"] >= 0.0
+
+    # 验证 B2：MLOps 定时自动滚动重训配置读写
+    put_res = client.put(
+        "/api/ml/retrain-schedule",
+        json={
+            "enabled": True,
+            "frequency": "weekly",
+            "weekday": "sun",
+            "run_time": "03:30",
+            "pages_per_process": 40,
+        },
+    )
+    assert put_res.status_code == 200
+    cfg = put_res.json()["data"]["config"]
+    assert cfg["enabled"] is True
+    assert cfg["pages_per_process"] == 40
+    assert cfg["next_run_time_shanghai"]
+
+    get_res = client.get("/api/ml/retrain-schedule")
+    assert get_res.status_code == 200
+    assert get_res.json()["data"]["config"]["enabled"] is True
+    assert len(get_res.json()["data"]["training_runs"]) >= 1
+
 
 def test_dynamic_report_markdown_parser_preserves_sections_and_tables():
     from app.core.agent.tool_agent import _formal_fallback_title, _parse_report_markdown
@@ -309,3 +357,4 @@ def test_dynamic_report_markdown_parser_preserves_sections_and_tables():
     assert "瓷嘴" in parsed["recommendations"][0]
     assert "建议措施" not in parsed["body_markdown"]
     assert _formal_fallback_title("led", "请排查机台 G02022474 的 BS250G 异常") == "G02022474（BS250G）专项排查报告"
+    assert _formal_fallback_title("led", "为机台 G02022474（BS250G）生成标准 8D 异常报告初稿") == "G02022474（BS250G） 8D 异常报告初稿"

@@ -193,6 +193,32 @@ CREATE TABLE IF NOT EXISTS ml_feedback (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ml_fb_equip ON ml_feedback(equip_id, check_item, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ml_training_runs (
+    id TEXT PRIMARY KEY,
+    model_version TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    valid_record_count INTEGER NOT NULL DEFAULT 0,
+    time_start TEXT,
+    time_end TEXT,
+    metrics_json TEXT,
+    status TEXT NOT NULL DEFAULT 'succeeded',
+    error TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ml_train_created ON ml_training_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ml_retrain_config (
+    id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    frequency TEXT NOT NULL DEFAULT 'weekly',
+    weekday TEXT NOT NULL DEFAULT 'sun',
+    run_time TEXT NOT NULL DEFAULT '03:00',
+    pages_per_process INTEGER NOT NULL DEFAULT 35,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -2299,5 +2325,253 @@ def latest_ml_feedback_map() -> dict[tuple[str, str], dict[str, Any]]:
             item["verdict_label"] = ML_FEEDBACK_LABELS.get(item.get("verdict") or "", item.get("verdict") or "")
             out[key] = item
         return out
+    finally:
+        conn.close()
+
+
+# ---------- ML MLOps training history, auto-retrain config & ROI analytics ----------
+
+def record_ml_training_run(
+    *,
+    model_version: str,
+    trigger: str = "manual",
+    valid_record_count: int = 0,
+    time_start: str | None = None,
+    time_end: str | None = None,
+    metrics_snapshot: dict[str, Any] | None = None,
+    status: str = "succeeded",
+    error: str | None = None,
+    created_by: str | None = None,
+) -> dict[str, Any]:
+    rid = uuid.uuid4().hex
+    now = _now()
+    m_json = json.dumps(metrics_snapshot or {}, ensure_ascii=False)
+    conn = connect()
+    try:
+        _ensure(conn)
+        conn.execute(
+            """INSERT INTO ml_training_runs(
+                   id, model_version, trigger, valid_record_count,
+                   time_start, time_end, metrics_json, status, error, created_by, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                rid,
+                model_version or "real-process-ml-v2",
+                trigger or "manual",
+                int(valid_record_count or 0),
+                time_start,
+                time_end,
+                m_json,
+                status or "succeeded",
+                (error or "")[:500] or None,
+                created_by,
+                now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM ml_training_runs WHERE id = ?", (rid,)).fetchone()
+        return _public_training_run(dict(row))
+    finally:
+        conn.close()
+
+
+def _public_training_run(row: dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    try:
+        item["metrics"] = json.loads(item.pop("metrics_json", None) or "{}")
+    except Exception:
+        item["metrics"] = {}
+    item["trigger_label"] = "定时自动重训" if item.get("trigger") == "schedule" else "手动重训"
+    return item
+
+
+def list_ml_training_runs(limit: int = 15) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        _ensure(conn)
+        rows = conn.execute(
+            "SELECT * FROM ml_training_runs ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+        return [_public_training_run(dict(r)) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_ml_retrain_config() -> dict[str, Any]:
+    default_cfg = {
+        "id": "default",
+        "enabled": False,
+        "frequency": "weekly",
+        "weekday": "sun",
+        "run_time": "03:00",
+        "pages_per_process": 35,
+        "updated_by": None,
+        "updated_at": None,
+    }
+    conn = connect()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT * FROM ml_retrain_config WHERE id = 'default'").fetchone()
+        if not row:
+            return default_cfg
+        item = dict(row)
+        item["enabled"] = bool(item.get("enabled"))
+        item["pages_per_process"] = int(item.get("pages_per_process") or 35)
+        return item
+    finally:
+        conn.close()
+
+
+def save_ml_retrain_config(payload: dict[str, Any], *, updated_by: str | None = None) -> dict[str, Any]:
+    cur = get_ml_retrain_config()
+    enabled = bool(payload.get("enabled", cur["enabled"]))
+    freq = str(payload.get("frequency") or cur["frequency"]).strip().lower()
+    if freq not in {"daily", "weekly"}:
+        freq = "weekly"
+    weekday = str(payload.get("weekday") or cur["weekday"]).strip().lower()
+    if weekday not in {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}:
+        weekday = "sun"
+    run_time = str(payload.get("run_time") or cur["run_time"]).strip() or "03:00"
+    pages = max(10, min(80, int(payload.get("pages_per_process") or cur["pages_per_process"] or 35)))
+    now = _now()
+    conn = connect()
+    try:
+        _ensure(conn)
+        existing = conn.execute("SELECT id FROM ml_retrain_config WHERE id = 'default'").fetchone()
+        if existing:
+            conn.execute(
+                """UPDATE ml_retrain_config
+                   SET enabled = ?, frequency = ?, weekday = ?, run_time = ?,
+                       pages_per_process = ?, updated_by = ?, updated_at = ?
+                   WHERE id = 'default'""",
+                (1 if enabled else 0, freq, weekday, run_time, pages, updated_by, now),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO ml_retrain_config(
+                       id, enabled, frequency, weekday, run_time, pages_per_process, updated_by, updated_at
+                   ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?)""",
+                (1 if enabled else 0, freq, weekday, run_time, pages, updated_by, now),
+            )
+        conn.commit()
+        return get_ml_retrain_config()
+    finally:
+        conn.close()
+
+
+def get_ml_roi_summary(days: int = 30) -> dict[str, Any]:
+    """统计近 N 天 ML 预警成效、现场核查有效率、高频异常机台与 ML 雷达巡检省算力统计。"""
+    from datetime import timedelta
+
+    days_n = max(1, min(int(days or 30), 365))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days_n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = connect()
+    try:
+        _ensure(conn)
+        fb_rows = conn.execute(
+            "SELECT * FROM ml_feedback WHERE created_at >= ? ORDER BY created_at DESC LIMIT 500",
+            (cutoff,),
+        ).fetchall()
+        confirmed = 0
+        false_pos = 0
+        resolved = 0
+        machine_map: dict[tuple[str, str], dict[str, Any]] = {}
+        recent_fb: list[dict[str, Any]] = []
+        for r in fb_rows:
+            item = dict(r)
+            v = str(item.get("verdict") or "")
+            item["verdict_label"] = ML_FEEDBACK_LABELS.get(v, v)
+            if v == "confirmed":
+                confirmed += 1
+            elif v == "false_positive":
+                false_pos += 1
+            elif v == "resolved":
+                resolved += 1
+            if len(recent_fb) < 8:
+                recent_fb.append(
+                    {
+                        "id": item["id"],
+                        "equip_id": item["equip_id"],
+                        "check_item": item["check_item"],
+                        "part_model": item.get("part_model"),
+                        "verdict": v,
+                        "verdict_label": item["verdict_label"],
+                        "note": item.get("note") or "",
+                        "risk_score": item.get("risk_score"),
+                        "created_by": item.get("created_by"),
+                        "created_at": item["created_at"],
+                    }
+                )
+            mk = (str(item["equip_id"]), str(item["check_item"]))
+            if mk not in machine_map:
+                machine_map[mk] = {
+                    "equip_id": item["equip_id"],
+                    "check_item": item["check_item"],
+                    "part_model": item.get("part_model") or "",
+                    "total_feedback": 0,
+                    "confirmed_count": 0,
+                    "resolved_count": 0,
+                    "false_positive_count": 0,
+                    "latest_verdict": v,
+                    "latest_verdict_label": item["verdict_label"],
+                    "latest_note": item.get("note") or "",
+                    "latest_at": item["created_at"],
+                }
+            entry = machine_map[mk]
+            entry["total_feedback"] += 1
+            if v == "confirmed":
+                entry["confirmed_count"] += 1
+            elif v == "resolved":
+                entry["resolved_count"] += 1
+            elif v == "false_positive":
+                entry["false_positive_count"] += 1
+
+        total_fb = len(fb_rows)
+        effective_cnt = confirmed + resolved
+        verified_precision_pct = round(effective_cnt / total_fb * 100.0, 1) if total_fb > 0 else None
+        top_machines = sorted(
+            machine_map.values(),
+            key=lambda x: (-(x["confirmed_count"] + x["resolved_count"]), -x["total_feedback"], x["equip_id"]),
+        )[:6]
+
+        # 统计定时巡检中 ML 雷达前置触发与平稳跳过次数
+        run_rows = conn.execute(
+            "SELECT logs_json, status, started_at FROM scheduled_task_runs WHERE started_at >= ? ORDER BY started_at DESC LIMIT 500",
+            (cutoff,),
+        ).fetchall()
+        radar_scans = 0
+        radar_calm_skips = 0
+        radar_triggered = 0
+        for rr in run_rows:
+            raw_logs = rr["logs_json"]
+            if not raw_logs or "ml_radar" not in raw_logs:
+                continue
+            try:
+                lg = json.loads(raw_logs)
+            except Exception:
+                continue
+            mr = lg.get("ml_radar")
+            if not isinstance(mr, dict) or not mr.get("enabled"):
+                continue
+            radar_scans += 1
+            if lg.get("skipped_llm") or int(mr.get("triggered_count") or 0) == 0:
+                radar_calm_skips += 1
+            else:
+                radar_triggered += 1
+
+        return {
+            "days": days_n,
+            "total_feedback": total_fb,
+            "confirmed_count": confirmed,
+            "resolved_count": resolved,
+            "false_positive_count": false_pos,
+            "verified_precision_pct": verified_precision_pct,
+            "radar_scans_total": radar_scans,
+            "radar_calm_skips": radar_calm_skips,
+            "radar_triggered_runs": radar_triggered,
+            "top_flagged_machines": top_machines,
+            "recent_feedback": recent_fb,
+        }
     finally:
         conn.close()

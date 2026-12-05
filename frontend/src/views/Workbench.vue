@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { getMLForecast, getMLStatus, submitMLFeedback, trainMLModels } from '../api/client'
+import {
+  getMLForecast,
+  getMLRoi,
+  getMLStatus,
+  submitMLFeedback,
+  trainMLModels,
+  updateMLRetrainSchedule,
+} from '../api/client'
 import { hasPerm } from '../stores/auth'
 import { setInvestigationContext } from '../stores/session'
 
@@ -11,10 +18,15 @@ const loading = ref(false)
 const training = ref(false)
 const error = ref('')
 const feedback = ref('')
+const confirmedRowFor8D = ref<any | null>(null)
 
 const trained = ref(false)
 const summary = ref<any>(null)
 const forecast = ref<any>(null)
+const roiDays = ref<7 | 30>(30)
+const roiData = ref<any>(null)
+const trainingRuns = ref<any[]>([])
+const retrainCfg = ref<any>(null)
 
 const itemFilter = ref<string>('all')
 const levelFilter = ref<string>('all')
@@ -26,6 +38,26 @@ const fbVerdict = ref<'confirmed' | 'false_positive' | 'resolved'>('confirmed')
 const fbNote = ref('')
 const fbSyncMemory = ref(true)
 const fbSaving = ref(false)
+
+// 自动滚动重训 & 精度历史弹窗
+const retrainModalOpen = ref(false)
+const retrainSaving = ref(false)
+const retrainForm = reactive({
+  enabled: false,
+  frequency: 'weekly' as 'daily' | 'weekly',
+  weekday: 'sun',
+  run_time: '03:00',
+  pages_per_process: 35,
+})
+const WEEKDAY_OPTS = [
+  { id: 'sun', label: '周日' },
+  { id: 'mon', label: '周一' },
+  { id: 'tue', label: '周二' },
+  { id: 'wed', label: '周三' },
+  { id: 'thu', label: '周四' },
+  { id: 'fri', label: '周五' },
+  { id: 'sat', label: '周六' },
+]
 
 const canTrain = computed(() => hasPerm('schedule:write'))
 
@@ -56,9 +88,10 @@ async function loadAll() {
   loading.value = true
   error.value = ''
   try {
-    const [st, fc] = await Promise.all([
+    const [st, fc, roi] = await Promise.all([
       getMLStatus(),
       getMLForecast({ top_k: 60 }),
+      getMLRoi(roiDays.value),
     ])
     if (st.ok) {
       trained.value = !!st.data?.trained
@@ -68,11 +101,75 @@ async function loadAll() {
       forecast.value = fc.data || null
       if (!summary.value && fc.data?.summary) summary.value = fc.data.summary
     }
+    if (roi.ok && roi.data) {
+      roiData.value = roi.data.roi || null
+      trainingRuns.value = roi.data.training_runs || []
+      retrainCfg.value = roi.data.retrain_schedule || null
+    }
   } catch (e: any) {
     error.value = e?.response?.data?.message || e?.message || '无法加载机器学习预测状态'
   } finally {
     loading.value = false
   }
+}
+
+async function switchRoiDays(d: 7 | 30) {
+  if (roiDays.value === d) return
+  roiDays.value = d
+  try {
+    const roi = await getMLRoi(d)
+    if (roi.ok && roi.data) {
+      roiData.value = roi.data.roi || null
+      trainingRuns.value = roi.data.training_runs || []
+      retrainCfg.value = roi.data.retrain_schedule || null
+    }
+  } catch {
+    // 静默忽略切换失败
+  }
+}
+
+function openRetrainModal() {
+  const cfg = retrainCfg.value
+  retrainForm.enabled = !!cfg?.enabled
+  retrainForm.frequency = cfg?.frequency === 'daily' ? 'daily' : 'weekly'
+  retrainForm.weekday = cfg?.weekday || 'sun'
+  retrainForm.run_time = cfg?.run_time || '03:00'
+  retrainForm.pages_per_process = Number(cfg?.pages_per_process || 35)
+  retrainModalOpen.value = true
+}
+
+async function onSaveRetrainSchedule() {
+  if (retrainSaving.value || !canTrain.value) return
+  retrainSaving.value = true
+  error.value = ''
+  try {
+    const res = await updateMLRetrainSchedule({
+      enabled: retrainForm.enabled,
+      frequency: retrainForm.frequency,
+      weekday: retrainForm.weekday,
+      run_time: retrainForm.run_time,
+      pages_per_process: retrainForm.pages_per_process,
+    })
+    if (!res.ok) {
+      error.value = res.message || '保存自动重训计划失败'
+      return
+    }
+    retrainCfg.value = res.data?.config || retrainCfg.value
+    feedback.value = res.message || '已更新自动滚动重训计划'
+    retrainModalOpen.value = false
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '保存自动重训计划失败'
+  } finally {
+    retrainSaving.value = false
+  }
+}
+
+function askAiFor8D(row: any, extraNote = '') {
+  const note = (extraNote || row.latest_feedback?.note || '').trim()
+  const noteTxt = note ? `（现场核查现象：${note}）` : ''
+  const prompt = `请为已确认真异常的机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）生成标准 8D 异常报告初稿（D1–D5）${noteTxt}：核查同型号机台实测对比与受影响批次/工单范围，按 D1 团队与问题描述、D2 现象定量表征、D3 临时围堵措施（ICA）、D4 潜在根因分析（结合知识库 SOP，注明待现场验证）、D5 纠正措施与验证计划完整输出。`
+  setInvestigationContext({ prompt, riskTitle: `${row.equip_id} 8D 异常报告初稿`, object: row.equip_id })
+  router.push('/')
 }
 
 async function onRetrain() {
@@ -134,6 +231,7 @@ async function onSubmitFeedback() {
       return
     }
     feedback.value = res.message || '已记录现场核查结论'
+    confirmedRowFor8D.value = fbVerdict.value === 'confirmed' ? { ...row, _note: fbNote.value.trim() } : null
     fbModalRow.value = null
     await loadAll()
   } catch (e: any) {
@@ -201,6 +299,9 @@ onMounted(() => {
         </p>
       </div>
       <div class="ml-actions">
+        <button class="btn ghost" type="button" @click="openRetrainModal">
+          重训计划与历史
+        </button>
         <button class="btn ghost" type="button" :disabled="loading" @click="loadAll">
           {{ loading ? '刷新中…' : '刷新数据' }}
         </button>
@@ -210,8 +311,65 @@ onMounted(() => {
       </div>
     </header>
 
-    <p v-if="feedback" class="ml-banner ok" :class="{ 'is-pulsing': training }">{{ feedback }}</p>
+    <div v-if="feedback" class="ml-banner ok" :class="{ 'is-pulsing': training }">
+      <span>{{ feedback }}</span>
+      <button
+        v-if="confirmedRowFor8D"
+        type="button"
+        class="banner-8d-btn"
+        @click="askAiFor8D(confirmedRowFor8D, confirmedRowFor8D._note || '')"
+      >
+        为 {{ confirmedRowFor8D.equip_id }} 一键生成 8D 初稿 →
+      </button>
+    </div>
     <p v-if="error" class="ml-banner err">{{ error }}</p>
+
+    <!-- 0. 预警成效与 ROI 概览条 -->
+    <section class="roi-sec" data-qa="ml-roi-strip">
+      <div class="roi-head">
+        <span class="roi-title">预警闭环成效（近 {{ roiDays }} 天）</span>
+        <div class="seg seg-sm">
+          <button type="button" :class="{ on: roiDays === 7 }" @click="switchRoiDays(7)">近 7 天</button>
+          <button type="button" :class="{ on: roiDays === 30 }" @click="switchRoiDays(30)">近 30 天</button>
+        </div>
+      </div>
+      <div v-if="loading && !roiData" class="roi-grid">
+        <div v-for="n in 4" :key="n" class="roi-card">
+          <span class="sk-bar" style="width: 82px; height: 11px"></span>
+          <span class="sk-bar" style="width: 68px; height: 22px; margin-top: 8px"></span>
+          <span class="sk-bar" style="width: 130px; height: 10px; margin-top: 8px"></span>
+        </div>
+      </div>
+      <div v-else class="roi-grid">
+        <div class="roi-card">
+          <span class="roi-l">现场核查闭环</span>
+          <strong class="roi-v">{{ roiData?.total_feedback ?? 0 }} 次</strong>
+          <span class="roi-sub">真异常 {{ roiData?.confirmed_count ?? 0 }} · 已处置 {{ roiData?.resolved_count ?? 0 }} · 误报 {{ roiData?.false_positive_count ?? 0 }}</span>
+        </div>
+        <div class="roi-card">
+          <span class="roi-l">现场确认有效率</span>
+          <strong class="roi-v" :class="{ good: (roiData?.verified_precision_pct ?? 0) >= 70 }">
+            {{ roiData?.verified_precision_pct != null ? roiData.verified_precision_pct + '%' : '待核查积累' }}
+          </strong>
+          <span class="roi-sub">真异常 + 已处置占全部核查比例</span>
+        </div>
+        <div class="roi-card">
+          <span class="roi-l">ML 雷达自动巡检</span>
+          <strong class="roi-v">{{ roiData?.radar_scans_total ?? 0 }} 次</strong>
+          <span class="roi-sub">平稳跳过 {{ roiData?.radar_calm_skips ?? 0 }} 次（省算力）· 唤醒深查 {{ roiData?.radar_triggered_runs ?? 0 }} 次</span>
+        </div>
+        <div class="roi-card roi-card-act" @click="openRetrainModal" role="button" tabindex="0">
+          <span class="roi-l">定时滚动重训</span>
+          <strong class="roi-v" :class="{ good: retrainCfg?.enabled }">
+            {{ retrainCfg?.enabled ? '已开启' : '未开启' }}
+          </strong>
+          <span class="roi-sub">
+            <template v-if="retrainCfg?.enabled">{{ retrainCfg.schedule_label }} · 已记录 {{ trainingRuns.length }} 次</template>
+            <template v-else>点击配置周期重训 · 已记录 {{ trainingRuns.length }} 次</template>
+          </span>
+        </div>
+      </div>
+    </section>
 
     <!-- 1. 实时机台过程风险预警榜（置顶：QE 进页面先看重点机台） -->
     <section class="ml-sec">
@@ -330,6 +488,12 @@ onMounted(() => {
                   <div class="row-ops">
                     <button type="button" class="ai-link" @click="askAiToInvestigate(r)">AI 排查</button>
                     <button type="button" class="fb-link" @click="openFeedback(r)">现场核查</button>
+                    <button
+                      v-if="r.latest_feedback?.verdict === 'confirmed'"
+                      type="button"
+                      class="d8-link"
+                      @click="askAiFor8D(r)"
+                    >生成 8D 初稿</button>
                   </div>
                 </td>
               </tr>
@@ -477,6 +641,110 @@ onMounted(() => {
           <button type="button" class="btn ghost" :disabled="fbSaving" @click="fbModalRow = null">取消</button>
           <button type="button" class="btn primary" :disabled="fbSaving" @click="onSubmitFeedback">
             {{ fbSaving ? '提交中…' : '提交核查结论' }}
+          </button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- 4. 自动滚动重训计划与历次精度历史弹窗 -->
+    <div v-if="retrainModalOpen" class="fb-mask" @click.self="!retrainSaving && (retrainModalOpen = false)">
+      <div class="fb-dlg fb-dlg-wide" role="dialog" aria-modal="true">
+        <header class="fb-head">
+          <div>
+            <h3>模型自动滚动重训与精度历史（MLOps）</h3>
+            <p>随产线新料号与工艺切换定期重训三项模型，防止模型随时间老化</p>
+          </div>
+          <button type="button" class="icon-btn" :disabled="retrainSaving" @click="retrainModalOpen = false">×</button>
+        </header>
+        <div class="fb-body">
+          <div class="rt-form">
+            <div class="fb-field">
+              <span>定时自动滚动重训</span>
+              <div class="seg">
+                <button type="button" :disabled="!canTrain" :class="{ on: !retrainForm.enabled }" @click="retrainForm.enabled = false">关闭</button>
+                <button type="button" :disabled="!canTrain" :class="{ on: retrainForm.enabled }" @click="retrainForm.enabled = true">开启自动重训</button>
+              </div>
+            </div>
+            <div v-if="retrainForm.enabled" class="rt-grid">
+              <div class="fb-field">
+                <span>重训周期</span>
+                <div class="seg">
+                  <button type="button" :disabled="!canTrain" :class="{ on: retrainForm.frequency === 'weekly' }" @click="retrainForm.frequency = 'weekly'">每周</button>
+                  <button type="button" :disabled="!canTrain" :class="{ on: retrainForm.frequency === 'daily' }" @click="retrainForm.frequency = 'daily'">每天</button>
+                </div>
+              </div>
+              <label v-if="retrainForm.frequency === 'weekly'" class="fb-field">
+                <span>执行星期</span>
+                <select v-model="retrainForm.weekday" :disabled="!canTrain" class="rt-input">
+                  <option v-for="w in WEEKDAY_OPTS" :key="w.id" :value="w.id">{{ w.label }}</option>
+                </select>
+              </label>
+              <label class="fb-field">
+                <span>执行时间（北京时间）</span>
+                <input type="time" v-model="retrainForm.run_time" :disabled="!canTrain" class="rt-input" />
+              </label>
+              <label class="fb-field">
+                <span>拉取历史页数（10–80）</span>
+                <input type="number" min="10" max="80" step="5" v-model.number="retrainForm.pages_per_process" :disabled="!canTrain" class="rt-input" />
+              </label>
+            </div>
+            <p v-if="retrainCfg?.next_run_time_shanghai && retrainForm.enabled" class="rt-hint">
+              下次计划重训：{{ retrainCfg.next_run_time_shanghai.slice(0, 16).replace('T', ' ') }}
+            </p>
+          </div>
+
+          <div class="rt-history">
+            <div class="mc-feat-title">历次训练精度演变（最近 {{ trainingRuns.length }} 次）</div>
+            <div class="rt-table-wrap">
+              <table class="rt-table">
+                <thead>
+                  <tr>
+                    <th>训练时间</th>
+                    <th>方式</th>
+                    <th>有效样本</th>
+                    <th>WP100g 准确率 / 误差</th>
+                    <th>BS250G 误差</th>
+                    <th>BS5KG 排序 AUC</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="run in trainingRuns" :key="run.id">
+                    <td>{{ fmtTime(run.created_at) }}</td>
+                    <td>{{ run.trigger_label }}</td>
+                    <td>{{ run.valid_record_count }} 卡</td>
+                    <td>
+                      <template v-if="run.metrics?.WP100g">
+                        {{ run.metrics.WP100g.low_margin_accuracy_pct ?? '—' }}% / ±{{ run.metrics.WP100g.fmin_mape_pct ?? '—' }}%
+                      </template>
+                      <template v-else>—</template>
+                    </td>
+                    <td>
+                      <template v-if="run.metrics?.BS250G">±{{ run.metrics.BS250G.fmin_mape_pct ?? '—' }}%</template>
+                      <template v-else>—</template>
+                    </td>
+                    <td>
+                      <template v-if="run.metrics?.BS5KG">{{ run.metrics.BS5KG.low_margin_auc ?? '—' }}</template>
+                      <template v-else>—</template>
+                    </td>
+                    <td>
+                      <span class="rt-st" :class="run.status === 'succeeded' ? 'ok' : 'err'">
+                        {{ run.status === 'succeeded' ? '成功' : '失败' }}
+                      </span>
+                    </td>
+                  </tr>
+                  <tr v-if="!trainingRuns.length">
+                    <td colspan="7" class="empty-td" style="padding: 16px">暂无训练历史，点击页面右上角「拉取最新 MOM 重训」后将自动记录。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <footer class="fb-foot">
+          <button type="button" class="btn ghost" :disabled="retrainSaving" @click="retrainModalOpen = false">关闭</button>
+          <button v-if="canTrain" type="button" class="btn primary" :disabled="retrainSaving" @click="onSaveRetrainSchedule">
+            {{ retrainSaving ? '保存中…' : '保存重训计划' }}
           </button>
         </footer>
       </div>
@@ -683,4 +951,66 @@ onMounted(() => {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.72; }
 }
+
+/* ROI 成效概览条、8D 快捷入口与自动重训弹窗 */
+.ml-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.banner-8d-btn {
+  border: 1px solid #1b7f4d;
+  background: #fff;
+  color: #1b7f4d;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.banner-8d-btn:hover { background: #1b7f4d; color: #fff; }
+.roi-sec { margin-bottom: 20px; }
+.roi-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.roi-title { font-size: 13px; font-weight: 600; color: var(--muted); }
+.seg-sm button { padding: 3px 9px; font-size: 11.5px; }
+.roi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.roi-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.roi-card-act { cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+.roi-card-act:hover { border-color: var(--brand, #163a5f); box-shadow: 0 2px 8px rgba(22, 58, 95, 0.08); }
+.roi-l { font-size: 12px; color: var(--muted); }
+.roi-v { font-size: 20px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.roi-v.good { color: #1b7f4d; }
+.roi-sub { font-size: 11.5px; color: var(--muted); }
+.d8-link {
+  border: 0;
+  background: none;
+  color: #c0392b;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  padding: 0;
+}
+.d8-link:hover { text-decoration: underline; }
+.fb-dlg-wide { max-width: 720px; }
+.rt-form { display: flex; flex-direction: column; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.rt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.rt-input { height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; background: #fff; color: var(--ink); }
+.rt-hint { margin: 0; font-size: 12px; color: #1b7f4d; }
+.rt-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+.rt-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.rt-table th, .rt-table td { padding: 7px 9px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.rt-table th { background: #f8fafc; color: var(--muted); font-weight: 600; }
+.rt-table tbody tr:last-child td { border-bottom: none; }
+.rt-st { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+.rt-st.ok { background: #e8f5ee; color: #1b7f4d; }
+.rt-st.err { background: #fdecec; color: #c0392b; }
 </style>

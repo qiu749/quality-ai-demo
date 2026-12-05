@@ -510,6 +510,8 @@ def train_real_process_models(
     refresh_snapshot: bool = True,
     pages_per_process: int = 35,
     provider=None,
+    trigger: str = "manual",
+    created_by: str | None = None,
 ) -> dict[str, Any]:
     """拉取/读取真实 MOM 样本，为 WP100g / BS250G / BS5KG 各自独立训练、验证并保存模型包。"""
     snapshot_meta: dict[str, Any] = {}
@@ -560,6 +562,34 @@ def train_real_process_models(
         "methodology": "分检验项独立建模：经验贝叶斯同型号收缩基线 + 正则化残差 HistGradientBoosting（P50 预测 + P15 保守下界分位数）+ 无监督 EWMA/CUSUM/IsolationForest 机台漂移监控；全部指标均为严格未来 20% 时间留出集结果。",
     }
     _summary_path().write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 写入 MLOps 训练历史台账，便于追踪历次滚动重训的样本量与验证精度演变
+    try:
+        from app.db import copilot as conv_store
+
+        compact_m: dict[str, Any] = {}
+        for k, rep in trained_reports.items():
+            m = rep.get("metrics") or {}
+            compact_m[k] = {
+                "n_total": rep.get("n_total"),
+                "fmin_mape_pct": m.get("fmin_mape_pct"),
+                "fmin_within_15_pct": m.get("fmin_within_15_pct"),
+                "p15_coverage": m.get("p15_coverage"),
+                "low_margin_auc": m.get("low_margin_auc"),
+                "low_margin_accuracy_pct": m.get("low_margin_accuracy_pct"),
+                "fmin_r2": m.get("fmin_r2"),
+            }
+        conv_store.record_ml_training_run(
+            model_version=MODEL_VERSION,
+            trigger=trigger,
+            valid_record_count=int(len(df)),
+            time_start=summary["time_start"],
+            time_end=summary["time_end"],
+            metrics_snapshot=compact_m,
+            status="succeeded",
+            created_by=created_by,
+        )
+    except Exception:
+        pass
     return summary
 
 

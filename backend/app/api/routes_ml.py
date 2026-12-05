@@ -44,6 +44,14 @@ class MLFeedbackRequest(BaseModel):
     sync_memory: bool = True
 
 
+class MLRetrainScheduleRequest(BaseModel):
+    enabled: bool = False
+    frequency: Literal["daily", "weekly"] = "weekly"
+    weekday: Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"] = "sun"
+    run_time: str = Field(default="03:00", min_length=4, max_length=8)
+    pages_per_process: int = Field(default=35, ge=10, le=80)
+
+
 @router.get("/ml/status")
 def ml_status(user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
     ensure_scenario_access(user, "led")
@@ -171,11 +179,14 @@ async def ml_train(
     user: AuthUser = Depends(require_perm(PERM_SCHEDULE_WRITE)),
 ):
     ensure_scenario_access(user, "led")
+    actor = user.username if user.auth_enabled else "engineer"
     try:
         summary = await asyncio.to_thread(
             train_real_process_models,
             refresh_snapshot=req.refresh_snapshot,
             pages_per_process=req.pages_per_process,
+            trigger="manual",
+            created_by=actor,
         )
     except Exception as exc:  # noqa: BLE001
         return fail(f"真实 MOM 模型训练失败：{exc}", status_code=400)
@@ -189,3 +200,82 @@ async def ml_train(
             request=request,
         )
     return ok(summary, message=f"已完成真实 MOM 三项独立模型训练（有效样本 {summary.get('valid_record_count')} 条）", disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.get("/ml/roi")
+def ml_roi_overview(
+    days: int = Query(default=30, ge=1, le=365),
+    user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
+):
+    """返回近 N 天 ML 预警成效、现场核查有效率、雷达巡检省算力统计、自动重训计划与训练历史。"""
+    ensure_scenario_access(user, "led")
+    from app.core.scheduler import public_ml_retrain_config
+    from app.db import copilot as conv_store
+
+    roi = conv_store.get_ml_roi_summary(days=days)
+    runs = conv_store.list_ml_training_runs(limit=12)
+    retrain_cfg = public_ml_retrain_config()
+    return ok(
+        {
+            "roi": roi,
+            "training_runs": runs,
+            "retrain_schedule": retrain_cfg,
+        },
+        disclaimer=COPILOT_DISCLAIMER,
+    )
+
+
+@router.get("/ml/retrain-schedule")
+def ml_retrain_schedule_get(user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
+    ensure_scenario_access(user, "led")
+    from app.core.scheduler import public_ml_retrain_config
+    from app.db import copilot as conv_store
+
+    return ok(
+        {
+            "config": public_ml_retrain_config(),
+            "training_runs": conv_store.list_ml_training_runs(limit=12),
+        },
+        disclaimer=COPILOT_DISCLAIMER,
+    )
+
+
+@router.put("/ml/retrain-schedule")
+def ml_retrain_schedule_put(
+    req: MLRetrainScheduleRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_SCHEDULE_WRITE)),
+):
+    ensure_scenario_access(user, "led")
+    from app.core.schedule_policy import format_run_time
+    from app.core.scheduler import public_ml_retrain_config, start_scheduler, sync_ml_retrain_job
+    from app.db import copilot as conv_store
+
+    actor = user.username if user.auth_enabled else "engineer"
+    saved = conv_store.save_ml_retrain_config(
+        {
+            "enabled": req.enabled,
+            "frequency": req.frequency,
+            "weekday": req.weekday,
+            "run_time": format_run_time(req.run_time),
+            "pages_per_process": req.pages_per_process,
+        },
+        updated_by=actor,
+    )
+    start_scheduler()
+    sync_ml_retrain_job(saved)
+    pub = public_ml_retrain_config(saved)
+    if user.auth_enabled:
+        record_audit(
+            user,
+            action="ml.update_retrain_schedule",
+            resource_type="ml_retrain_config",
+            resource_id="default",
+            detail={"enabled": pub["enabled"], "schedule": pub["schedule_label"], "pages": pub["pages_per_process"]},
+            request=request,
+        )
+    return ok(
+        {"config": pub},
+        message=("已开启自动滚动重训：" + pub["schedule_label"]) if pub["enabled"] else "已关闭自动滚动重训",
+        disclaimer=COPILOT_DISCLAIMER,
+    )

@@ -180,6 +180,7 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - **结构**：
      * 第一行：`报告标题：<6~22字紧扣主题的正式中文标题>`
      * 正文：用 `##` 分 2～3 个紧凑小节（如单机排查：`## 核心定性`、`## 同型号实测对比`、`## 线材批次与历史记录`；全厂巡检：`## 整体态势`、`## 重点过程风险`）
+     * **8D 异常报告初稿模式**：当用户要求生成「8D 报告 / 8D 初稿」时，篇幅可放宽至 550～850 字，严格按标准工业 8D 章节组织：`## D1 团队与问题描述`、`## D2 现象定量表征`（附同型号实测对比表）、`## D3 临时围堵措施（ICA）`（列出查到的具体工单/批次范围与加严抽检规则）、`## D4 潜在根因分析（待现场验证）`（结合知识库 SOP 列出待核实假设，未核实不得写成既定根因）、`## D5 纠正措施与验证计划`（含验收标准），并在末尾 `## 建议措施` 列出 3～4 条立即可执行的围堵与验证动作。
      * 末尾：`## 建议措施`（3～4 条 `- ` 开头的可执行现场动作，不夹带免责括注）。"""
 
 
@@ -416,6 +417,12 @@ def _formal_fallback_title(scenario: str, task: str) -> str:
         return clean
     m_eq = re.search(r"\b(G\d[A-Z0-9]{4,}|WB-\d+|EQ-\d+|DB-\d+)\b", clean, re.I)
     m_ci = re.search(r"\b(WP100g|BS250G|BS5KG)\b", clean, re.I)
+    if "8d" in clean.lower():
+        if m_eq:
+            eq = m_eq.group(1).upper()
+            ci = f"（{m_ci.group(1)}）" if m_ci else ""
+            return f"{eq}{ci} 8D 异常报告初稿"
+        return f"{scene_prefix} 8D 异常报告初稿"
     if m_eq:
         eq = m_eq.group(1).upper()
         ci = f"（{m_ci.group(1)}）" if m_ci else ""

@@ -118,6 +118,27 @@ export async function listMLFeedback(params: Record<string, unknown> = {}) {
   return data
 }
 
+export async function getMLRoi(days = 30) {
+  const { data } = await api.get<Envelope<any>>('/ml/roi', { params: { days } })
+  return data
+}
+
+export async function getMLRetrainSchedule() {
+  const { data } = await api.get<Envelope<any>>('/ml/retrain-schedule')
+  return data
+}
+
+export async function updateMLRetrainSchedule(payload: {
+  enabled: boolean
+  frequency: 'daily' | 'weekly'
+  weekday: string
+  run_time: string
+  pages_per_process: number
+}) {
+  const { data } = await api.put<Envelope<any>>('/ml/retrain-schedule', payload)
+  return data
+}
+
 export async function getSamples(params: Record<string, unknown>) {
   const { data } = await api.get<Envelope<any>>('/samples', { params })
   return data
