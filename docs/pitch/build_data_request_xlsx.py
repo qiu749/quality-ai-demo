@@ -1,7 +1,5 @@
-"""生成素雅商务版《质量 AI 助手 · 数据需求清单.xlsx》
-- Sheet 1「数据需求清单」：按 P0(必拿) / P1(增强预测与根因) / P2(闭环回溯) 列出 8 类核心数据、关键字段、时间范围、提供方式、状态下拉
-- Sheet 2「对接方式与安全约定」：明确只读接入的 3 种方式（先给离线表最省事）与脱敏边界
-- 严格素雅黑白灰排版，A4 横向打印自适应
+"""生成素雅商务版《运营管理中心交流调研·资料与数据需求清单.xlsx》
+聚焦运营管理中心自身掌握的经营指标、质量成本、现行报表、客诉台账、重点产品优先级与试点口径（不混入 IT 底层设备数采项）。
 """
 
 from __future__ import annotations
@@ -13,99 +11,63 @@ import xlsxwriter
 HERE = Path(__file__).resolve().parent
 OUT_XLSX = HERE / "质量AI数据需求清单.xlsx"
 
-DATA_ROWS = [
+OPS_ROWS = [
     (
         "01",
-        "P0 必拿",
-        "过程抽检 / 实测原始数据",
-        "MOM / QMS",
-        "检验时间、车间/产线、工序、检验项、机台号、产品型号/料号、工单号、批次号、实测值（单点/最低/均值）、规格上下限（LSL/USL）、判定结果（OK/NG）",
-        "近 3–6 个月历史 + 每日增量",
-        "提前预警机台下漂与波动、同款机台横向对比（注：LED 推拉力已通，需确认试点其他工序）",
-        "IT / 品质部",
+        "必拿",
+        "各车间质量 KPI 目标与红线标准",
+        "按车间/工序/产品线的目标良率、不良率红线、一次合格率及预警阈值口径",
+        "对齐系统风险预警红线与首页看板达标判断",
+        "Excel / 考核口径表",
     ),
     (
         "02",
-        "P0 必拿",
-        "产线良率与不良明细数据",
-        "MES / QMS",
-        "日期/班次、车间/产线、工序、机台号、产品型号、工单号、投入数、良品数、不良数、不良代码、不良现象描述",
-        "近 3–6 个月历史 + 每班/每日增量",
-        "良率突降五步排查、早班自动巡检与多机台横向对标",
-        "IT / 生产部",
+        "必拿",
+        "现行运营质量报表样本（2–3 份）",
+        "日常质量早报、周报、月度经营分析会质量页（可脱敏）",
+        "直接配进「技能库」模板，让 AI 输出格式贴合管理层阅读习惯",
+        "Excel / PPT / Word",
     ),
     (
         "03",
-        "P0 必拿",
-        "产品检验规格与公差标准表",
-        "QMS / ERP",
-        "产品型号/料号、工序、检验项目、规格下限（LSL）、规格上限（USL）、目标值、单位、抽检频次/样本量",
-        "当前生效全量（变更时同步）",
-        "准确计算每台机台的安全裕量与触限倒计时，防止混规格误判",
-        "品质部 / 工程部",
+        "必拿",
+        "质量损失与成本统计（报废 / 返工 / 客诉）",
+        "近 3–6 个月各车间报废、返工、退换货或索赔汇总统计（金额可脱敏或给区间/占比）",
+        "定位损失最大的优先试点车间，并作为后续成效复盘的对比基准",
+        "Excel 汇总表",
     ),
     (
         "04",
-        "P1 增强",
-        "关键耗材更换与设备保养记录",
-        "EAM / MES",
-        "机台号、耗材类型（瓷嘴/钢网/吸嘴等）、更换时间、换前使用时长或打点次数、保养/维修类型、维修现象",
-        "近 3–6 个月历史 + 每日增量",
-        "区分“新耗材磨合期”与“真退化”，大幅降低误报率并提升预测准度",
-        "设备部 / IT",
+        "必拿",
+        "重点产品 / 重点客户 / 高风险订单优先级",
+        "近期大客户重点机型、高价值产品、新导入量产型号清单（客户名可编码脱敏）",
+        "为高优先级产品设置更高预警权重，重点保障不流出异常",
+        "Excel 清单",
     ),
     (
         "05",
-        "P1 增强",
-        "关键原材料批次与投料关联",
-        "WMS / MES / IQC",
-        "工单号、机台号、投料时间、物料编码、材料批次号（线材/胶水/锡膏/芯片等）、供应商代码、IQC 来料检验结论",
-        "近 3–6 个月历史 + 每日增量",
-        "异常发生时 30 秒判定是“单机问题”还是“同批原材料问题”",
-        "PMC / 品质 IQC / IT",
+        "必拿",
+        "异常分级、汇报与升级规则",
+        "哪类异常只发一线班组、哪类升级报主管/运营；企微/钉钉推送时间点与闭环时限",
+        "配置「自动巡检」推送策略与「风险事件」超期跟踪规则",
+        "制度文档 / 口头确认",
     ),
     (
         "06",
-        "P1 增强",
-        "设备工艺参数变更 / 调机记录",
-        "EAP / MES（可选）",
-        "机台号、参数名称（功率/压力/温度/时间等）、变更前值、变更后值、变更时间、班次",
-        "近 1–3 个月（无自动采集可暂缓）",
-        "辅助排查异常前是否存在人为调机或参数漂移",
-        "工艺工程部 / IT",
+        "建议提供",
+        "近期客诉 / 退货 / 市场质量反馈台账",
+        "近 3–6 个月重点客诉汇总（涉及型号、现象、根因大类、处理周期，可脱敏）",
+        "沉淀进「知识库」并对照产线预警记录，验证能否提前拦截流出风险",
+        "Excel 台账",
     ),
     (
         "07",
-        "P2 扩展",
-        "历史质量异常单 / 8D / 客诉台账",
-        "QMS / 客服",
-        "异常单号、发现时间、涉及车间/机台/型号/批次、问题描述、根本原因、纠正措施、报废/返工数量（可脱敏）、关闭时间",
-        "近 6 个月典型记录",
-        "用真实历史事故回测提前预警命中率，并沉淀进知识库辅助生成 8D 初稿",
-        "品质部 / 运营管理中心",
+        "会上敲定",
+        "首批试点范围、对接人与验收口径",
+        "确定 1 个试跑车间、2–3 位试用对接人，以及 2 周试跑验收看哪 2–3 个指标",
+        "推进 2 周低风险试跑，并统一顶部「成效看板」复盘标准",
+        "会议纪要确认",
     ),
-    (
-        "08",
-        "P2 扩展",
-        "车间机台台账与班次主数据",
-        "MES / 基础资料",
-        "机台号、所属车间/线别、设备型号、班次时间定义（早/中/晚班）、机台运行状态",
-        "当前生效全量",
-        "支撑按车间权限隔离、按班次出交接简报与设备分组对比",
-        "生产部 / IT",
-    ),
-]
-
-ACCESS_MODES = [
-    ("方式一（验证阶段最推荐）", "离线导出 CSV / Excel 样本", "先提供 P0 项近 3 个月脱敏导出文件，零接口开发成本，1–2 天即可跑通效果验证。"),
-    ("方式二（试跑/上线推荐）", "数据库只读视图 / 只读账号", "IT 开放只读查询视图，系统定时增量拉取，不写回任何业务表，不影响原库性能。"),
-    ("方式三（已有接口复用）", "现有系统只读 REST API", "复用现有 MOM/MES 查询接口（如当前已通的推拉力接口模式），按需查询。"),
-]
-
-SECURITY_RULES = [
-    ("数据流向", "全栈部署在公司内网，只读拉取数据，绝不修改业务单据，绝不触碰设备控制。"),
-    ("脱敏约定", "客户名称、成品条码、物料单价、供应商实名等敏感字段可用内部编码/哈希替代，不影响分析效果。"),
-    ("权限边界", "系统支持按车间隔离与 4 级角色分权，登录、查询、核查、导出操作全记审计日志。"),
 ]
 
 
@@ -115,95 +77,51 @@ def build_xlsx() -> Path:
     # Strict monochrome corporate formats
     f_title = wb.add_format({"bold": True, "font_size": 15, "font_name": "Microsoft YaHei", "font_color": "#111827", "bg_color": "#FFFFFF", "align": "left", "valign": "vcenter", "bottom": 2, "bottom_color": "#111827"})
     f_sub = wb.add_format({"font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#4B5563", "bg_color": "#F9FAFB", "align": "left", "valign": "vcenter", "border": 1, "border_color": "#D1D5DB"})
-    f_sec = wb.add_format({"bold": True, "font_size": 11, "font_name": "Microsoft YaHei", "font_color": "#111827", "bg_color": "#FFFFFF", "align": "left", "valign": "vcenter"})
     f_th = wb.add_format({"bold": True, "font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#111827", "bg_color": "#F3F4F6", "align": "center", "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#9CA3AF"})
     f_c = wb.add_format({"font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#1F2937", "align": "center", "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB"})
     f_cb = wb.add_format({"bold": True, "font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#111827", "align": "center", "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB"})
     f_l = wb.add_format({"font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#374151", "align": "left", "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB"})
     f_lb = wb.add_format({"bold": True, "font_size": 10, "font_name": "Microsoft YaHei", "font_color": "#111827", "align": "left", "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB"})
 
-    # ---------------- Sheet 1: Data Request List ----------------
-    ws = wb.add_worksheet("数据需求清单")
+    ws = wb.add_worksheet("运营管理中心需提供数据")
     ws.set_landscape()
-    ws.fit_to_pages(1, 0)
+    ws.fit_to_pages(1, 1)
     ws.set_row(0, 32)
-    ws.merge_range("A1:K1", "Quality AI Copilot · 数据需求清单（优先拿数用）", f_title)
+    ws.merge_range("A1:I1", "Quality AI Copilot · 运营管理中心需提供的数据与资料清单", f_title)
     ws.set_row(1, 24)
-    ws.merge_range("A2:K2", "原则：先拿 P0（第 1–3 项）即可启动试跑；初期支持离线导出 CSV/Excel 样本（可脱敏），无需改造现有生产系统", f_sub)
+    ws.merge_range("A2:I2", "说明：本表仅列出运营管理中心侧掌握的经营/指标/报表/客诉与管理规则资料（所有敏感字段均可脱敏或用编码替代）", f_sub)
 
     headers = [
         "序号",
         "优先级",
-        "数据名称",
-        "来源系统",
-        "建议提供字段",
-        "时间范围 / 频次",
-        "业务用途",
-        "配合部门",
-        "接入方式",
+        "需提供的数据 / 资料",
+        "具体内容说明",
+        "拿到后的用途",
+        "建议格式",
         "提供状态",
-        "对接人 / 预计日期",
+        "对接人",
+        "预计提供日期 / 备注",
     ]
-    widths = [6, 10, 22, 14, 42, 18, 28, 15, 14, 11, 18]
+    widths = [6, 10, 26, 40, 34, 16, 11, 12, 22]
     ws.set_row(2, 26)
     for ci, (h, w) in enumerate(zip(headers, widths)):
         ws.write(2, ci, h, f_th)
         ws.set_column(ci, ci, w)
     ws.freeze_panes(3, 0)
 
-    for ri, (num, prio, name, sys_src, fields, span, usage, dept) in enumerate(DATA_ROWS, start=3):
-        ws.set_row(ri, 54)
+    for ri, (num, prio, name, detail, usage, fmt) in enumerate(OPS_ROWS, start=3):
+        ws.set_row(ri, 44)
         ws.write(ri, 0, num, f_c)
-        ws.write(ri, 1, prio, f_cb if prio.startswith("P0") else f_c)
+        ws.write(ri, 1, prio, f_cb if prio == "必拿" else f_c)
         ws.write(ri, 2, name, f_lb)
-        ws.write(ri, 3, sys_src, f_c)
-        ws.write(ri, 4, fields, f_l)
-        ws.write(ri, 5, span, f_c)
-        ws.write(ri, 6, usage, f_l)
-        ws.write(ri, 7, dept, f_c)
-        ws.write(ri, 8, "离线导出/只读视图", f_c)
-        ws.write(ri, 9, "待提供", f_c)
-        ws.write(ri, 10, "", f_l)
+        ws.write(ri, 3, detail, f_l)
+        ws.write(ri, 4, usage, f_l)
+        ws.write(ri, 5, fmt, f_c)
+        ws.write(ri, 6, "待提供", f_c)
+        ws.write(ri, 7, "", f_c)
+        ws.write(ri, 8, "", f_l)
 
-    ws.data_validation(f"I4:I{3 + len(DATA_ROWS)}", {"validate": "list", "source": ["离线导出CSV/Excel", "数据库只读视图", "只读API接口", "暂不接入"]})
-    ws.data_validation(f"J4:J{3 + len(DATA_ROWS)}", {"validate": "list", "source": ["待提供", "已提供样本", "已接通只读", "暂不需要"]})
-
-    # ---------------- Sheet 2: Access & Security ----------------
-    ws2 = wb.add_worksheet("对接方式与安全说明")
-    ws2.set_landscape()
-    ws2.fit_to_pages(1, 1)
-    ws2.set_row(0, 30)
-    ws2.merge_range("A1:C1", "数据对接方式与安全边界说明", f_title)
-    ws2.set_column(0, 0, 24)
-    ws2.set_column(1, 1, 26)
-    ws2.set_column(2, 2, 68)
-
-    ws2.set_row(2, 24)
-    ws2.write(2, 0, "一、可选接入方式（按现阶段最省事的选）", f_sec)
-    ws2.set_row(3, 24)
-    for ci, h in enumerate(["阶段建议", "接入方式", "说明"]):
-        ws2.write(3, ci, h, f_th)
-    for ri, (stage, mode, desc) in enumerate(ACCESS_MODES, start=4):
-        ws2.set_row(ri, 34)
-        ws2.write(ri, 0, stage, f_cb)
-        ws2.write(ri, 1, mode, f_lb)
-        ws2.write(ri, 2, desc, f_l)
-
-    ws2.set_row(8, 24)
-    ws2.write(8, 0, "二、数据安全与脱敏约定", f_sec)
-    ws2.set_row(9, 24)
-    for ci, h in enumerate(["安全项", "约定内容", "补充说明"]):
-        ws2.write(9, ci, h, f_th)
-    sec_rows = [
-        ("只读不写回", "只读拉取数据", "全栈内网部署，绝不修改业务单据，绝不触碰机台控制，零停产风险。"),
-        ("敏感字段脱敏", "支持编码替代", "客户名称、成品条码、物料单价、供应商实名等均可脱敏或用内部编号替代。"),
-        ("权限与审计", "按车间分权留痕", "支持只读/分析员/主管/管理员 4 级分权与车间隔离，全部查询与操作记入审计日志。"),
-    ]
-    for ri, (k, v, d) in enumerate(sec_rows, start=10):
-        ws2.set_row(ri, 34)
-        ws2.write(ri, 0, k, f_cb)
-        ws2.write(ri, 1, v, f_lb)
-        ws2.write(ri, 2, d, f_l)
+    ws.data_validation(f"G4:G{3 + len(OPS_ROWS)}", {"validate": "list", "source": ["待提供", "部分提供", "已提供", "暂不提供"]})
 
     wb.close()
     return OUT_XLSX
