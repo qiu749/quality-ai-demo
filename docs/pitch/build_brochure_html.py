@@ -1,5 +1,5 @@
-"""生成极简干货版《产线 AI 质量助理 · 实景产品功能说明》HTML
-（去废话、去营销套话、图为主、字极简；离线内嵌 7 张真实系统界面截图 + 点击放大 + A4 打印）。
+"""生成实用版《Quality AI Copilot 系统使用说明》（去推销，纯操作指南：
+第一部分讲 4 条串联用法，第二部分逐屏讲解 8 个功能界面怎么用，离线内嵌 7 张真实界面截图）。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ SHOTS = HERE / "screenshots"
 OUT_HTML = HERE / "quality-ai-copilot-brochure.html"
 
 
-def img_data_uri(filename: str, max_width: int = 1400, quality: int = 86) -> str:
+def img_data_uri(filename: str, max_width: int = 1440, quality: int = 87) -> str:
     src = SHOTS / filename
     with Image.open(src) as im:
         im = im.convert("RGB")
@@ -28,14 +28,14 @@ def img_data_uri(filename: str, max_width: int = 1400, quality: int = 86) -> str
     return f"data:image/jpeg;base64,{b64}"
 
 
-def shot_box(uri: str, label: str) -> str:
+def ui_figure(uri: str, caption: str) -> str:
     return f"""
       <div class="ui-box">
         <div class="ui-bar">
-          <span class="ui-label">{label}</span>
-          <span class="ui-tip no-print">点击放大</span>
+          <span>{caption}</span>
+          <span class="ui-tip no-print">点击图片可放大</span>
         </div>
-        <img src="{uri}" alt="{label}" class="ui-img" onclick="openLb(this.src, this.alt)" />
+        <img src="{uri}" alt="{caption}" class="ui-img" onclick="openLb(this.src, this.alt)" />
       </div>
     """
 
@@ -43,23 +43,25 @@ def shot_box(uri: str, label: str) -> str:
 def build_html() -> Path:
     u_wb = img_data_uri("01_workbench.png", max_width=1440, quality=88)
     u_rep = img_data_uri("02_report.png", max_width=1440, quality=88)
-    u_sch = img_data_uri("03_schedules.png", max_width=1280, quality=85)
-    u_rsk = img_data_uri("04_risks.png", max_width=1280, quality=85)
-    u_kb = img_data_uri("05_knowledge.png", max_width=1280, quality=85)
-    u_mem = img_data_uri("06_memories.png", max_width=1280, quality=85)
-    u_skl = img_data_uri("07_skills.png", max_width=1280, quality=85)
+    u_sch = img_data_uri("03_schedules.png", max_width=1360, quality=86)
+    u_rsk = img_data_uri("04_risks.png", max_width=1360, quality=86)
+    u_kb = img_data_uri("05_knowledge.png", max_width=1360, quality=86)
+    u_mem = img_data_uri("06_memories.png", max_width=1360, quality=86)
+    u_skl = img_data_uri("07_skills.png", max_width=1360, quality=86)
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>产线 AI 质量助理 · 实景功能说明</title>
+  <title>Quality AI Copilot · 功能界面与串联使用说明</title>
   <style>
     :root {{
       --navy: #0f2942;
       --blue: #2563eb;
+      --blue-bg: #eff6ff;
       --green: #0f766e;
+      --green-bg: #ecfdf5;
       --ink: #1e293b;
       --muted: #64748b;
       --line: #e2e8f0;
@@ -69,336 +71,499 @@ def build_html() -> Path:
     html, body {{
       margin: 0; padding: 0; background: var(--bg); color: var(--ink);
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-      line-height: 1.65;
+      line-height: 1.68;
     }}
     .topbar {{
       position: sticky; top: 0; z-index: 30;
-      background: rgba(15, 41, 66, 0.96); color: #fff;
+      background: #fff; border-bottom: 1px solid var(--line);
     }}
     .topbar-inner {{
       max-width: 1120px; margin: 0 auto; padding: 11px 24px;
       display: flex; justify-content: space-between; align-items: center; gap: 16px;
     }}
-    .brand {{ font-weight: 700; font-size: 15px; }}
-    .nav {{ display: flex; gap: 18px; font-size: 13px; }}
-    .nav a {{ color: rgba(255,255,255,0.85); text-decoration: none; }}
-    .nav a:hover {{ color: #fff; }}
+    .brand {{ font-weight: 700; font-size: 15px; color: var(--navy); }}
+    .nav {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; }}
+    .nav a {{ color: var(--muted); text-decoration: none; }}
+    .nav a:hover {{ color: var(--blue); }}
     .print-btn {{
-      border: 1px solid rgba(255,255,255,0.3); background: rgba(255,255,255,0.12);
-      color: #fff; border-radius: 6px; padding: 5px 12px; font-size: 12.5px; cursor: pointer;
+      border: 1px solid var(--line); background: #fff; color: var(--navy);
+      border-radius: 6px; padding: 5px 12px; font-size: 12.5px; cursor: pointer;
     }}
+    .print-btn:hover {{ background: var(--bg); }}
 
-    .hero {{
-      background: linear-gradient(135deg, #0d2238 0%, #194270 100%);
-      color: #fff; padding: 38px 24px 34px;
+    main {{ max-width: 1120px; margin: 0 auto; padding: 28px 24px 64px; }}
+    .doc-head {{
+      background: #fff; border: 1px solid var(--line); border-radius: 12px;
+      padding: 24px 26px; margin-bottom: 28px;
     }}
-    .hero-inner {{ max-width: 1120px; margin: 0 auto; }}
-    .hero h1 {{ margin: 0 0 10px; font-size: 30px; line-height: 1.25; }}
-    .hero-sub {{ margin: 0 0 22px; font-size: 15px; color: rgba(255,255,255,0.9); max-width: 820px; }}
-    .kpis {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }}
-    .kpi {{
-      background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18);
-      border-radius: 10px; padding: 13px 15px;
-    }}
-    .kpi strong {{ display: block; font-size: 24px; color: #7dd3fc; line-height: 1.2; }}
-    .kpi.g strong {{ color: #6ee7b7; }}
-    .kpi span {{ display: block; margin-top: 4px; font-size: 12.5px; color: rgba(255,255,255,0.86); }}
+    .doc-head h1 {{ margin: 0 0 8px; font-size: 25px; color: var(--navy); }}
+    .doc-head p {{ margin: 0; font-size: 14px; color: var(--muted); }}
 
-    main {{ max-width: 1120px; margin: 0 auto; padding: 28px 24px 60px; }}
     section {{ margin-bottom: 36px; }}
     h2.sec-t {{
-      margin: 0 0 14px; font-size: 20px; color: var(--navy);
+      margin: 0 0 14px; font-size: 19px; color: var(--navy);
       padding-left: 10px; border-left: 4px solid var(--blue);
     }}
 
-    .g2 {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }}
-    .g3 {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }}
-    .g4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }}
-
-    .card {{
-      background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 18px;
+    /* Flow cards */
+    .flow-card {{
+      background: #fff; border: 1px solid var(--line); border-radius: 12px;
+      padding: 18px 20px; margin-bottom: 14px;
     }}
-    .card h3 {{ margin: 0 0 8px; font-size: 16px; color: var(--navy); }}
-    .card-tag {{
-      display: inline-block; font-size: 11.5px; font-weight: 700; color: var(--blue);
-      background: #eff6ff; padding: 2px 8px; border-radius: 4px; margin-bottom: 6px;
+    .flow-title {{
+      font-size: 15px; font-weight: 700; color: var(--navy); margin: 0 0 12px;
+      display: flex; align-items: center; gap: 8px;
     }}
-    .pts {{ margin: 0; padding-left: 18px; font-size: 13.2px; color: var(--ink); }}
-    .pts li {{ margin-bottom: 5px; }}
-    .pts b {{ color: var(--navy); }}
+    .flow-tag {{
+      font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 4px;
+      background: var(--blue-bg); color: var(--blue);
+    }}
+    .flow-tag.g {{ background: var(--green-bg); color: var(--green); }}
+    .chain {{
+      display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px;
+    }}
+    .node {{
+      flex: 1 1 165px; background: var(--bg); border: 1px solid var(--line);
+      border-radius: 8px; padding: 10px 12px;
+    }}
+    .node-page {{
+      font-size: 12px; font-weight: 700; color: var(--blue); margin-bottom: 3px;
+    }}
+    .node-do {{ font-size: 12.6px; color: var(--ink); line-height: 1.5; }}
+    .arrow {{
+      display: flex; align-items: center; font-weight: 700; color: var(--muted);
+      font-size: 15px; padding: 0 2px;
+    }}
+    .branch-note {{
+      margin-top: 10px; padding: 9px 12px; border-radius: 8px;
+      background: #f8fafc; border-left: 3px solid var(--green);
+      font-size: 12.8px; color: var(--ink);
+    }}
 
-    /* Real UI box */
+    /* Screen guide cards */
+    .screen-card {{
+      background: #fff; border: 1px solid var(--line); border-radius: 12px;
+      padding: 20px 22px; margin-bottom: 20px;
+    }}
+    .screen-top {{
+      display: flex; justify-content: space-between; align-items: baseline;
+      flex-wrap: wrap; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
+      margin-bottom: 12px;
+    }}
+    .screen-top h3 {{ margin: 0; font-size: 17.5px; color: var(--navy); }}
+    .entry-pill {{
+      font-size: 12px; color: var(--muted); background: var(--bg);
+      border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px;
+    }}
+    .how-grid {{
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px;
+    }}
+    .how-grid.two {{ grid-template-columns: repeat(2, 1fr); }}
+    .how-box {{
+      background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 11px 13px;
+    }}
+    .how-box strong {{ display: block; font-size: 12.5px; color: var(--navy); margin-bottom: 5px; }}
+    .how-box ul {{ margin: 0; padding-left: 16px; font-size: 12.8px; color: var(--ink); }}
+    .how-box li {{ margin-bottom: 4px; }}
+    .link-line {{
+      margin-top: 10px; font-size: 12.6px; color: var(--green);
+      background: var(--green-bg); padding: 7px 11px; border-radius: 6px;
+    }}
+
     .ui-box {{
-      margin-top: 12px; border: 1px solid #cbd5e1; border-radius: 10px;
-      overflow: hidden; background: #fff;
-      box-shadow: 0 6px 20px rgba(15, 41, 66, 0.08);
+      border: 1px solid #cbd5e1; border-radius: 10px; overflow: hidden; background: #fff;
     }}
     .ui-bar {{
       background: #f1f5f9; border-bottom: 1px solid #e2e8f0;
-      padding: 6px 12px; display: flex; justify-content: space-between; align-items: center;
-      font-size: 12px;
+      padding: 6px 12px; display: flex; justify-content: space-between; font-size: 12px;
+      color: var(--navy); font-weight: 600;
     }}
-    .ui-label {{ font-weight: 600; color: var(--navy); }}
-    .ui-tip {{ font-size: 11px; color: var(--blue); }}
+    .ui-tip {{ font-weight: 500; color: var(--blue); font-size: 11.5px; }}
     .ui-img {{ width: 100%; height: auto; display: block; cursor: zoom-in; }}
-
-    /* Featured full-width module */
-    .feat-card {{
-      background: #fff; border: 1px solid #cbd5e1; border-radius: 12px;
-      padding: 20px; margin-bottom: 18px;
-    }}
-    .feat-head {{
-      display: grid; grid-template-columns: 280px 1fr; gap: 18px; align-items: start;
-    }}
-    .feat-head h3 {{ margin: 4px 0 4px; font-size: 18px; color: var(--navy); }}
-    .feat-head p {{ margin: 0; font-size: 13px; color: var(--muted); }}
-
-    /* Tables */
-    table.tbl {{
-      width: 100%; border-collapse: collapse; font-size: 13px;
-      background: #fff; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
-    }}
-    table.tbl th, table.tbl td {{
-      padding: 9px 12px; border-bottom: 1px solid var(--line); text-align: left;
-    }}
-    table.tbl th {{ background: #f1f5f9; color: var(--navy); font-weight: 700; }}
-    table.tbl tr:last-child td {{ border-bottom: none; }}
-    .win {{ color: var(--green); font-weight: 700; }}
-
-    .metric-box {{
-      background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
-    }}
-    .metric-box strong {{ display: block; font-size: 26px; color: var(--navy); line-height: 1.2; }}
-    .metric-box span {{ display: block; font-size: 12.5px; color: var(--muted); margin-top: 3px; }}
-
-    .step {{ background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }}
-    .step-d {{ font-size: 12px; font-weight: 700; color: var(--blue); margin-bottom: 4px; }}
-    .step h4 {{ margin: 0 0 4px; font-size: 14.5px; color: var(--navy); }}
-    .step p {{ margin: 0; font-size: 12.8px; color: var(--muted); }}
-
-    .cta {{
-      background: var(--navy); color: #fff; border-radius: 12px; padding: 20px 24px;
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
-    }}
-    .cta strong {{ font-size: 16.5px; }}
-    .cta span {{ font-size: 13px; color: rgba(255,255,255,0.85); }}
 
     .lb {{
       position: fixed; inset: 0; z-index: 100; background: rgba(15,23,42,0.88);
       display: none; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
     }}
     .lb.open {{ display: flex; }}
-    .lb img {{ max-width: 95vw; max-height: 86vh; border-radius: 8px; background: #fff; }}
+    .lb img {{ max-width: 95vw; max-height: 88vh; border-radius: 8px; background: #fff; }}
 
-    @media (max-width: 880px) {{
-      .kpis, .g2, .g3, .g4, .feat-head {{ grid-template-columns: 1fr; }}
+    @media (max-width: 860px) {{
+      .how-grid, .how-grid.two {{ grid-template-columns: 1fr; }}
+      .arrow {{ display: none; }}
       .nav {{ display: none; }}
     }}
     @media print {{
       body {{ background: #fff; }}
       .topbar, .no-print, .lb {{ display: none !important; }}
-      .hero, .cta, .ui-bar {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
-      .card, .feat-card, .ui-box, .step {{ break-inside: avoid; page-break-inside: avoid; }}
+      .flow-card, .screen-card, .ui-box {{ break-inside: avoid; page-break-inside: avoid; }}
+      .ui-bar, .how-box, .node, .link-line {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
     }}
   </style>
 </head>
 <body>
   <header class="topbar no-print">
     <div class="topbar-inner">
-      <div class="brand">产线 AI 质量助理 · 实景功能说明</div>
+      <div class="brand">Quality AI Copilot · 系统使用说明</div>
       <nav class="nav">
-        <a href="#impact">效果与实测</a>
-        <a href="#screens">8 大界面实景</a>
-        <a href="#roles">岗位用法</a>
-        <a href="#pilot">2 周试跑</a>
+        <a href="#flows">怎么串起来用</a>
+        <a href="#s1">预测预警</a>
+        <a href="#s2">智能分析</a>
+        <a href="#s3">自动巡检</a>
+        <a href="#s4">风险事件</a>
+        <a href="#s5">知识库</a>
+        <a href="#s6">技能库</a>
+        <a href="#s7">长期记忆</a>
+        <a href="#s8">用户与审计</a>
       </nav>
-      <button class="print-btn" type="button" onclick="window.print()">打印 / 导出 PDF</button>
+      <button class="print-btn" type="button" onclick="window.print()">打印 / 存 PDF</button>
     </div>
   </header>
 
-  <section class="hero">
-    <div class="hero-inner">
-      <h1>产线 AI 质量助理</h1>
-      <p class="hero-sub">
-        连接现有质检数据的网页工具，直接解决 3 件事：<strong>提前标出快不合格的机台</strong>、<strong>30 秒自动查原因写报告</strong>、<strong>定时把异常推到工作群</strong>。零硬件采购、只看不改、不停产。
-      </p>
-      <div class="kpis">
-        <div class="kpi g"><strong>提前 1–3 天</strong><span>在出次品前标记下漂/波动机台</span></div>
-        <div class="kpi"><strong>1 小时 → 30 秒</strong><span>自动对比同款产品机台并出步骤</span></div>
-        <div class="kpi g"><strong>89.1% / 91.2%</strong><span>5,500 条真实历史记录回测准度</span></div>
-        <div class="kpi"><strong>0 元硬件</strong><span>内网部署，只读现有质检数据</span></div>
-      </div>
-    </div>
-  </section>
-
   <main>
-    <!-- 1. 实测数据与时间对比 -->
-    <section id="impact">
-      <h2 class="sec-t">一、效率对比与真实数据回测</h2>
-      <div class="g2" style="margin-bottom: 14px">
-        <table class="tbl">
-          <thead>
-            <tr><th>工作项</th><th>现在耗时</th><th>上线后</th></tr>
-          </thead>
-          <tbody>
-            <tr><td>早班全车间巡查</td><td>40 分钟翻报表</td><td class="win">3 分钟看群提醒</td></tr>
-            <tr><td>查 1 台异常机台原因</td><td>30–60 分钟导表对比</td><td class="win">30 秒自动出报告</td></tr>
-            <tr><td>写异常改善报告初稿</td><td>2–4 小时手工整理</td><td class="win">5 分钟一键生成</td></tr>
-            <tr><td>发现异常时机</td><td>测出不合格之后</td><td class="win">提前 1–3 天预警</td></tr>
-          </tbody>
-        </table>
-        <div class="g3" style="grid-template-columns: 1fr; gap: 10px">
-          <div class="metric-box">
-            <strong>89.1% <span style="display:inline;font-size:13px;color:var(--green)">核心工序一 · 预警准度</span></strong>
-            <span>5,500 条历史数据盲测：报 10 次高风险，约 9 次后续确实偏低。</span>
+    <div class="doc-head">
+      <h1>Quality AI Copilot · 功能界面与串联使用说明</h1>
+      <p>本文只讲两件事：一、日常工作里怎么把几个界面串起来用；二、系统 8 个界面分别在哪、怎么点、互相怎么联动。点击任意截图可放大查看。</p>
+    </div>
+
+    <!-- ==================== 第一部分：串起来怎么用 ==================== -->
+    <section id="flows">
+      <h2 class="sec-t">一、几个界面串起来怎么用？（4 条日常工作动线）</h2>
+
+      <div class="flow-card">
+        <div class="flow-title"><span class="flow-tag">动线 1 · 核心主线</span>日常预警 → 查原因 → 现场核查 → 出 8D 初稿</div>
+        <div class="chain">
+          <div class="node">
+            <div class="node-page">① 自动巡检</div>
+            <div class="node-do">到点（如早 8 点）自动扫描全车间；检出高风险机台后推送到企微/钉钉群。</div>
           </div>
-          <div class="metric-box">
-            <strong>91.2% <span style="display:inline;font-size:13px;color:var(--blue)">核心工序二 · 数值贴近率</span></strong>
-            <span>10 次里有 9 次预测值贴近真实实测，用于提前算清安全余量。</span>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">② ML 预测预警</div>
+            <div class="node-do">打开工作台看排在最前的高风险机台（如 G02022474），点该行「AI 排查」。</div>
           </div>
-          <div class="metric-box">
-            <strong>91 分 <span style="display:inline;font-size:13px;color:var(--navy)">核心工序三 · 风险排序分（满分 100）</span></strong>
-            <span>切换 30%+ 新产品型号后，仍能把高风险机台排在最前。</span>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">③ 智能分析</div>
+            <div class="node-do">自动生成单机报告：对比同款产品其他机台，判断是单机问题还是整批问题，并给出排查步骤。</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">④ 回「预测预警」核查</div>
+            <div class="node-do">现场复测后点「现场核查」，选择「确认真异常 / 标为误报 / 已处置」并写一句现场说明。</div>
+          </div>
+        </div>
+        <div class="branch-note">
+          <strong>核查之后系统会自动分叉联动：</strong>
+          选「标为误报 / 已处置」→ 自动写入 <strong>长期记忆</strong>，并让该机台 <strong>48 小时内不再重复告警</strong>；
+          选「确认真异常」→ 自动写入 <strong>长期记忆</strong>，同时该行出现 <strong>「生成 8D 初稿」</strong> 按钮，点一下跳回 <strong>智能分析</strong> 自动写出 D1–D5 报告初稿。
+        </div>
+      </div>
+
+      <div class="flow-card">
+        <div class="flow-title"><span class="flow-tag">动线 2 · 临时查数</span>主动提问排查 → 自动记入风险台账 → 跟踪闭环</div>
+        <div class="chain">
+          <div class="node">
+            <div class="node-page">① 智能分析</div>
+            <div class="node-do">点「+ 新建分析」，直接打字提问（如“查近 24 小时波动”或“查某台机台”）。</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">② 风险事件</div>
+            <div class="node-do">分析出的异常自动汇总进台账，同一对象重复异常自动合并计数，不会建重复条目。</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">③ 状态流转 / 接力查</div>
+            <div class="node-do">点「查看详情」把状态改为「跟踪中 / 已关闭」；没查透时点「深入分析」带历史证据回到智能分析。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flow-card">
+        <div class="flow-title"><span class="flow-tag g">动线 3 · 前期配置</span>导入厂内规范与模板 → 后续分析自动生效</div>
+        <div class="chain">
+          <div class="node">
+            <div class="node-page">① 知识库</div>
+            <div class="node-do">上传厂里现成的 SOP、检验标准、历史故障案例（PDF/Word/TXT）。</div>
+          </div>
+          <div class="arrow">+</div>
+          <div class="node">
+            <div class="node-page">② 技能库</div>
+            <div class="node-do">启用内置排查套路，或按团队习惯新建固定汇报模板。</div>
+          </div>
+          <div class="arrow">+</div>
+          <div class="node">
+            <div class="node-page">③ 长期记忆</div>
+            <div class="node-do">记录产线背景、个人汇报格式偏好与现场核查结论。</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">④ 自动生效</div>
+            <div class="node-do">之后每次在「智能分析」和「自动巡检」跑报告，系统都会自动检索知识库、套用技能并参考记忆。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flow-card">
+        <div class="flow-title"><span class="flow-tag g">动线 4 · 管理员维护</span>账号权限配置 + 模型定时更新</div>
+        <div class="chain">
+          <div class="node">
+            <div class="node-page">① 用户与审计</div>
+            <div class="node-do">开账号、分角色（只读/员工/主管/管理员）、限定可见车间、查操作审计日志。</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node">
+            <div class="node-page">② 预测预警 · 重训计划</div>
+            <div class="node-do">点顶部「重训计划与历史」，开启每周凌晨自动拉最新数据更新模型，查看历次准度记录。</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 2. 真实系统 8 大功能界面 -->
-    <section id="screens">
-      <h2 class="sec-t">二、系统真实界面与功能清单（全部已开发就绪）</h2>
+    <!-- ==================== 第二部分：8 个界面逐屏操作说明 ==================== -->
+    <section>
+      <h2 class="sec-t">二、8 个功能界面逐屏怎么用</h2>
 
-      <!-- 界面 1：预测预警工作台 -->
-      <article class="feat-card">
-        <div class="feat-head">
-          <div>
-            <span class="card-tag">模块 01 · 顶栏「ML 预测预警」</span>
-            <h3>实时机台风险榜 + 效果账本</h3>
-            <p>每天打开最多的主界面</p>
-          </div>
-          <ul class="pts">
-            <li><b>顶部效果账本</b>：切换近 7/30 天，直接看核查次数、真异常占比、自动巡检省算力次数与定时更新状态。</li>
-            <li><b>机台风险排序</b>：监控 125 台次，按风险分置顶，标出当前值、下一次预测值、合格底线及波动放大倍数。</li>
-            <li><b>每行 3 个操作</b>：点「AI 排查」出对比报告；点「现场核查」标真异常/误报/已处置；确认真异常点「生成 8D 初稿」。</li>
-          </ul>
+      <!-- 1. ML 预测预警 -->
+      <article class="screen-card" id="s1">
+        <div class="screen-top">
+          <h3>界面 01｜ML 预测预警（机台风险预警榜与效果看板）</h3>
+          <span class="entry-pill">入口：页面右上角「ML 预测预警」</span>
         </div>
-        {shot_box(u_wb, "实际界面 · 预测预警工作台（效果账本 + 125 台次风险榜 + 一键 8D 初稿）")}
+        <div class="how-grid">
+          <div class="how-box">
+            <strong>界面上看什么</strong>
+            <ul>
+              <li>顶部 4 张卡片（可切近 7/30 天）：看现场核查次数、真异常有效率、雷达巡检次数、定时重训开关状态。</li>
+              <li>中间列表：按风险分从高到低排，展示机台号、产品型号、最近最低值、下卡预测/下界、规格下限和趋势标签（均值下漂、离散放大、几天触限）。</li>
+              <li>页面底部：展示各检验项模型的历史回测准度参考。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么筛、怎么操作</strong>
+            <ul>
+              <li>在搜索框输入机台号或料号，或点右侧按钮按检验项 / 风险等级快速过滤。</li>
+              <li>点行末 <b>「AI 排查」</b>：自动带该机台参数跳转做单机专项分析。</li>
+              <li>点行末 <b>「现场核查」</b>：选真异常 / 误报 / 已处置，填现场备注提交。</li>
+              <li>确认真异常后点 <b>「生成 8D 初稿」</b>：自动生成 D1–D5 报告初稿。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>顶部按钮怎么用</strong>
+            <ul>
+              <li><b>重训计划与历史</b>：设置每天/每周定时自动更新模型，并查看历次训练时间与指标历史。</li>
+              <li><b>刷新数据</b>：重新拉取当前预警列表与核查状态。</li>
+              <li><b>拉取最新 MOM 重训</b>（主管/管理员）：手动立即用最新数据重训模型。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_wb, "界面 01 · ML 预测预警工作台")}
+        <div class="link-line">界面联动：点「AI 排查」「生成 8D 初稿」→ 跳转「智能分析」；点「现场核查」→ 自动同步「长期记忆」并更新顶部成效卡片。</div>
       </article>
 
-      <!-- 界面 2：智能分析 -->
-      <article class="feat-card">
-        <div class="feat-head">
-          <div>
-            <span class="card-tag">模块 02 · 首页「智能分析」</span>
-            <h3>对话查数 + 30 秒单机排查报告</h3>
-            <p>例：G02022474 报表全合格，系统提前揪出波动放大 2.3 倍</p>
-          </div>
-          <ul class="pts">
-            <li><b>直接打字提问</b>：或从预警榜点「AI 排查」自动带入机台信息，不用手动配筛选条件。</li>
-            <li><b>自动拉同款对比</b>：输出 6 张核心指标卡 + 同款产品 3 台机实测对比表（另 2 台平稳，排除原材料问题）+ 排查步骤。</li>
-            <li><b>一键导出与追问</b>：顶部可直接下载文档或打印 PDF，底部可继续追问受影响批次。</li>
-          </ul>
+      <!-- 2. 智能分析 -->
+      <article class="screen-card" id="s2">
+        <div class="screen-top">
+          <h3>界面 02｜智能分析（对话查数与自动报告）</h3>
+          <span class="entry-pill">入口：默认首页 / 左侧「+ 新建分析」「智能分析」</span>
         </div>
-        {shot_box(u_rep, "实际界面 · 智能分析自动生成的 G02022474 单机排查报告")}
+        <div class="how-grid">
+          <div class="how-box">
+            <strong>怎么发起分析</strong>
+            <ul>
+              <li>在底部输入框直接打字提问（如“排查 G02022474 近期为何波动大”“汇总早班车间异常”）。</li>
+              <li>也可以从「ML 预测预警」或「风险事件」点按钮，系统会自动把机台信息和问题描述填好并直接运行。</li>
+              <li>左侧底部列出历史对话，随时点开回看。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么看报告结果</strong>
+            <ul>
+              <li>顶部 6 张指标卡：一眼看核心数值（风险分、最近实测、预测值、规格下限等）。</li>
+              <li>正文卡片：先给核心定性结论，再给同款产品机台对比表、批次核查与分步排查建议。</li>
+              <li>底部附带本次参考的知识库或记忆提示。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>看完后怎么用</strong>
+            <ul>
+              <li>右上角操作：导出 Markdown 文档、直接打印 / 存 PDF、或把有价值的结论一键存入「长期记忆」。</li>
+              <li>在当前对话底部可继续追问（如“这批货流向哪些工单”），不需要重开会话。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_rep, "界面 02 · 智能分析（以 G02022474 单机排查报告为例）")}
+        <div class="link-line">界面联动：分析过程中自动调用「知识库」「技能库」「长期记忆」；检出的风险自动归档到「风险事件」。</div>
       </article>
 
-      <!-- 界面 3-8 -->
-      <div class="g2">
-        <article class="card">
-          <span class="card-tag">模块 03 · 左侧「自动巡检」</span>
-          <h3>定时扫描 + 工作群推送</h3>
-          <ul class="pts">
-            <li>按天（如早 08:00）、周或小时定时扫描全车间。</li>
-            <li>开启「雷达触发」：无高风险安静跳过；有高风险直推企微/钉钉/飞书群。</li>
-          </ul>
-          {shot_box(u_sch, "实际界面 · 自动质量巡检")}
-        </article>
-
-        <article class="card">
-          <span class="card-tag">模块 04 · 左侧「风险事件」</span>
-          <h3>异常跟踪台账</h3>
-          <ul class="pts">
-            <li>自动汇集巡检与排查出的异常，同机台重复异常自动合并计数。</li>
-            <li>支持「待确认 / 跟踪中 / 已关闭」状态流转，点详情继续追查。</li>
-          </ul>
-          {shot_box(u_rsk, "实际界面 · 风险事件台账")}
-        </article>
-
-        <article class="card">
-          <span class="card-tag">模块 05 · 左侧「知识库」</span>
-          <h3>厂内规范与案例库</h3>
-          <ul class="pts">
-            <li>支持上传 PDF（含表格和扫描件自动识字）、Word、文本。</li>
-            <li>AI 给排查建议时自动检索并引用本厂文件，按车间分开存放。</li>
-          </ul>
-          {shot_box(u_kb, "实际界面 · 知识库")}
-        </article>
-
-        <article class="card">
-          <span class="card-tag">模块 06 · 左侧「技能库」</span>
-          <h3>标准分析模板</h3>
-          <ul class="pts">
-            <li>内置多机台对比、良率五步排查、交接班简报等 4 套模板。</li>
-            <li>可按需求新增自定义模板；涉及建任务等操作需人工点批准。</li>
-          </ul>
-          {shot_box(u_skl, "实际界面 · 技能库")}
-        </article>
-
-        <article class="card">
-          <span class="card-tag">模块 07 · 左侧「长期记忆」</span>
-          <h3>核查经验共享 + 48h 免打扰</h3>
-          <ul class="pts">
-            <li>现场标完「真异常 / 误报」自动记入团队记忆，接班人员可见。</li>
-            <li>标为误报的机台 48 小时内不再重复报警，每条可随时改删。</li>
-          </ul>
-          {shot_box(u_mem, "实际界面 · 长期记忆")}
-        </article>
-
-        <article class="card">
-          <span class="card-tag">模块 08 · 左侧「用户与审计」</span>
-          <h3>权限管控与数据安全</h3>
-          <ul class="pts">
-            <li><b>只看不改</b>：只读现有质检数据，不改业务单据、不碰设备控制。</li>
-            <li><b>4 级分权</b>：只读 / 一线员工 / 主管 / 管理员，支持按车间数据隔离。</li>
-            <li><b>账号安全</b>：首登强制改密、输错多次锁定、离职一键下线。</li>
-            <li><b>内网合规</b>：部署在公司内网，敏感条码隐藏，登录与操作全记审计日志。</li>
-            <li><b>自动更新</b>：支持每周凌晨用最新数据自动重训并留存准度记录。</li>
-          </ul>
-        </article>
-      </div>
-    </section>
-
-    <!-- 3. 岗位用法 -->
-    <section id="roles">
-      <h2 class="sec-t">三、各岗位日常用法</h2>
-      <table class="tbl">
-        <thead>
-          <tr><th style="width:140px">岗位</th><th style="width:190px">常用入口</th><th>实际操作</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><strong>运营 / 管理层</strong></td><td>群简报、效果账本</td><td>看早班群推送；每周看预测页顶部效果账本（拦截率、巡检次数）。</td></tr>
-          <tr><td><strong>车间主管 / 班长</strong></td><td>预测预警榜、AI 排查</td><td>看红色高风险机台，点「AI 排查」照对比表和步骤派人点检。</td></tr>
-          <tr><td><strong>一线质量同事</strong></td><td>现场核查、生成 8D 初稿</td><td>复测后点「真异常 / 误报」；确认真异常点「生成 8D 初稿」微调发单。</td></tr>
-          <tr><td><strong>IT / 管理员</strong></td><td>用户与审计、重训计划</td><td>开账号分权限、配置每周凌晨自动更新、查看审计日志。</td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <!-- 4. 2 周试跑计划 -->
-    <section id="pilot">
-      <h2 class="sec-t">四、建议先批 1 个车间试跑 2 周</h2>
-      <div class="g4" style="margin-bottom: 16px">
-        <div class="step"><div class="step-d">第 1–2 天</div><h4>内网部署接入</h4><p>装在现有内网服务器，只读接通质检数据，连上企微/钉钉群。</p></div>
-        <div class="step"><div class="step-d">第 3–4 天</div><h4>导入厂内规范</h4><p>上传 3–5 份现有检验规范与历史故障案例到知识库。</p></div>
-        <div class="step"><div class="step-d">第 5–11 天</div><h4>2–3 人日常试用</h4><p>看早班推送、点「AI 排查」与「生成 8D 初稿」，随手标真假。</p></div>
-        <div class="step"><div class="step-d">第 12–14 天</div><h4>看数据复盘决策</h4><p>核对两周真异常拦截数与节省工时，决定是否推全厂。</p></div>
-      </div>
-      <div class="cta">
-        <div>
-          <strong>待确认事项：选定 1 个试跑车间 + 2–3 位试用同事</strong><br />
-          <span>系统已全部开发完成，随时可安排 5 分钟真实数据现场演示。</span>
+      <!-- 3. 自动巡检 -->
+      <article class="screen-card" id="s3">
+        <div class="screen-top">
+          <h3>界面 03｜自动巡检（定时任务与工作群推送）</h3>
+          <span class="entry-pill">入口：左侧菜单「自动巡检」</span>
         </div>
-      </div>
+        <div class="how-grid two">
+          <div class="how-box">
+            <strong>怎么新建巡检任务</strong>
+            <ul>
+              <li>点右上角 <b>「创建任务」</b>，填写任务名、场景（如 LED 封装）和分析要求。</li>
+              <li>设定执行频率（每天固定时间如 08:00、每周指定星期、或按小时）与分析时间窗（如最近 24 小时 / 7 天）。</li>
+              <li>粘贴企微 / 钉钉 / 飞书群机器人 Webhook 地址，可先点「测试推送」确认群里能收到。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么防刷屏 &amp; 怎么管任务</strong>
+            <ul>
+              <li>勾选 <b>「ML 雷达触发」</b> 并设阈值（如 ≥55 分）：每次到点先快速扫一遍，全车间平稳就直接跳过不发群消息；只有检出高风险才运行深度分析并推送。</li>
+              <li>列表里点开任务可看每次运行日志与完整报告，也可点右侧菜单手动「立即运行」、暂停或编辑。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_sch, "界面 03 · 自动质量巡检")}
+        <div class="link-line">界面联动：每次巡检检出的新风险自动写入「风险事件」；命中与跳过次数同步计入「ML 预测预警」顶部成效卡片。</div>
+      </article>
+
+      <!-- 4. 风险事件 -->
+      <article class="screen-card" id="s4">
+        <div class="screen-top">
+          <h3>界面 04｜风险事件（异常汇总与跟踪台账）</h3>
+          <span class="entry-pill">入口：左侧菜单「风险事件」</span>
+        </div>
+        <div class="how-grid two">
+          <div class="how-box">
+            <strong>数据从哪来、怎么看</strong>
+            <ul>
+              <li>无需手动录入：「智能分析」和「自动巡检」发现的风险会自动汇总到这里。</li>
+              <li>同一个对象的相同风险不会每天重复建新条目，会自动合并并累加右侧「出现次数」。</li>
+              <li>顶部可按状态、严重程度（高/中/低）、场景或机台号筛选。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么处理和跟进</strong>
+            <ul>
+              <li>点行末 <b>「查看详情」</b> 查看具体证据与来源分析记录。</li>
+              <li>按现场处理进度更新状态：「待确认 → 跟踪中 → 已关闭 / 已忽略」。</li>
+              <li>需要继续追查时，在详情里点 <b>「深入分析」</b>，自动带着历史证据跳回「智能分析」。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_rsk, "界面 04 · 风险事件台账")}
+        <div class="link-line">界面联动：由「智能分析」「自动巡检」自动写入；点「深入分析」可一键回到「智能分析」接力追查。</div>
+      </article>
+
+      <!-- 5. 知识库 -->
+      <article class="screen-card" id="s5">
+        <div class="screen-top">
+          <h3>界面 05｜知识库（上传厂内 SOP 与案例文档）</h3>
+          <span class="entry-pill">入口：左侧菜单「知识库」</span>
+        </div>
+        <div class="how-grid two">
+          <div class="how-box">
+            <strong>怎么上传和管理</strong>
+            <ul>
+              <li>点右上角 <b>「上传文档」</b>，支持 PDF（含复杂表格、插图和扫描件中文 OCR）、Word、Markdown/TXT。</li>
+              <li>上传时选择对应场景（如 LED 封装 / SMT）和类型（SOP / 历史案例），不同场景分开隔离。</li>
+              <li>列表支持按关键词或语义问题搜索，随时可查看原文、替换或删除。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>传完之后怎么用</strong>
+            <ul>
+              <li>上传完就自动生效，平时提问不用再去手动勾选文件。</li>
+              <li>当你在「智能分析」排查异常时，系统会自动检索匹配该场景的文档片段作为排查参考（不会替代当前批次实测数据）。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_kb, "界面 05 · 知识库")}
+        <div class="link-line">界面联动：配置一次，后续「智能分析」与「自动巡检」给出排查建议时自动检索引用。</div>
+      </article>
+
+      <!-- 6. 技能库 -->
+      <article class="screen-card" id="s6">
+        <div class="screen-top">
+          <h3>界面 06｜技能库（标准分析套路与模板）</h3>
+          <span class="entry-pill">入口：左侧菜单「技能库」</span>
+        </div>
+        <div class="how-grid two">
+          <div class="how-box">
+            <strong>内置技能怎么用</strong>
+            <ul>
+              <li>系统默认内置 4 套分析技能（多机台横向对标排查、LED 推拉力专项过程审计、班次质量交接简报、良率突降五步排查法），状态为「生效中」时提问命中场景会自动套用。</li>
+              <li>对任意技能可点「查看」看具体分析步骤，或点「复制改造」按本车间要求微调，也能「停用」「导出」。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么添加自己的技能</strong>
+            <ul>
+              <li>点右上角 <b>「创建技能」</b>：可填表单自定义，或直接用一句话描述你想要的排查步骤/周报格式让 AI 帮你生成。</li>
+              <li>点 <b>「安装技能」</b>：支持上传 `.md / .zip` 技能包。</li>
+              <li>边界说明：技能只提供分析指令，涉及建定时任务等变更动作必须人工点批准才执行。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_skl, "界面 06 · 技能库")}
+        <div class="link-line">界面联动：「智能分析」与「自动巡检」按问题自动加载匹配技能，规范分析步骤与报告排版。</div>
+      </article>
+
+      <!-- 7. 长期记忆 -->
+      <article class="screen-card" id="s7">
+        <div class="screen-top">
+          <h3>界面 07｜长期记忆（现场核查经验与偏好管理）</h3>
+          <span class="entry-pill">入口：左侧菜单「长期记忆」</span>
+        </div>
+        <div class="how-grid two">
+          <div class="how-box">
+            <strong>记忆从哪来</strong>
+            <ul>
+              <li><b>自动回流</b>：在「ML 预测预警」点「现场核查」并勾选同步记忆后，核查结论会自动写入这里（带 `ML 现场核查回流` 标签）。</li>
+              <li><b>手动新增</b>：点右上角 <b>「新增记忆」</b>，录入个人汇报偏好（如“早班简报控制在 1 页纸内”）或产线近期检修背景。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>怎么生效、怎么维护</strong>
+            <ul>
+              <li><b>作用域区分</b>：「团队共享」全组分析时都能参考；「个人私有」只影响你自己的输出风格。</li>
+              <li><b>48 小时降噪</b>：由误报/已处置回流的记忆会让对应机台 48 小时内不再重复告警。</li>
+              <li>每条记忆都可随时点右侧「编辑」「停用」或「删除」，过期可清理。</li>
+            </ul>
+          </div>
+        </div>
+        {ui_figure(u_mem, "界面 07 · 长期记忆")}
+        <div class="link-line">界面联动：接收「ML 预测预警」的核查结论与「智能分析」的沉淀记忆，并在下次分析与告警判断时自动生效。</div>
+      </article>
+
+      <!-- 8. 用户与审计 -->
+      <article class="screen-card" id="s8">
+        <div class="screen-top">
+          <h3>界面 08｜用户与审计（账号、角色权限与操作日志）</h3>
+          <span class="entry-pill">入口：左侧菜单「用户与审计」（仅管理员可见）</span>
+        </div>
+        <div class="how-grid">
+          <div class="how-box">
+            <strong>开账号与分角色</strong>
+            <ul>
+              <li>管理员新建账号并分配 4 种角色：<b>只读（viewer）</b>仅看报告、<b>分析员（analyst）</b>可提问核查、<b>主管（supervisor）</b>可配巡检与重训、<b>管理员（admin）</b>管用户与审计。</li>
+              <li>可按人勾选允许访问的车间场景，实现数据隔离。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>密码与账号状态</strong>
+            <ul>
+              <li>新账号首次登录会强制修改初始密码；连续输错密码自动锁定防撞库。</li>
+              <li>人员离职或调岗时，管理员可一键「停用」并踢出当前登录会话。</li>
+            </ul>
+          </div>
+          <div class="how-box">
+            <strong>查操作审计日志</strong>
+            <ul>
+              <li>切换到「审计日志」页签，可按用户、动作类型和时间筛选。</li>
+              <li>登录登出、现场核查、改巡检计划、上传知识库、触发模型重训等操作均有完整记录。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="link-line">说明：系统只读现有质检数据源，不写回生产系统单据，也不控制机台设备。</div>
+      </article>
     </section>
   </main>
 
