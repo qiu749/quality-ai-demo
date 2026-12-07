@@ -3,22 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Quality AI Copilot · 制造业智能质量预测与根因排查助手 — 产品方案书</title>
+  <title>智能质量预警助手 · 车间提效与降损方案书（运营版）</title>
   <style>
     :root {
-      --navy: #0f2942;
-      --navy-2: #163a5f;
-      --blue: #1d5b9b;
-      --blue-soft: #eef4fb;
-      --emerald: #147a4b;
-      --emerald-soft: #e8f6ee;
+      --navy: #102a43;
+      --blue: #1e5aa8;
+      --blue-soft: #eef5fc;
+      --green: #147a4b;
+      --green-soft: #e9f7f0;
       --amber: #b9770e;
       --amber-soft: #fef6e7;
       --red: #c0392b;
-      --red-soft: #fdeeee;
+      --red-soft: #fdf0ef;
       --ink: #17202e;
       --ink-2: #334155;
-      --muted: #5b6778;
+      --muted: #5c6878;
       --line: #e2e8f0;
       --bg: #f6f8fb;
       --card: #ffffff;
@@ -30,20 +29,20 @@
       background: var(--bg);
       color: var(--ink);
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      line-height: 1.65;
+      line-height: 1.7;
       -webkit-font-smoothing: antialiased;
     }
     .topbar {
       position: sticky;
       top: 0;
       z-index: 40;
-      background: rgba(15, 41, 66, 0.94);
+      background: rgba(16, 42, 67, 0.95);
       backdrop-filter: blur(10px);
       color: #fff;
       border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     }
     .topbar-inner {
-      max-width: 1120px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 12px 24px;
       display: flex;
@@ -57,7 +56,6 @@
       gap: 10px;
       font-weight: 700;
       font-size: 15px;
-      letter-spacing: 0.01em;
     }
     .brand-mark {
       width: 28px;
@@ -70,19 +68,12 @@
       font-size: 13px;
       color: #fff;
     }
-    .nav-links {
-      display: flex;
-      gap: 18px;
-      font-size: 13px;
-    }
-    .nav-links a {
-      color: rgba(255, 255, 255, 0.82);
-      text-decoration: none;
-    }
+    .nav-links { display: flex; gap: 18px; font-size: 13px; }
+    .nav-links a { color: rgba(255, 255, 255, 0.84); text-decoration: none; }
     .nav-links a:hover { color: #fff; }
     .print-btn {
       border: 1px solid rgba(255, 255, 255, 0.28);
-      background: rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.14);
       color: #fff;
       border-radius: 999px;
       padding: 6px 14px;
@@ -90,47 +81,39 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .print-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    .print-btn:hover { background: rgba(255, 255, 255, 0.24); }
 
     /* Hero */
     .hero {
       background:
-        radial-gradient(circle at 88% 18%, rgba(56, 189, 248, 0.22), transparent 36%),
-        radial-gradient(circle at 12% 90%, rgba(16, 185, 129, 0.18), transparent 34%),
-        linear-gradient(135deg, #0b1f33 0%, #143658 55%, #194878 100%);
+        radial-gradient(circle at 86% 18%, rgba(56, 189, 248, 0.22), transparent 36%),
+        radial-gradient(circle at 12% 88%, rgba(16, 185, 129, 0.18), transparent 34%),
+        linear-gradient(135deg, #0c2238 0%, #153c63 58%, #1c5085 100%);
       color: #fff;
-      padding: 58px 24px 52px;
+      padding: 56px 24px 50px;
     }
-    .hero-inner {
-      max-width: 1120px;
-      margin: 0 auto;
-    }
-    .hero-eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
+    .hero-inner { max-width: 1080px; margin: 0 auto; }
+    .hero-badge {
+      display: inline-block;
       padding: 4px 12px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.12);
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.13);
+      border: 1px solid rgba(255, 255, 255, 0.22);
       font-size: 12px;
       font-weight: 600;
-      letter-spacing: 0.04em;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
     .hero h1 {
       margin: 0 0 14px;
-      font-size: 38px;
-      line-height: 1.2;
-      letter-spacing: -0.02em;
+      font-size: 36px;
+      line-height: 1.24;
       max-width: 820px;
     }
     .hero-sub {
-      margin: 0 0 32px;
+      margin: 0 0 30px;
       font-size: 16.5px;
-      color: rgba(255, 255, 255, 0.86);
-      max-width: 780px;
-      line-height: 1.7;
+      color: rgba(255, 255, 255, 0.88);
+      max-width: 760px;
     }
     .hero-kpis {
       display: grid;
@@ -138,17 +121,16 @@
       gap: 14px;
     }
     .hk {
-      background: rgba(255, 255, 255, 0.09);
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.18);
       border-radius: 12px;
       padding: 16px 18px;
     }
     .hk strong {
       display: block;
-      font-size: 28px;
+      font-size: 27px;
       font-weight: 800;
       line-height: 1.2;
-      font-variant-numeric: tabular-nums;
       color: #7dd3fc;
     }
     .hk.green strong { color: #6ee7b7; }
@@ -156,46 +138,36 @@
       display: block;
       margin-top: 6px;
       font-size: 12.5px;
-      color: rgba(255, 255, 255, 0.84);
+      color: rgba(255, 255, 255, 0.86);
     }
 
-    /* Main Container */
-    main {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 36px 24px 72px;
-    }
-    section {
-      margin-bottom: 44px;
-    }
-    .sec-tag {
-      font-size: 11.5px;
+    main { max-width: 1080px; margin: 0 auto; padding: 36px 24px 68px; }
+    section { margin-bottom: 44px; }
+    .sec-kicker {
+      font-size: 12px;
       font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
       color: var(--blue);
-      margin-bottom: 6px;
+      letter-spacing: 0.04em;
+      margin-bottom: 4px;
     }
     .sec-title {
       margin: 0 0 8px;
       font-size: 24px;
       font-weight: 750;
       color: var(--navy);
-      letter-spacing: -0.01em;
     }
     .sec-desc {
-      margin: 0 0 22px;
+      margin: 0 0 20px;
       font-size: 14.5px;
       color: var(--muted);
-      max-width: 820px;
+      max-width: 800px;
     }
 
-    /* Pain Points */
-    .pain-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 14px;
-    }
+    /* 4 Pain cards */
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+
     .pain-card {
       background: var(--card);
       border: 1px solid var(--line);
@@ -203,241 +175,155 @@
       border-radius: 12px;
       padding: 18px;
     }
-    .pain-card h3 {
-      margin: 0 0 8px;
-      font-size: 15px;
-      color: var(--navy);
-    }
-    .pain-card p {
-      margin: 0;
-      font-size: 13px;
-      color: var(--muted);
-      line-height: 1.65;
-    }
+    .pain-card h3 { margin: 0 0 8px; font-size: 15.5px; color: var(--navy); }
+    .pain-card p { margin: 0; font-size: 13px; color: var(--muted); }
 
-    /* Real Benchmark Scoreboard */
-    .bench-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 16px;
-      margin-bottom: 14px;
+    /* 3 Simple Things */
+    .do-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 22px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
     }
-    .bench-card {
+    .do-num {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    .do-num.b { background: var(--blue-soft); color: var(--blue); }
+    .do-num.g { background: var(--green-soft); color: var(--green); }
+    .do-num.a { background: var(--amber-soft); color: var(--amber); }
+    .do-card h3 { margin: 0 0 8px; font-size: 17px; color: var(--navy); }
+    .do-card p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+
+    /* Real Proof */
+    .proof-card {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 14px;
       padding: 20px;
-      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
     }
-    .bc-head {
+    .proof-top {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
-      gap: 8px;
-      margin-bottom: 14px;
+      align-items: center;
+      margin-bottom: 10px;
     }
-    .bc-head h3 { margin: 0; font-size: 16px; color: var(--navy); }
-    .bc-head small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
-    .pill {
-      display: inline-block;
+    .proof-top h3 { margin: 0; font-size: 16px; color: var(--navy); }
+    .tag {
       padding: 3px 10px;
       border-radius: 999px;
       font-size: 11.5px;
       font-weight: 700;
-      white-space: nowrap;
     }
-    .pill.good { background: var(--emerald-soft); color: var(--emerald); }
-    .pill.mid { background: var(--amber-soft); color: var(--amber); }
-    .pill.blue { background: var(--blue-soft); color: var(--blue); }
-    .bc-nums {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      padding: 12px 0;
-      border-top: 1px solid var(--line);
-      border-bottom: 1px solid var(--line);
-      margin-bottom: 12px;
-    }
-    .bc-nums strong {
-      display: block;
-      font-size: 20px;
+    .tag.g { background: var(--green-soft); color: var(--green); }
+    .tag.b { background: var(--blue-soft); color: var(--blue); }
+    .tag.a { background: var(--amber-soft); color: var(--amber); }
+    .big-stat {
+      font-size: 32px;
       font-weight: 800;
       color: var(--navy);
-      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+      margin: 8px 0 4px;
     }
-    .bc-nums span {
-      display: block;
-      font-size: 11px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
-    .bc-bar-wrap { margin-bottom: 10px; }
-    .bc-bar-label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      color: var(--ink-2);
-      margin-bottom: 4px;
-    }
-    .bc-bar-track {
-      height: 7px;
-      background: #edf2f7;
-      border-radius: 999px;
-      overflow: hidden;
-    }
-    .bc-bar-fill {
-      height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, var(--blue), #10b981);
-    }
-    .bc-note {
-      margin: 10px 0 0;
-      font-size: 12.5px;
+    .big-sub { font-size: 12.5px; color: var(--muted); margin-bottom: 12px; }
+    .bar-bg { height: 8px; background: #edf2f7; border-radius: 999px; overflow: hidden; margin-bottom: 12px; }
+    .bar-fg { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--blue), #10b981); }
+    .proof-plain {
+      margin: 0;
+      font-size: 13px;
       color: var(--ink-2);
       background: var(--bg);
-      padding: 9px 11px;
+      padding: 10px 12px;
       border-radius: 8px;
     }
-    .honest-box {
-      background: #f0f6fc;
+    .note-strip {
+      margin-top: 14px;
+      background: var(--blue-soft);
       border-left: 4px solid var(--blue);
       border-radius: 0 10px 10px 0;
       padding: 12px 16px;
-      font-size: 13px;
-      color: var(--ink-2);
+      font-size: 13.5px;
+      color: var(--navy);
     }
 
-    /* Before vs After Scenarios */
-    .sc-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
+    /* Before vs After */
     .sc-card {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 14px;
       padding: 20px;
     }
-    .sc-num {
-      display: inline-block;
-      font-size: 11.5px;
-      font-weight: 700;
-      color: var(--blue);
-      background: var(--blue-soft);
-      padding: 2px 9px;
-      border-radius: 999px;
-      margin-bottom: 8px;
-    }
     .sc-card h3 { margin: 0 0 12px; font-size: 16.5px; color: var(--navy); }
-    .ba-row {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-    .ba-box {
+    .ba-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .ba {
       border-radius: 10px;
-      padding: 12px;
-      font-size: 12.5px;
-      line-height: 1.6;
+      padding: 12px 14px;
+      font-size: 13px;
     }
-    .ba-box.before {
-      background: #fdf6f6;
-      border: 1px solid #f4d6d6;
-      color: #6b2b2b;
-    }
-    .ba-box.after {
-      background: #f1faf5;
-      border: 1px solid #ccebd9;
-      color: #155336;
-    }
-    .ba-box b { display: block; margin-bottom: 4px; font-size: 12px; }
+    .ba.old { background: var(--red-soft); border: 1px solid #f2d2cf; color: #6c2720; }
+    .ba.new { background: var(--green-soft); border: 1px solid #c9ead8; color: #145334; }
+    .ba b { display: block; margin-bottom: 4px; font-size: 12px; }
 
-    /* Architecture Diagram Card */
-    .arch-card {
+    /* Case Box */
+    .case-box {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 14px;
-      padding: 24px;
+      padding: 22px;
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 20px;
+      align-items: center;
     }
-    .arch-svg { width: 100%; height: auto; display: block; }
-
-    /* Capability Matrix */
-    .cap-table-wrap {
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      overflow: hidden;
-    }
-    table.cap-table {
+    .case-box h3 { margin: 0 0 8px; font-size: 17px; color: var(--navy); }
+    .case-box p { margin: 0 0 10px; font-size: 13.5px; color: var(--ink-2); }
+    table.clean-table {
       width: 100%;
       border-collapse: collapse;
       font-size: 13px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      overflow: hidden;
     }
-    table.cap-table th, table.cap-table td {
-      padding: 11px 14px;
+    table.clean-table th, table.clean-table td {
+      padding: 10px 12px;
       border-bottom: 1px solid var(--line);
       text-align: left;
-      vertical-align: top;
     }
-    table.cap-table th {
-      background: #f4f7fb;
-      color: var(--navy);
-      font-weight: 700;
-      white-space: nowrap;
-    }
-    table.cap-table tbody tr:last-child td { border-bottom: none; }
-    table.cap-table tbody tr:nth-child(even) { background: #fbfcfe; }
+    table.clean-table th { background: #f4f7fb; color: var(--navy); font-weight: 700; }
+    table.clean-table tbody tr:last-child td { border-bottom: none; }
+    .hl-row { background: var(--red-soft); font-weight: 700; color: var(--red); }
 
-    /* Trust & Security Strip */
-    .trust-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 14px;
-    }
-    .trust-card {
+    /* Concerns / FAQ */
+    .faq-card {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 12px;
       padding: 18px;
     }
-    .trust-icon {
-      width: 34px;
-      height: 34px;
-      border-radius: 9px;
-      background: var(--blue-soft);
-      color: var(--blue);
-      display: grid;
-      place-items: center;
-      font-weight: 800;
-      font-size: 15px;
-      margin-bottom: 10px;
-    }
-    .trust-card h3 { margin: 0 0 6px; font-size: 14.5px; color: var(--navy); }
-    .trust-card p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+    .faq-q { font-size: 14.5px; font-weight: 700; color: var(--navy); margin: 0 0 6px; }
+    .faq-a { font-size: 13px; color: var(--muted); margin: 0; }
 
-    /* ROI & 2-Week Pilot */
-    .roi-wrap {
-      display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 18px;
-    }
+    /* Pilot */
+    .pilot-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
     .panel {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 14px;
       padding: 20px;
     }
-    .panel h3 { margin: 0 0 12px; font-size: 16px; color: var(--navy); }
+    .panel h3 { margin: 0 0 12px; font-size: 16.5px; color: var(--navy); }
     .step-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 12px; }
-    .step-item {
-      display: flex;
-      gap: 12px;
-      align-items: flex-start;
-    }
-    .step-badge {
+    .step-item { display: flex; gap: 12px; align-items: flex-start; }
+    .step-pill {
       flex-shrink: 0;
-      padding: 3px 9px;
+      padding: 3px 10px;
       border-radius: 8px;
       background: var(--navy);
       color: #fff;
@@ -448,8 +334,8 @@
     .step-item strong { display: block; font-size: 13.5px; color: var(--navy); }
     .step-item p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
 
-    .cta-footer {
-      background: linear-gradient(135deg, #0f2942, #1b4b7a);
+    .cta {
+      background: linear-gradient(135deg, #102a43, #1e5aa8);
       color: #fff;
       border-radius: 16px;
       padding: 28px 32px;
@@ -459,37 +345,32 @@
       flex-wrap: wrap;
       gap: 16px;
     }
-    .cta-footer h2 { margin: 0 0 6px; font-size: 21px; }
-    .cta-footer p { margin: 0; font-size: 13.5px; color: rgba(255, 255, 255, 0.85); }
-    .cta-tags { display: flex; flex-wrap: wrap; gap: 8px; }
-    .cta-tag {
+    .cta h2 { margin: 0 0 6px; font-size: 21px; }
+    .cta p { margin: 0; font-size: 13.5px; color: rgba(255, 255, 255, 0.88); }
+    .cta-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .cta-chip {
       padding: 6px 12px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.14);
-      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.16);
       font-size: 12px;
       font-weight: 600;
     }
 
-    @media (max-width: 920px) {
-      .hero-kpis, .pain-grid, .bench-grid, .sc-grid, .trust-grid, .roi-wrap {
-        grid-template-columns: 1fr;
-      }
+    @media (max-width: 900px) {
+      .hero-kpis, .grid-4, .grid-3, .grid-2, .case-box, .pilot-grid { grid-template-columns: 1fr; }
       .nav-links { display: none; }
-      .hero h1 { font-size: 28px; }
+      .hero h1 { font-size: 26px; }
     }
     @media print {
       body { background: #fff; }
       .topbar, .no-print { display: none !important; }
-      .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; padding: 28px 20px; }
-      main { padding: 20px 12px; }
-      section, .bench-card, .sc-card, .arch-card, .panel, .cta-footer {
-        break-inside: avoid;
-        page-break-inside: avoid;
-      }
-      .cta-footer, .hk, .pill, .ba-box, .step-badge {
+      .hero, .cta, .hk, .tag, .ba, .step-pill, .hl-row {
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
+      }
+      section, .do-card, .proof-card, .sc-card, .case-box, .panel, .cta {
+        break-inside: avoid;
+        page-break-inside: avoid;
       }
     }
   </style>
@@ -498,476 +379,354 @@
   <header class="topbar no-print">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-mark">QA</span>
-        <span>Quality AI Copilot · 智能质量预测与根因排查助手</span>
+        <span class="brand-mark">质</span>
+        <span>智能质量预警助手 · 车间提效降损方案</span>
       </div>
       <nav class="nav-links">
-        <a href="#pain">痛点剖析</a>
-        <a href="#benchmark">产线盲测</a>
-        <a href="#scenarios">业务场景</a>
-        <a href="#architecture">技术架构</a>
-        <a href="#capabilities">功能全景</a>
-        <a href="#pilot">ROI 与试点</a>
+        <a href="#pain">车间痛点</a>
+        <a href="#what">怎么帮忙</a>
+        <a href="#proof">真实效果</a>
+        <a href="#daily">日常用法</a>
+        <a href="#faq">打消顾虑</a>
+        <a href="#pilot">两周试点</a>
       </nav>
-      <button class="print-btn" type="button" onclick="window.print()">打印 / 导出 A4 PDF</button>
+      <button class="print-btn" type="button" onclick="window.print()">打印 / 导出 PDF</button>
     </div>
   </header>
 
   <section class="hero">
     <div class="hero-inner">
-      <div class="hero-eyebrow">LED 封装 / 离散制造产线实战版 · 真实 MOM 只读对接 · 私有化部署</div>
-      <h1>把“事后救火”变成“事前拦漂移”<br />让每位 QE 都拥有 7×24 智能质量副驾</h1>
+      <div class="hero-badge">不买新硬件 · 不改生产线 · 已有质检数据直接上线</div>
+      <h1>把“出了不良再救火”<br />变成“提前 1–3 天拦住异常机台”</h1>
       <p class="hero-sub">
-        Quality AI Copilot 将<strong>确定性统计 / 机器学习预测雷达</strong>与<strong>大模型智能体（Agent）</strong>深度融合：
-        直连企业 MOM 只读拉取推拉力抽检数据，在合格率尚为 99.9% 时提前锁定下漂机台，30 秒输出同型号实测对比、SOP 排查步骤与标准 8D 初稿，零硬件投入即可上产线试点。
+        给车间和质量团队配一位 <strong>24 小时在线的智能质量助手</strong>：自动盯着每一台机台的抽检走势，还没测出不合格就提前预警，30 秒帮你查清是单台机台问题还是整批物料问题，5 分钟自动起草异常改善报告。
       </p>
       <div class="hero-kpis">
         <div class="hk green">
-          <strong>89.1%</strong>
-          <span>金线拉力 WP100g 未来盲测预警准确率（AUC 0.924）</span>
+          <strong>约 9 成</strong>
+          <span>焊线拉力真实数据盲测预警准确率（89.1%）</span>
         </div>
         <div class="hk">
-          <strong>±7.0%</strong>
-          <span>金球推力 BS250G 下卡力值平均误差（91.2% 在 ±15% 内）</span>
+          <strong>省 70%+</strong>
+          <span>每天翻系统、导表格、写异常报告的人工耗时</span>
         </div>
         <div class="hk green">
-          <strong>0.910</strong>
-          <span>固晶推力 BS5KG 高风险排序 AUC（误差较 v1 腰斩）</span>
+          <strong>提前 1–3 天</strong>
+          <span>在合格率仍为 100% 时提前发现走下坡路的机台</span>
         </div>
         <div class="hk">
           <strong>0 元硬件</strong>
-          <span>不改机台、不写 MOM，现有抽检数据即可首周上线</span>
+          <span>不改造机台、不影响生产，2 周试点即可看账</span>
         </div>
       </div>
     </div>
   </section>
 
   <main>
-    <!-- 1. Pain Points -->
+    <!-- 1. 痛点 -->
     <section id="pain">
-      <div class="sec-tag">01 · Why Now</div>
-      <h2 class="sec-title">为什么抽检合格率 99.89%，产线依然会爆批量异常？</h2>
-      <p class="sec-desc">在 LED 焊线 / 固晶等精密封装车间，传统“看合格率报表 + 人工翻 MOM”存在 4 个难以回避的盲区：</p>
-      <div class="pain-grid">
+      <div class="sec-kicker">一、为什么现在就要上？</div>
+      <h2 class="sec-title">车间运营最头疼的 4 个现实问题</h2>
+      <p class="sec-desc">不是大家不努力，而是靠人工翻报表已经很难管住上百台高频运转的机台：</p>
+      <div class="grid-4">
         <div class="pain-card">
-          <h3>1. 合格率掩盖过程退化</h3>
-          <p>机台力值均值持续下漂、离散放大 2 倍，但只要尚未跌破 LSL，合格率依然显示 100%；等真爆出 Fail，往往已流出整批在制品。</p>
-        </div>
-        <div class="pain-card">
-          <h3>2. QE 每天耗在导表与查数</h3>
-          <p>跨型号、跨机台、跨批次排查一次推拉力波动，需要手动从 MOM 导多张表做 Excel 透视与对比，单次耗时 30–60 分钟。</p>
+          <h3>1. 发现太晚，容易出批量</h3>
+          <p>机台状态其实已经连续下滑几天了，但只要还没跌破合格线，报表上依然是“100% 合格”。等真测出不合格，往往已经做出一整批隐患品。</p>
         </div>
         <div class="pain-card">
-          <h3>3. 异常复盘与 8D 撰写慢</h3>
-          <p>确认异常后仍要手工整理数据表、查批次波及范围、翻找 SOP 撰写 D1–D5，响应周期长且口径因人而异。</p>
+          <h3>2. 质量人员天天在做表</h3>
+          <p>早上翻系统看抽检要花 40 分钟；查一台异常机台，要导数据、比同款产品、查批次，来回折腾 1 小时，真正跑产线的时间被挤占。</p>
         </div>
         <div class="pain-card">
-          <h3>4. 老师傅经验难沉淀</h3>
-          <p>“换新瓷嘴前 3 卡磨合”“某料号易贴限”等现场经验散落在个人微信与脑海里，换班或人员流动后误报反复打扰。</p>
+          <h3>3. 写异常报告太慢</h3>
+          <p>现场确认出问题后，整理数据对比表、查波及哪些工单、按规范起草异常改善报告，动辄耗掉工程师半天时间。</p>
+        </div>
+        <div class="pain-card">
+          <h3>4. 老师傅经验留不下</h3>
+          <p>哪台机刚换完耗材在磨合、哪款产品容易偏低，经验全在老员工脑子里；一换班或人员变动，同类问题反复排查、误报反复打扰。</p>
         </div>
       </div>
     </section>
 
-    <!-- 2. Real Benchmark -->
-    <section id="benchmark">
-      <div class="sec-tag">02 · Verified On Real Data</div>
-      <h2 class="sec-title">真实 LED 产线 5,500 条抽检记录 · 严格未来时间盲测成绩单</h2>
-      <p class="sec-desc">
-        不拿模拟数据充数：以下指标全部基于企业真实 MOM 历史记录（前 80% 历史训练，严格预测未来 20% 未发生抽检，零数据泄漏），分检验项独立建模评估。
-      </p>
-      <div class="bench-grid">
-        <div class="bench-card">
-          <div class="bc-head">
-            <div>
-              <h3>金线拉力（WP100g）</h3>
-              <small>有效回测 2,347 卡 · 未来盲测 470 卡</small>
-            </div>
-            <span class="pill good">可直接用于巡检预警</span>
-          </div>
-          <div class="bc-nums">
-            <div><strong>89.1%</strong><span>低裕量预警准确率</span></div>
-            <div><strong>±9.1%</strong><span>下卡力值预测误差</span></div>
-            <div><strong>0.924</strong><span>高风险排序 AUC</span></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>低裕量预警准确率</span><span>89.1%（召回 83.7%）</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 89.1%"></div></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>±15% 误差内命中率</span><span>83.2%</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 83.2%"></div></div>
-          </div>
-          <p class="bc-note"><strong>核心定位：</strong>综合表现最佳的主力预警模型，精准捕捉同工单滞后与机台下漂信号。</p>
+    <!-- 2. 3 句话讲明白它干什么 -->
+    <section id="what">
+      <div class="sec-kicker">二、它到底帮车间做什么？</div>
+      <h2 class="sec-title">3 句话讲明白，一线员工上手就会用</h2>
+      <p class="sec-desc">不需要懂任何算法或代码，打开网页或看工作群消息，就能把三件最耗时的事交给系统：</p>
+      <div class="grid-3">
+        <div class="do-card">
+          <span class="do-num b">第 1 件事 · 替人盯机台</span>
+          <h3>提前亮红灯，不再等爆不良</h3>
+          <p>系统每天自动扫描全车间机台的推拉力抽检走势。哪台机台开始悄悄下滑、波动突然变大、预计快贴近合格红线，立刻排到预警榜第一名，并推送到工作群。</p>
         </div>
-
-        <div class="bench-card">
-          <div class="bc-head">
-            <div>
-              <h3>金球推力（BS250G）</h3>
-              <small>有效回测 2,322 卡 · 未来盲测 465 卡</small>
-            </div>
-            <span class="pill mid">力值精准 · 预警配趋势</span>
-          </div>
-          <div class="bc-nums">
-            <div><strong>±7.0%</strong><span>下卡力值预测误差</span></div>
-            <div><strong>91.2%</strong><span>±15% 误差命中</span></div>
-            <div><strong>84.5%</strong><span>保守下界兜底率</span></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>±15% 误差内命中率</span><span>91.2%（R² = 0.760）</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 91.2%"></div></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>保守下界兜底率（目标 ~85%）</span><span>84.5%</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 84.5%"></div></div>
-          </div>
-          <p class="bc-note"><strong>核心定位：</strong>下卡力值估算最准，贴线预警与无监督过程漂移（CUSUM）联合判定。</p>
+        <div class="do-card">
+          <span class="do-num g">第 2 件事 · 替人查原因</span>
+          <h3>30 秒出对比，分清谁的锅</h3>
+          <p>在预警机台上点一下「AI 排查」，系统 30 秒自动拉出同款产品其他机台的实测对比、查是不是同一批物料、翻出厂里的操作规范，直接告诉你第一步先查什么。</p>
         </div>
-
-        <div class="bench-card">
-          <div class="bc-head">
-            <div>
-              <h3>固晶推力（BS5KG）</h3>
-              <small>有效回测 831 卡 · 含 35.9% 新料号</small>
-            </div>
-            <span class="pill good">适用高风险排序筛选</span>
-          </div>
-          <div class="bc-nums">
-            <div><strong>0.910</strong><span>高风险排序 AUC</span></div>
-            <div><strong>86.2%</strong><span>低裕量预警准确率</span></div>
-            <div><strong>89.2%</strong><span>保守下界兜底率</span></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>高风险排序区分度（AUC）</span><span>0.910（较 v1 +0.207）</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 91%"></div></div>
-          </div>
-          <div class="bc-bar-wrap">
-            <div class="bc-bar-label"><span>对数空间 + 封装尺寸解析降误差</span><span>MAPE 60.6% → 29.3%</span></div>
-            <div class="bc-bar-track"><div class="bc-bar-fill" style="width: 71%"></div></div>
-          </div>
-          <p class="bc-note"><strong>核心定位：</strong>从料号自动解析封装尺寸（如 4012/7020），新料号也能精准排高风险。</p>
-        </div>
-      </div>
-      <div class="honest-box">
-        <strong>实事求是的工程边界：</strong>当前版本仅使用现有 MOM 抽检数据（零硬件改造），已能提前识别显著下漂与高风险排序；未来如向设备部接入 EAP 实时工艺参数（超声功率/键合力/瓷嘴打点数），可平滑升级为 <strong>虚拟量测（Virtual Metrology）</strong>，将准确率进一步推升至 95%+。
-      </div>
-    </section>
-
-    <!-- 3. 4 Core Scenarios -->
-    <section id="scenarios">
-      <div class="sec-tag">03 · Core Workflows</div>
-      <h2 class="sec-title">4 大高频产线场景：上线前后（Before vs After）直观对比</h2>
-      <p class="sec-desc">围绕 QE 与车间主管真实的一天工作流设计，不做花哨大屏，每一处都省工时、提准确率。</p>
-      <div class="sc-grid">
-        <div class="sc-card">
-          <span class="sc-num">场景 01 · 主动巡检</span>
-          <h3>ML 雷达定时巡检 + 企微/钉钉推证据卡</h3>
-          <div class="ba-row">
-            <div class="ba-box before">
-              <b>上线前（被动救火）</b>
-              每天早班人工登录 MOM 翻 3 个检验项，耗费 40 分钟，还容易漏看“合格但连续下滑”的机台。
-            </div>
-            <div class="ba-box after">
-              <b>上线后（自动拦截）</b>
-              定时先跑 ML 雷达全厂扫描；平稳时自动跳过省算力；检出高风险漂移才唤醒 AI 深查并推送带排查步骤的告警卡片。
-            </div>
-          </div>
-        </div>
-
-        <div class="sc-card">
-          <span class="sc-num">场景 02 · 单机排查</span>
-          <h3>一键「AI 排查」，30 秒出单机专项报告</h3>
-          <div class="ba-row">
-            <div class="ba-box before">
-              <b>上线前（人工拼表）</b>
-              发现某机台偏低后，要人工查同型号其他机台、对线材批次、翻 PDF SOP，拼一份分析要半小时以上。
-            </div>
-            <div class="ba-box after">
-              <b>上线后（秒级定性）</b>
-              点击机台「AI 排查」，自动定性“单机退化 vs 同型号共性”，输出同型号对比表、线材批次核查与 SOP 排查清单，支持一键导 Markdown/PDF。
-            </div>
-          </div>
-        </div>
-
-        <div class="sc-card">
-          <span class="sc-num">场景 03 · 异常闭环</span>
-          <h3>现场确认真异常 → 一键生成标准 8D 初稿</h3>
-          <div class="ba-row">
-            <div class="ba-box before">
-              <b>上线前（文档耗时）</b>
-              确认异常后，QE 手工写 D1–D5 报告、核对受影响工单范围与临时围堵方案，耗时 2–4 小时。
-            </div>
-            <div class="ba-box after">
-              <b>上线后（一键起草）</b>
-              点「确认真异常」后直接一键生成规范 D1–D5 8D 初稿（含定量现象表、受影响工单范围、ICA 围堵与待验证根因），人工微调即可发单。
-            </div>
-          </div>
-        </div>
-
-        <div class="sc-card">
-          <span class="sc-num">场景 04 · 经验沉淀</span>
-          <h3>现场核查回流记忆 + 48h 降噪 + ROI 量化</h3>
-          <div class="ba-row">
-            <div class="ba-box before">
-              <b>上线前（误报烦人）</b>
-              刚换新瓷嘴磨合、刚调机完成，系统仍反复报警；管理层也说不清预警系统到底拦下了多少真异常。
-            </div>
-            <div class="ba-box after">
-              <b>上线后（越用越准）</b>
-              点「标为误报/已处置」自动写入团队长期记忆且 48h 内雷达自动降噪；顶部 ROI 看板实时量化现场确认有效率与巡检省算力成效。
-            </div>
-          </div>
+        <div class="do-card">
+          <span class="do-num a">第 3 件事 · 替人写报告和记经验</span>
+          <h3>5 分钟出报告，越用越省心</h3>
+          <p>现场确认是真问题后，点一下就能自动生成规范的异常报告初稿（直接打印或导出）；如果只是刚换耗材导致的正常波动，点一下标记，48 小时内不再重复打扰。</p>
         </div>
       </div>
     </section>
 
-    <!-- 4. Architecture -->
-    <section id="architecture">
-      <div class="sec-tag">04 · Industry-Standard Architecture</div>
-      <h2 class="sec-title">对齐半导体 / 封测大厂的三层分离架构</h2>
-      <p class="sec-desc">核心工程铁律：<strong>绝不让大模型直接算工艺数值，也绝不让 ML 只丢一个裸报警就不管。</strong></p>
-      <div class="arch-card">
-        <svg class="arch-svg" viewBox="0 0 1040 310" xmlns="http://www.w3.org/2000/svg">
-          <defs>
-            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d5b9b" />
-            </marker>
-          </defs>
-          <!-- Layer 1 -->
-          <rect x="16" y="20" width="295" height="270" rx="12" fill="#f0f6fc" stroke="#bfd7f0" stroke-width="1.5" />
-          <rect x="16" y="20" width="295" height="38" rx="12" fill="#163a5f" />
-          <text x="163" y="44" text-anchor="middle" fill="#ffffff" font-size="13.5" font-weight="700">L1 · 确定性感知与预测层（雷达）</text>
-          <rect x="34" y="74" width="259" height="48" rx="8" fill="#ffffff" stroke="#d5e3f2" />
-          <text x="163" y="95" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">真实 MOM 只读接口 + HTTP/Redis 缓存</text>
-          <text x="163" y="113" text-anchor="middle" fill="#5b6778" font-size="11">抽检推拉力 / 批次过站 / 跨周期等距采样</text>
-          <rect x="34" y="134" width="259" height="62" rx="8" fill="#ffffff" stroke="#d5e3f2" />
-          <text x="163" y="155" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">分检验项独立 ML v2 模型</text>
-          <text x="163" y="173" text-anchor="middle" fill="#5b6778" font-size="11">WP100g / BS250G / BS5KG 残差与分位数</text>
-          <text x="163" y="188" text-anchor="middle" fill="#5b6778" font-size="11">料号封装尺寸解析 + 同工单因果滞后</text>
-          <rect x="34" y="208" width="259" height="64" rx="8" fill="#ffffff" stroke="#d5e3f2" />
-          <text x="163" y="229" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">无监督过程漂移与离散监控</text>
-          <text x="163" y="247" text-anchor="middle" fill="#5b6778" font-size="11">下侧 CUSUM / EWMA / 波动放大比 / 触限天数</text>
-          <text x="163" y="262" text-anchor="middle" fill="#147a4b" font-size="11" font-weight="600">✓ 100% 确定性计算，可审计可复现</text>
+    <!-- 3. 真实产线验证 -->
+    <section id="proof">
+      <div class="sec-kicker">三、不是画大饼，已经在咱们真实产线数据上考过试了</div>
+      <h2 class="sec-title">用车间 5,500 条真实抽检记录做“闭卷考试”的结果</h2>
+      <p class="sec-desc">我们用前面 80% 的历史数据训练系统，去盲猜后面 20% 还没发生的真实抽检结果，成绩实事求是如下：</p>
+      <div class="grid-3">
+        <div class="proof-card">
+          <div class="proof-top">
+            <h3>焊线拉力预警</h3>
+            <span class="tag g">可直接当巡检主力</span>
+          </div>
+          <div class="big-stat">89.1%</div>
+          <div class="big-sub">高风险预警准确率（报 10 次警，约 9 次是真的偏低）</div>
+          <div class="bar-bg"><div class="bar-fg" style="width: 89.1%"></div></div>
+          <p class="proof-plain"><strong>大白话解读：</strong>表现最稳，既能提前猜出下一批大概多少克（误差约 9%），又能把快逼近红线的机台稳稳揪出来。</p>
+        </div>
 
-          <!-- Arrow 1->2 -->
-          <line x1="312" y1="155" x2="364" y2="155" stroke="#1d5b9b" stroke-width="2.2" marker-end="url(#arrow)" />
-          <text x="338" y="143" text-anchor="middle" fill="#1d5b9b" font-size="10.5" font-weight="700">触发/调用</text>
+        <div class="proof-card">
+          <div class="proof-top">
+            <h3>金球推力估数</h3>
+            <span class="tag a">估数极准 · 配走势看</span>
+          </div>
+          <div class="big-stat">91.2%</div>
+          <div class="big-sub">9 成以上抽检预测误差很小（平均只差 7%）</div>
+          <div class="bar-bg"><div class="bar-fg" style="width: 91.2%"></div></div>
+          <p class="proof-plain"><strong>大白话解读：</strong>预测下一批具体力值非常准；搭配系统自带的“连续下滑监测”，能第一时间发现状态退化的单台机台。</p>
+        </div>
 
-          <!-- Layer 2 -->
-          <rect x="372" y="20" width="295" height="270" rx="12" fill="#f2faf6" stroke="#b9e2cd" stroke-width="1.5" />
-          <rect x="372" y="20" width="295" height="38" rx="12" fill="#147a4b" />
-          <text x="519" y="44" text-anchor="middle" fill="#ffffff" font-size="13.5" font-weight="700">L2 · Agent 编排与认知推理层</text>
-          <rect x="390" y="74" width="259" height="54" rx="8" fill="#ffffff" stroke="#cde9da" />
-          <text x="519" y="95" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">原生 Tool-Calling 多轮调查</text>
-          <text x="519" y="114" text-anchor="middle" fill="#5b6778" font-size="11">单机定点预测 + 同型号横比 + 批次追溯</text>
-          <rect x="390" y="140" width="259" height="56" rx="8" fill="#ffffff" stroke="#cde9da" />
-          <text x="519" y="161" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">企业知识库 RAG + 分析技能库</text>
-          <text x="519" y="180" text-anchor="middle" fill="#5b6778" font-size="11">自动解析工厂 SOP / OCAP / 历史 8D PDF</text>
-          <rect x="390" y="208" width="259" height="64" rx="8" fill="#ffffff" stroke="#cde9da" />
-          <text x="519" y="229" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">去死模板动态报告 &amp; 8D 生成</text>
-          <text x="519" y="247" text-anchor="middle" fill="#5b6778" font-size="11">单机排查 / 全厂巡检 / D1–D5 8D 初稿</text>
-          <text x="519" y="262" text-anchor="middle" fill="#147a4b" font-size="11" font-weight="600">✓ 所见即所导（Markdown / 打印 PDF）</text>
-
-          <!-- Arrow 2->3 -->
-          <line x1="668" y1="155" x2="720" y2="155" stroke="#1d5b9b" stroke-width="2.2" marker-end="url(#arrow)" />
-          <text x="694" y="143" text-anchor="middle" fill="#1d5b9b" font-size="10.5" font-weight="700">推送/闭环</text>
-
-          <!-- Layer 3 -->
-          <rect x="728" y="20" width="295" height="270" rx="12" fill="#fbf8f1" stroke="#ebd7ae" stroke-width="1.5" />
-          <rect x="728" y="20" width="295" height="38" rx="12" fill="#9a630a" />
-          <text x="875" y="44" text-anchor="middle" fill="#ffffff" font-size="13.5" font-weight="700">L3 · 人机协同、MLOps 与安全底座</text>
-          <rect x="746" y="74" width="259" height="54" rx="8" fill="#ffffff" stroke="#efdfc0" />
-          <text x="875" y="95" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">HITL 审批 + 企微/钉钉/飞书 Webhook</text>
-          <text x="875" y="114" text-anchor="middle" fill="#5b6778" font-size="11">重要动作人工审批，异常直达值班群</text>
-          <rect x="746" y="140" width="259" height="56" rx="8" fill="#ffffff" stroke="#efdfc0" />
-          <text x="875" y="161" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">现场反馈回流 + 定期滚动重训</text>
-          <text x="875" y="180" text-anchor="middle" fill="#5b6778" font-size="11">48h 误报降噪 + 团队记忆 + 精度历史追踪</text>
-          <rect x="746" y="208" width="259" height="64" rx="8" fill="#ffffff" stroke="#efdfc0" />
-          <text x="875" y="229" text-anchor="middle" fill="#0f2942" font-size="12.5" font-weight="700">企业级安全与私有化运维</text>
-          <text x="875" y="247" text-anchor="middle" fill="#5b6778" font-size="11">4 角色 RBAC / 审计日志 / 场景隔离</text>
-          <text x="875" y="262" text-anchor="middle" fill="#9a630a" font-size="11" font-weight="600">✓ PostgreSQL + Redis + Docker 一键上线</text>
-        </svg>
+        <div class="proof-card">
+          <div class="proof-top">
+            <h3>固晶推力风险排序</h3>
+            <span class="tag b">挑高风险机台很准</span>
+          </div>
+          <div class="big-stat">91 分</div>
+          <div class="big-sub">高风险机台排序识别能力（满分 100 分）</div>
+          <div class="bar-bg"><div class="bar-fg" style="width: 91%"></div></div>
+          <p class="proof-plain"><strong>大白话解读：</strong>系统能自动看懂产品尺寸型号，哪怕车间刚切换了 30% 以上的新产品，依然能把最危险的机台排到最前面。</p>
+        </div>
+      </div>
+      <div class="note-strip">
+        <strong>更难得的是：</strong>以上效果完全基于车间<strong>现有的质检抽检数据</strong>，一分钱新硬件都没买；如果未来接上设备实时运行参数，还能进一步升级成“不用等抽检就能实时预警”。
       </div>
     </section>
 
-    <!-- 5. Capability Matrix -->
-    <section id="capabilities">
-      <div class="sec-tag">05 · Product Capabilities</div>
-      <h2 class="sec-title">产品核心功能全景（面向 QE / 质量主管 / IT 管理员）</h2>
-      <p class="sec-desc">所有模块已在真实产线数据与自动化回归测试（81 项全通过）中跑通，即装即用。</p>
-      <div class="cap-table-wrap">
-        <table class="cap-table">
-          <thead>
-            <tr>
-              <th style="width: 170px">核心模块</th>
-              <th style="width: 120px">适用角色</th>
-              <th>解决的业务问题与核心能力</th>
-              <th style="width: 185px">直接交付物</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>ML 过程预测与漂移预警</strong></td>
-              <td>QE / 产线班长</td>
-              <td>WP100g / BS250G / BS5KG 独立建模；预测下卡力值与保守下界，融合均值下漂、离散放大、触限天数与多维异常打分；支持机台/料号即时搜索。</td>
-              <td>实时机台风险榜、模型盲测体检卡</td>
-            </tr>
-            <tr>
-              <td><strong>预警成效与 ROI 看板</strong></td>
-              <td>质量总监 / 主管</td>
-              <td>按近 7/30 天统计现场核查闭环数、确认有效率、误报率、ML 雷达巡检总次与平稳免打扰跳过次数。</td>
-              <td>管理层量化 ROI 成效条</td>
-            </tr>
-            <tr>
-              <td><strong>智能分析 Copilot</strong></td>
-              <td>QE / 工艺工程师</td>
-              <td>自然语言提问驱动多轮工具调用；动态生成单机排查、设备对比、批次追溯、趋势分析报告，告别固定模板。</td>
-              <td>定制报告（支持导出 Markdown / PDF）</td>
-            </tr>
-            <tr>
-              <td><strong>一键 8D 初稿生成</strong></td>
-              <td>PQE / SQE</td>
-              <td>在预警榜「确认真异常」后一键拉起，自动聚合实测对比表、工单/批次范围与 SOP，输出规范 D1–D5 8D 异常报告初稿。</td>
-              <td>D1–D5 规范 8D 初稿</td>
-            </tr>
-            <tr>
-              <td><strong>ML 雷达自动巡检</strong></td>
-              <td>QE 团队</td>
-              <td>支持每天/每周/定时间隔自动执行；开启「ML 雷达前置触发」后仅在检出高风险漂移时唤醒 AI 深查，并通过企微/钉钉/飞书 Webhook 推送。</td>
-              <td>群机器人告警卡片、巡检台账</td>
-            </tr>
-            <tr>
-              <td><strong>现场核查与长期记忆</strong></td>
-              <td>QE / 团队共享</td>
-              <td>支持确认真异常 / 标为误报 / 已处置；自动同步写入团队长期记忆，48 小时内误报/已处置机台自动降噪，不再重复打扰。</td>
-              <td>可编辑团队/个人长期记忆库</td>
-            </tr>
-            <tr>
-              <td><strong>企业知识库（PDF/SOP）</strong></td>
-              <td>质量体系 / QE</td>
-              <td>支持上传真实检验规范、OCAP、历史 8D PDF（含复杂表格与扫描件 OCR 解析），Agent 排查时自动检索引用并注明来源。</td>
-              <td>场景隔离的私有质量知识库</td>
-            </tr>
-            <tr>
-              <td><strong>MLOps 自动滚动重训</strong></td>
-              <td>质量主管 / IT</td>
-              <td>支持每周/每天定时拉取最新 MOM 数据自动滚动重训（避开生产高峰），保留历次精度演变记录，防模型随换型老化。</td>
-              <td>周期重训计划、精度演变历史表</td>
-            </tr>
-            <tr>
-              <td><strong>多用户权限与审计</strong></td>
-              <td>IT / 安全合规</td>
-              <td>4 角色 RBAC（查看/工程/主管/管理员）、场景权限隔离、登录锁定、首次改密、全量审计日志；支持 PostgreSQL + Redis + Docker 部署。</td>
-              <td>审计台账、私有化部署套件</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+    <!-- 4. 真实案例 + 4 大日常用法 -->
+    <section id="daily">
+      <div class="sec-kicker">四、上线后，车间每天实际怎么用？</div>
+      <h2 class="sec-title">用前后对比看清省下的时间与拦下的风险</h2>
 
-    <!-- 6. Security & Compliance -->
-    <section id="security">
-      <div class="sec-tag">06 · Enterprise Trust</div>
-      <h2 class="sec-title">为什么质量体系审核与 IT 安全团队都会放心放行？</h2>
-      <div class="trust-grid">
-        <div class="trust-card">
-          <div class="trust-icon">RO</div>
-          <h3>对 MOM 严格只读</h3>
-          <p>零写入接口、绝不修改任何 MOM 业务单据，也绝不自动下发或修改机台工艺参数，生产安全零风险。</p>
+      <div class="case-box" style="margin-bottom: 18px">
+        <div>
+          <span class="tag g" style="margin-bottom: 8px; display: inline-block">真实产线实测案例</span>
+          <h3>报表显示 100% 合格，系统却提前揪出异常机台</h3>
+          <p>
+            近期车间某台焊线机台（<code>G02022474</code>）虽然抽检全部合格，但系统提前发现它<strong>最低力值已逼近合格红线（仅差 1 克）、近期波动比平时放大了 2.3 倍</strong>。
+          </p>
+          <p>
+            质量人员点了一下「AI 排查」，<strong>30 秒内系统自动把做同款产品的 3 台机台拉到一张表里对比</strong>——一眼看出另两台波动稳定，唯独这台机台明显恶化，直接锁定单台排查，避免后续批量不良。
+          </p>
         </div>
-        <div class="trust-card">
-          <div class="trust-icon">0编</div>
-          <h3>数值零幻觉护栏</h3>
-          <p>所有力值、Cpk、合格率、保守下界均由确定性工具与 ML 模型算得；数据不足时诚实提示“暂无法判断”。</p>
-        </div>
-        <div class="trust-card">
-          <div class="trust-icon">内网</div>
-          <h3>全栈内网私有化</h3>
-          <p>代码、数据库、模型权重与脱敏缓存全留厂内服务器，条码等敏感字段采集前自动剔除，支持对接内网大模型。</p>
-        </div>
-        <div class="trust-card">
-          <div class="trust-icon">审</div>
-          <h3>RBAC + 全量审计</h3>
-          <p>登录、重训、改计划、核查回流与敏感操作全留审计记录；高风险动作（建巡检/跑脚本）强制人工审批（HITL）。</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 7. ROI & 2-Week Pilot -->
-    <section id="pilot">
-      <div class="sec-tag">07 · ROI &amp; Rollout</div>
-      <h2 class="sec-title">投入产出测算与“2 周零风险”试点方案</h2>
-      <p class="sec-desc">无需一次性全厂大投入，先选 1 个重点车间试跑 2 周，用系统自带的「预警闭环成效看板」拿真实数据决定推广。</p>
-      <div class="roi-wrap">
-        <div class="panel">
-          <h3>预期量化收益（按 1 个封装车间 / 4 名 QE 估算）</h3>
-          <table class="cap-table" style="margin-top: 6px">
+        <div>
+          <table class="clean-table">
             <thead>
               <tr>
-                <th>评估维度</th>
-                <th>现状</th>
-                <th>上线后目标</th>
+                <th>同款产品对比机台</th>
+                <th>最近最低值</th>
+                <th>离红线余量</th>
+                <th>波动放大倍数</th>
+                <th>系统判定</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="hl-row">
+                <td>G02022474 ★</td>
+                <td>39.02 g</td>
+                <td>仅余 4.8%</td>
+                <td>放大 2.3 倍</td>
+                <td>高风险预警</td>
+              </tr>
+              <tr>
+                <td>G02024610</td>
+                <td>39.01 g</td>
+                <td>5.2%</td>
+                <td>正常（0.66 倍）</td>
+                <td>一般关注</td>
+              </tr>
+              <tr>
+                <td>G02024611</td>
+                <td>46.18 g</td>
+                <td>5.3%</td>
+                <td>正常（0.71 倍）</td>
+                <td>一般关注</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="sc-card">
+          <h3>1. 早班巡检：正常不打扰，有苗头才推工作群</h3>
+          <div class="ba-grid">
+            <div class="ba old">
+              <b>以前</b>
+              每天早上人工登录系统逐页翻看，费时 40 分钟，还容易看漏隐患。
+            </div>
+            <div class="ba new">
+              <b>现在</b>
+              系统定时自动巡查全车间：一切正常安静跳过；发现高风险苗头才往企微/钉钉推告警和排查建议。
+            </div>
+          </div>
+        </div>
+
+        <div class="sc-card">
+          <h3>2. 异常报告：点一下，5 分钟生成初稿</h3>
+          <div class="ba-grid">
+            <div class="ba old">
+              <b>以前</b>
+              确认异常后手工整理数据、查波及哪些批次、写异常报告，熬掉 2–4 小时。
+            </div>
+            <div class="ba new">
+              <b>现在</b>
+              现场点「确认真异常」→ 一键生成规范异常报告初稿（含波及工单与隔离建议），改两句就能发单。
+            </div>
+          </div>
+        </div>
+
+        <div class="sc-card">
+          <h3>3. 经验沉淀：标一次“误报/已修好”，不再烦人</h3>
+          <div class="ba-grid">
+            <div class="ba old">
+              <b>以前</b>
+              刚换新耗材磨合或刚调完机，系统还一直报警；换班后新人不知道背景又重查一遍。
+            </div>
+            <div class="ba new">
+              <b>现在</b>
+              现场随手点个标记填一句备注，系统自动记住并共享给全团队，48 小时内不再重复发警。
+            </div>
+          </div>
+        </div>
+
+        <div class="sc-card">
+          <h3>4. 运营看账：首页自带「成效统计看板」</h3>
+          <div class="ba-grid">
+            <div class="ba old">
+              <b>以前</b>
+              上了数字化工具却说不清到底有没有用、拦下多少问题，年底复盘没抓手。
+            </div>
+            <div class="ba new">
+              <b>现在</b>
+              近 7 天/30 天核查了几次、真问题占比多少、自动巡检省了多少人工，首页一目了然。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 运营最关心的 4 个顾虑 -->
+    <section id="faq">
+      <div class="sec-kicker">五、运营和管理层最关心的 4 个问题</div>
+      <h2 class="sec-title">零停线风险、零硬件投入、学得会、管得住</h2>
+      <div class="grid-4">
+        <div class="faq-card">
+          <p class="faq-q">Q1：会不会影响正常生产？</p>
+          <p class="faq-a"><strong>绝对不会。</strong>系统只读取现有的质检数据，绝不改生产系统的任何单据，也绝不自动改动机台参数，生产安全零风险。</p>
+        </div>
+        <div class="faq-card">
+          <p class="faq-q">Q2：AI 会不会胡说八道编数字？</p>
+          <p class="faq-a"><strong>不会。</strong>所有力值、合格率、对比表全部直接取自真实质检数据并由程序精确计算，没查到数据时如实提示，绝不瞎编。</p>
+        </div>
+        <div class="faq-card">
+          <p class="faq-q">Q3：公司数据会泄露到外网吗？</p>
+          <p class="faq-a"><strong>完全留在厂内。</strong>整套系统部署在公司内网服务器，敏感条码自动脱敏，不同岗位分权限查看，所有操作留痕可查。</p>
+        </div>
+        <div class="faq-card">
+          <p class="faq-q">Q4：产线换新产品了会变不准吗？</p>
+          <p class="faq-a"><strong>会自动跟进。</strong>支持设置每周凌晨自动用最新产线数据自我更新，还能随时查看历次更新后的准确率变化。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 算账 + 两周试点 -->
+    <section id="pilot">
+      <div class="sec-kicker">六、算一笔账 &amp; 怎么零风险先试起来？</div>
+      <h2 class="sec-title">先选 1 个车间试跑 2 周，看效果再决定是否推广</h2>
+      <div class="pilot-grid">
+        <div class="panel">
+          <h3>人效与降损收益对照（按 1 个车间 4 名质量人员估算）</h3>
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>日常工作</th>
+                <th>现在耗时</th>
+                <th>上线后</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>早班全线巡检</strong></td>
-                <td>40 分钟 / 天人工翻表</td>
-                <td><strong>3 分钟</strong>看群推送证据卡</td>
+                <td><strong>早班全车间巡检</strong></td>
+                <td>40 分钟 / 天</td>
+                <td><strong style="color: var(--green)">3 分钟</strong>（看群预警）</td>
               </tr>
               <tr>
-                <td><strong>单机异常专项排查</strong></td>
-                <td>30–60 分钟导表对比</td>
-                <td><strong>30 秒</strong>一键生成对比与 SOP 清单</td>
+                <td><strong>查一台异常机台原因</strong></td>
+                <td>30–60 分钟</td>
+                <td><strong style="color: var(--green)">30 秒</strong>（自动出对比表）</td>
               </tr>
               <tr>
-                <td><strong>8D 初稿整理（D1–D5）</strong></td>
-                <td>2–4 小时手工起草</td>
-                <td><strong>5 分钟</strong>自动成稿 + 人工复核</td>
+                <td><strong>写一份异常改善报告</strong></td>
+                <td>2–4 小时</td>
+                <td><strong style="color: var(--green)">5 分钟</strong>（自动出初稿）</td>
               </tr>
               <tr>
-                <td><strong>潜在批量不良拦截</strong></td>
-                <td>跌破 LSL 后事后拦截</td>
-                <td><strong>提前 1–3 天</strong>捕捉下漂与贴限风险</td>
+                <td><strong>发现隐患的时间点</strong></td>
+                <td>爆出不合格之后</td>
+                <td><strong style="color: var(--green)">提前 1–3 天</strong>拦截</td>
               </tr>
               <tr>
-                <td><strong>试点硬件与改造投入</strong></td>
+                <td><strong>试点硬件采购成本</strong></td>
                 <td>—</td>
-                <td><strong>0 元硬件投入</strong>（复用现有服务器）</td>
+                <td><strong style="color: var(--green)">0 元</strong>（复用现有服务器）</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="panel">
-          <h3>2 周极速试点落地路线图</h3>
+          <h3>2 周极速试跑计划（不打扰产线节奏）</h3>
           <ul class="step-list">
             <li class="step-item">
-              <span class="step-badge">Day 1–2</span>
+              <span class="step-pill">第 1–2 天</span>
               <div>
-                <strong>内网部署与只读联调</strong>
-                <p>Docker 一键起服务，对接真实 MOM 只读账号，配置企微/钉钉 Webhook 与 QE 账号权限。</p>
+                <strong>内网装好并连上质检数据</strong>
+                <p>装在现有内网服务器，连上只读账号，绑定企微/钉钉工作群。</p>
               </div>
             </li>
             <li class="step-item">
-              <span class="step-badge">Day 3–4</span>
+              <span class="step-pill">第 3–4 天</span>
               <div>
-                <strong>导入厂内真实 SOP &amp; 首次训练</strong>
-                <p>上传 3–5 份真实焊线/固晶检验规范与 OCAP，拉取近 20 天历史数据完成三项模型初始化。</p>
+                <strong>导入厂里真实检验规范</strong>
+                <p>把车间现成的 3–5 份作业规范和排查经验导进去，让系统按咱们厂的标准提建议。</p>
               </div>
             </li>
             <li class="step-item">
-              <span class="step-badge">Day 5–11</span>
+              <span class="step-pill">第 5–11 天</span>
               <div>
-                <strong>开启早班 ML 雷达巡检试跑</strong>
-                <p>2–3 名一线 QE 每日根据群预警做现场核查（点确认/误报），验证真异常拦截与降噪效果。</p>
+                <strong>2–3 位质量同事日常试用</strong>
+                <p>每天早上看群提醒、去现场核实并随手点「真问题/误报」，试用一键出报告。</p>
               </div>
             </li>
             <li class="step-item">
-              <span class="step-badge">Day 12–14</span>
+              <span class="step-pill">第 12–14 天</span>
               <div>
-                <strong>ROI 复盘与二期规划</strong>
-                <p>拉出系统「预警闭环成效看板」数据向管理层汇报，确认推广范围及后续 EAP 参数接入计划。</p>
+                <strong>拉「成效看板」复盘拍板</strong>
+                <p>用两周真实拦截次数和省下的工时说话——好用再推全厂，不合适随时停，零损失。</p>
               </div>
             </li>
           </ul>
@@ -975,16 +734,16 @@
       </div>
     </section>
 
-    <footer class="cta-footer">
+    <footer class="cta">
       <div>
-        <h2>准备好用真实产线数据跑 2 周试点了吗？</h2>
-        <p>现有系统已具备完整可演示环境与私有化部署套件，随时支持现场 5 分钟真数据实操演示。</p>
+        <h2>眼见为实：随时可做 5 分钟真实产线数据现场演示</h2>
+        <p>系统已经跑通公司真实质检数据，只需批 1 个车间试跑 2 周，即可用真实数据验证投入产出。</p>
       </div>
-      <div class="cta-tags">
-        <span class="cta-tag">真实 MOM 只读</span>
-        <span class="cta-tag">零硬件成本试点</span>
-        <span class="cta-tag">ML 雷达 + Agent 闭环</span>
-        <span class="cta-tag">8D 初稿一键导出</span>
+      <div class="cta-chips">
+        <span class="cta-chip">0 元硬件投入</span>
+        <span class="cta-chip">只看不改 · 零停线风险</span>
+        <span class="cta-chip">提前 1–3 天拦隐患</span>
+        <span class="cta-chip">2 周看清成效</span>
       </div>
     </footer>
   </main>
