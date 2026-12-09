@@ -3,12 +3,84 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import httpx
 
 USER_AGENT = "quality-ai-demo/1.0"
 DEFAULT_TIMEOUT = 90.0
+
+_LEAKED_BLOCK_PATTERNS = [
+    re.compile(r"<tool_calls(?::[\w-]+)?>[\s\S]*?</tool_calls(?::[\w-]+)?>", re.I),
+    re.compile(r"<tool_call(?::[\w-]+)?>[\s\S]*?</tool_call(?::[\w-]+)?>", re.I),
+    re.compile(r"<function_calls?>[\s\S]*?</function_calls?>", re.I),
+    re.compile(r"<invoke\b[^>]*>[\s\S]*?</invoke>", re.I),
+    re.compile(r"<think(?:ing)?>[\s\S]*?</think(?:ing)?>", re.I),
+]
+_LEAKED_UNCLOSED_RE = re.compile(r"<(?:tool_calls?|function_calls?|think(?:ing)?)(?::[\w-]+)?>[\s\S]*$", re.I)
+_LEAKED_ORPHAN_TAG_RE = re.compile(r"</?(?:tool_calls?|arg_key|arg_value|function_calls?|invoke|think(?:ing)?)(?::[\w-]+)?>", re.I)
+_INLINE_TOOL_CALL_RE = re.compile(r"<tool_call(?::([\w-]+))?>([\s\S]*?)</tool_call(?::[\w-]+)?>", re.I)
+_INLINE_ARG_PAIR_RE = re.compile(
+    r"<arg_key(?::[\w-]+)?>([\s\S]*?)</arg_key(?::[\w-]+)?>\s*<arg_value(?::[\w-]+)?>([\s\S]*?)</arg_value(?::[\w-]+)?>",
+    re.I,
+)
+_STREAM_SUPPRESS_START_RE = re.compile(r"<(?:tool_calls?|function_calls?|think(?:ing)?)(?::[\w-]+)?>", re.I)
+
+
+def strip_leaked_tool_markup(text: str) -> str:
+    """移除部分 OpenAI 兼容网关泄露到正文中的伪 XML 工具调用或思考标签。"""
+    out = text or ""
+    if "<" not in out:
+        return out
+    for pat in _LEAKED_BLOCK_PATTERNS:
+        out = pat.sub("", out)
+    out = _LEAKED_UNCLOSED_RE.sub("", out)
+    out = _LEAKED_ORPHAN_TAG_RE.sub("", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+def extract_inline_xml_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """将模型误输出在 content 里的 <tool_calls:id><tool_call:id>...</tool_call:id></tool_calls:id>
+    解析为标准 OpenAI tool_calls，并从面向用户的正文中彻底清除。
+    """
+    raw = text or ""
+    if "<tool_call" not in raw.lower():
+        return strip_leaked_tool_markup(raw), []
+    parsed_calls: list[dict[str, Any]] = []
+    for idx, match in enumerate(_INLINE_TOOL_CALL_RE.finditer(raw)):
+        tag_id = (match.group(1) or "").strip()
+        body = (match.group(2) or "").strip()
+        if not body:
+            continue
+        # 工具名位于首个 <arg_key 之前
+        first_arg = body.find("<arg_key")
+        tool_name = (body[:first_arg] if first_arg >= 0 else body).strip()
+        tool_name = re.sub(r"\s+", "", tool_name)
+        if not tool_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", tool_name):
+            continue
+        args: dict[str, Any] = {}
+        for k_raw, v_raw in _INLINE_ARG_PAIR_RE.findall(body):
+            k = k_raw.strip()
+            v_str = v_raw.strip()
+            if not k:
+                continue
+            try:
+                args[k] = json.loads(v_str)
+            except Exception:
+                args[k] = v_str
+        parsed_calls.append(
+            {
+                "id": f"inline_{tag_id or idx}_{idx}",
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+    return strip_leaked_tool_markup(raw), parsed_calls
 
 
 class LLMClientError(Exception):
@@ -225,10 +297,11 @@ def chat_completion_turn(
             finish_reason = ""
             saw_sse = False
             raw_lines: list[str] = []
+            suppress_stream = False
             for raw_line in resp.iter_lines():
                 if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
                     return {
-                        "content": "".join(parts).strip(),
+                        "content": strip_leaked_tool_markup("".join(parts)),
                         "tool_calls": [],
                         "finish_reason": "cancelled",
                     }
@@ -257,7 +330,9 @@ def chat_completion_turn(
                     if piece:
                         piece_str = str(piece)
                         parts.append(piece_str)
-                        if callable(on_delta):
+                        if not suppress_stream and _STREAM_SUPPRESS_START_RE.search("".join(parts)):
+                            suppress_stream = True
+                        if callable(on_delta) and not suppress_stream:
                             try:
                                 on_delta(piece_str)
                             except Exception:
@@ -268,7 +343,9 @@ def chat_completion_turn(
                     piece = _choice_text(chunk)
                     if piece:
                         parts.append(piece)
-                        if callable(on_delta):
+                        if not suppress_stream and _STREAM_SUPPRESS_START_RE.search("".join(parts)):
+                            suppress_stream = True
+                        if callable(on_delta) and not suppress_stream:
                             try:
                                 on_delta(piece)
                             except Exception:
@@ -284,11 +361,20 @@ def chat_completion_turn(
                 }
             else:
                 turn = parse_completion_turn("\n".join(raw_lines))
-                if turn["content"] and callable(on_delta):
+                clean_preview = strip_leaked_tool_markup(turn.get("content") or "")
+                if clean_preview and callable(on_delta):
                     try:
-                        on_delta(turn["content"])
+                        on_delta(clean_preview)
                     except Exception:
                         pass
+        # 兜底解析/清理模型误把伪 XML 工具调用输出到正文的情况
+        if tools and not turn["tool_calls"] and turn.get("content"):
+            clean_text, inline_calls = extract_inline_xml_tool_calls(turn["content"])
+            turn["content"] = clean_text
+            if inline_calls:
+                turn["tool_calls"] = inline_calls
+        elif turn.get("content"):
+            turn["content"] = strip_leaked_tool_markup(turn["content"])
         if not turn["content"] and not turn["tool_calls"]:
             raise LLMClientError("LLM 返回空内容。")
         return turn

@@ -766,3 +766,34 @@ def test_retry_job_updates_conversation_message_job_id(tool_agent_env, monkeypat
     assert asst["text"] == "重试后已成功回复。"
 
 
+def test_inline_xml_tool_calls_parsed_and_stripped_from_reports():
+    from app.core.agent.llm_client import extract_inline_xml_tool_calls, strip_leaked_tool_markup
+    from app.core.agent.tool_agent import _clean_report_prose
+
+    leaked = (
+        "结论：属于单机波动放大。\n"
+        "<tool_calls:6124c78e><tool_call:6124c78e>search_quality_knowledge"
+        "<arg_key:6124c78e>query</arg_key:6124c78e>"
+        "<arg_value:6124c78e>FM-4012WS-450U-G13Z-ELY5 同型号 金球推力偏低 线材 YF-G1-23 排查步骤</arg_value:6124c78e>"
+        "<arg_key:6124c78e>keywords</arg_key:6124c78e>"
+        '<arg_value:6124c78e>["FM-4012WS-450U-G13Z-ELY5", "YF-G1-23", "BS250G", "推力偏低"]</arg_value:6124c78e>'
+        "</tool_call:6124c78e></tool_calls:6124c78e>\n"
+        "建议优先核查该机台。"
+    )
+    clean_text, parsed = extract_inline_xml_tool_calls(leaked)
+    assert "<tool_call" not in clean_text
+    assert "arg_key" not in clean_text
+    assert len(parsed) == 1
+    assert parsed[0]["function"]["name"] == "search_quality_knowledge"
+    args = json.loads(parsed[0]["function"]["arguments"])
+    assert args["query"].startswith("FM-4012WS")
+    assert args["keywords"] == ["FM-4012WS-450U-G13Z-ELY5", "YF-G1-23", "BS250G", "推力偏低"]
+
+    assert strip_leaked_tool_markup(leaked) == "结论：属于单机波动放大。\n\n建议优先核查该机台。"
+    assert "<tool_call" not in _clean_report_prose(leaked)
+    # 未闭合的流式残留片段也必须彻底清除
+    unclosed = "正文片段<tool_calls:abc123><tool_call:abc123>search_quality_knowledge<arg_key:abc123>query"
+    assert strip_leaked_tool_markup(unclosed) == "正文片段"
+
+
+

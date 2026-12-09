@@ -97,9 +97,23 @@ function hasReport(turn?: Turn) {
   return !!(report && typeof report === 'object' && Object.keys(report).length > 0)
 }
 
+function stripLeakedMarkup(raw: string): string {
+  if (!raw || !raw.includes('<')) return raw || ''
+  return raw
+    .replace(/<tool_calls(?::[\w-]+)?>[\s\S]*?<\/tool_calls(?::[\w-]+)?>/gi, '')
+    .replace(/<tool_call(?::[\w-]+)?>[\s\S]*?<\/tool_call(?::[\w-]+)?>/gi, '')
+    .replace(/<function_calls?>[\s\S]*?<\/function_calls?>/gi, '')
+    .replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '')
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+    .replace(/<(?:tool_calls?|function_calls?|think(?:ing)?)(?::[\w-]+)?>[\s\S]*$/i, '')
+    .replace(/<\/?(?:tool_calls?|arg_key|arg_value|function_calls?|invoke|think(?:ing)?)(?::[\w-]+)?>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 function chatReplyText(turn?: Turn) {
   if (!turn) return ''
-  return turn.result?.reply || turn.text || ''
+  return stripLeakedMarkup(turn.result?.reply || turn.text || '')
 }
 
 function chatReplyHtml(turn?: Turn): string {
@@ -110,7 +124,7 @@ function chatReplyHtml(turn?: Turn): string {
 }
 
 function streamingHtml(turn?: Turn): string {
-  const raw = (turn?.streamingText || '').replace(/^(?:\*\*)?报告标题(?:\*\*)?\s*[:：].*\n+/, '')
+  const raw = stripLeakedMarkup(turn?.streamingText || '').replace(/^(?:\*\*)?报告标题(?:\*\*)?\s*[:：].*\n+/, '')
   if (!raw.trim()) return ''
   const html = marked.parse(raw, { async: false, breaks: true }) as string
   return DOMPurify.sanitize(html)

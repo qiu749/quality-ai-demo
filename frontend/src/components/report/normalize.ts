@@ -1,5 +1,20 @@
 import { TOOL_LABELS } from '../../api/client'
 
+export function stripLeakedToolMarkup(text: string): string {
+  let out = String(text || '')
+  if (!out.includes('<')) return out
+  out = out
+    .replace(/<tool_calls(?::[\w-]+)?>[\s\S]*?<\/tool_calls(?::[\w-]+)?>/gi, '')
+    .replace(/<tool_call(?::[\w-]+)?>[\s\S]*?<\/tool_call(?::[\w-]+)?>/gi, '')
+    .replace(/<function_calls?>[\s\S]*?<\/function_calls?>/gi, '')
+    .replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '')
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+    .replace(/<(?:tool_calls?|function_calls?|think(?:ing)?)(?::[\w-]+)?>[\s\S]*$/i, '')
+    .replace(/<\/?(?:tool_calls?|arg_key|arg_value|function_calls?|invoke|think(?:ing)?)(?::[\w-]+)?>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+  return out.trim()
+}
+
 const TYPE_LABEL: Record<string, string> = {
   outlier: '测量值离群',
   near_spec_limit: '接近规格限值',
@@ -261,13 +276,24 @@ export function normalizeReport(input: any, steps?: any[]) {
   const executive = (Array.isArray(conclusion.executive) && conclusion.executive.length
     ? conclusion.executive
     : [conclusion.quality_status, [conclusion.occurred_anomalies, conclusion.potential_risks, conclusion.top_issue ? `建议优先关注：${conclusion.top_issue}。` : ''].filter(Boolean).join(' ')]
-  ).filter((p: any) => p && String(p).trim()).slice(0, 2)
-  const bodyMarkdown = String(report.body_markdown || '').trim()
-  const sections = Array.isArray(report.sections) ? report.sections : []
+  ).map((p: any) => stripLeakedToolMarkup(String(p || ''))).filter(Boolean).slice(0, 2)
+  const bodyMarkdown = stripLeakedToolMarkup(String(report.body_markdown || ''))
+  const sections = (Array.isArray(report.sections) ? report.sections : []).map((s: any) => ({
+    ...s,
+    heading: stripLeakedToolMarkup(String(s?.heading || '')),
+    markdown: stripLeakedToolMarkup(String(s?.markdown || '')),
+  })).filter((s: any) => s.markdown)
 
   const charts = (report.charts || []).filter(chartHasData)
   const toolRuns = report.tool_runs || report.investigation || report.evidence || steps || result?.tool_calls || []
-  const groups = report.recommendation_groups || { priority: [], investigate_objects: [], methods: report.recommendations || [], missing_data: [] }
+  const rawGroups = report.recommendation_groups || { priority: [], investigate_objects: [], methods: report.recommendations || [], missing_data: [] }
+  const cleanRecList = (arr: any) => (Array.isArray(arr) ? arr.map((x: any) => stripLeakedToolMarkup(String(x || ''))).filter(Boolean) : [])
+  const groups = {
+    priority: cleanRecList(rawGroups.priority),
+    investigate_objects: cleanRecList(rawGroups.investigate_objects),
+    methods: cleanRecList(rawGroups.methods),
+    missing_data: cleanRecList(rawGroups.missing_data),
+  }
   const uniq = (arr: any[]) => {
     const seen = new Set<string>()
     const out: string[] = []
@@ -296,7 +322,7 @@ export function normalizeReport(input: any, steps?: any[]) {
     indicators: metrics.measurement_indicators || [],
     charts,
     risks: allRisks,
-    recommendations: report.recommendations || [],
+    recommendations: cleanRecList(report.recommendations),
     recommendationGroups: groups,
     limitations: operatorLimits,
     technicalLimits,

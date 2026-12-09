@@ -9,7 +9,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.constants import COPILOT_DISCLAIMER, DEMO_RULE_DISCLAIMER, normalize_scenario
-from app.core.agent.llm_client import LLMClientError, chat_completion_turn
+from app.core.agent.llm_client import LLMClientError, chat_completion_turn, strip_leaked_tool_markup
 from app.core.agent.memory import (
     format_active_risks_for_prompt,
     format_memories_for_prompt,
@@ -261,8 +261,8 @@ def _strip_markdown_for_plain_report(text: str) -> str:
 
 
 def _clean_report_prose(text: str) -> str:
-    """清理正文中偶发的算法/字段缩写，保持质量工程中文可读性。"""
-    out = text or ""
+    """清理正文中偶发的算法/字段缩写与伪 XML 工具调用标签，保持质量工程中文可读性。"""
+    out = strip_leaked_tool_markup(text or "")
     out = re.sub(r"\bspec_low\b", "规格下限", out, flags=re.I)
     out = re.sub(r"\blsl\s*=\s*", "规格下限 ", out, flags=re.I)
     out = re.sub(r"\bEWMA\s*z\s*=\s*", "过程均值偏移 ", out, flags=re.I)
