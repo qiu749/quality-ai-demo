@@ -256,6 +256,7 @@ class AnalyzeRequest(BaseModel):
     conversation_id: str | None = None
     thread_id: str | None = None
     skill_name: str | None = None
+    plan_mode: bool = False
 
 
 def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
@@ -315,6 +316,7 @@ def _analyze_request_payload(req: AnalyzeRequest) -> dict[str, Any] | Any:
         "conversation_id": conversation_id,
         "thread_id": thread_id,
         "skill_name": (req.skill_name or "").strip().lower() or None,
+        "plan_mode": bool(req.plan_mode),
         "assistant_message_id": assistant_message_id,
     }
 
@@ -363,6 +365,7 @@ def analyze(req: AnalyzeRequest, user: AuthUser = Depends(require_perm(PERM_ANAL
         thread_id=prepared.get("thread_id"),
         conversation_id=prepared.get("conversation_id"),
         skill_name=prepared.get("skill_name"),
+        plan_mode=bool(prepared.get("plan_mode")),
         user_context=prepared.get("user_context"),
     )
     if result.get("response_type") == "chat":

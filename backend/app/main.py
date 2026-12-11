@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from contextlib import asynccontextmanager
@@ -63,6 +67,7 @@ origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins or ["*"],
+    allow_origin_regex=getattr(settings, "cors_origin_regex", None) or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -84,8 +89,7 @@ app.include_router(skills_router, prefix="/api")
 app.include_router(ml_router, prefix="/api")
 
 
-@app.get("/")
-def root():
+def _api_root():
     return {
         "name": "质量 AI Demo",
         "version": __version__,
@@ -93,3 +97,34 @@ def root():
         "data_source": settings.source_code,
         "data_source_label": settings.source_label,
     }
+
+
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+_SPA_RESERVED = {"api", "docs", "redoc", "openapi.json"}
+
+
+if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "index.html").is_file():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/")
+    def spa_index():
+        return FileResponse(FRONTEND_DIST / "index.html")
+
+    @app.get("/{full_path:path}")
+    def spa_fallback(full_path: str):
+        first = full_path.split("/", 1)[0]
+        if first in _SPA_RESERVED:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        try:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST.resolve()):
+                return FileResponse(candidate)
+        except (OSError, ValueError):
+            pass
+        return FileResponse(FRONTEND_DIST / "index.html")
+else:
+    @app.get("/")
+    def root():
+        return _api_root()

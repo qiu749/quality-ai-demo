@@ -62,7 +62,13 @@ class Settings(BaseSettings):
     llm_keep_tail_ratio: float = Field(default=0.25, validation_alias="LLM_KEEP_TAIL_RATIO")
     llm_max_output_tokens: int = Field(default=8192, validation_alias="LLM_MAX_OUTPUT_TOKENS")
 
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173"
+    cors_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:4173,http://127.0.0.1:4173,"
+        "http://localhost:8000,http://127.0.0.1:8000"
+    )
+    # 办公网试用来源（localhost / 10.x 内网）。同端口前后端同源时浏览器通常不走 CORS。
+    cors_origin_regex: str = r"https?://(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?"
 
     # 可选局域网安全加固配置：
     # - ADMIN_API_TOKEN 为空时保持本机单人零门槛模式；配置后敏感技能操作需携带 X-Admin-Token 请求头

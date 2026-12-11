@@ -34,6 +34,9 @@ from app.core.agent.tool_schemas import (
     MEMORY_TOOL_NAMES,
     MEMORY_WRITE_TOOLS,
     OPENAI_TOOLS,
+    PLAN_HITL_TOOLS,
+    PLAN_TOOLS,
+    PLAN_TOOL_NAMES,
     SKILL_TOOLS,
     SKILL_TOOL_NAMES,
     build_tool_kwargs,
@@ -67,9 +70,12 @@ TOOL_LABELS_ZH: dict[str, str] = {
     "search_historical_risks": "查询历史风险台账",
     "load_skill": "加载分析技能 SOP",
     "predict_quality_ml": "运行真实 MOM 机器学习预测与漂移预警",
+    "predict_powder_ml": "运行配粉比例异常预警与参考配方推荐",
+    "update_plan": "更新排查进度清单",
+    "propose_analysis_plan": "提交排查计划待审批",
 }
 
-ML_TOOL_NAMES = frozenset({"predict_quality_ml"})
+ML_TOOL_NAMES = frozenset({"predict_quality_ml", "predict_powder_ml"})
 ML_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -99,7 +105,40 @@ ML_TOOLS: list[dict[str, Any]] = [
                 },
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "predict_powder_ml",
+            "description": (
+                "调用基于真实配粉看板数据训练的配粉 ML 引擎：检查工单实称用量相对官方配方的粉胶比、A/B 胶比、单项荧光粉偏差与跨工单物料漂移；"
+                "若用户询问某型号的参考配方，也可传入 mode='recommend' 与 product_type 输出 ML 预测粉胶比及最相似历史配方。"
+                "注意：因分光实测尚未采集，不做色温/落BIN 预测。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["forecast", "recommend"],
+                        "description": "forecast=配粉异常预警与物料漂移（默认）；recommend=按产品型号推荐参考配方。",
+                    },
+                    "order_no": {
+                        "type": "string",
+                        "description": "可选：定点排查指定配粉工单号（如 5101-261111008）。",
+                    },
+                    "product_type": {
+                        "type": "string",
+                        "description": "可选：按产品型号筛选或推荐参考配方。",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "返回的高风险工单条数，默认 8。",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 _GROUP_ZH = {
@@ -171,6 +210,7 @@ TOOL_AGENT_SYSTEM_PROMPT = """你是制造现场的「质量分析助手（Quali
    - 仅当用户提问**明显缺少关键对象或有多种截然不同的排查方向**（如「查一下那台异常机台」「帮我深入查一下，你看着选方向」）时，可调用 `ask_user_clarification` 给出 2～4 个清晰选项请用户确认；对于明确的常规请求（如「你好」「分析近期生产质量」「看看金线推拉力」），不要多余打断用户；
    - **长期记忆（`save_memory`）**：仅在用户明确要求「记住以后……」「备注一下……」或给出明确可复用的偏好/产线前提（如“平时优先看 BS250G”“WB-03 本周停机维护”）时调用 `save_memory`，写入后在回复中告知用户已记住且可在左侧「长期记忆」随时修改或删除；临时停机/检修类背景务必设置合理 `ttl_days`；**严禁**把未经核实的推测当作长期记忆写入，也**严禁**把召回的历史记忆当作当前批次 MOM 实测事实；
    - **历史风险联动（`search_historical_risks`）**：当用户询问历史风险状态、某对象是否反复出现异常，或需要对比历史已发现/已关闭风险时，调用 `search_historical_risks`。
+   - **实时排查进度清单（`update_plan`）**：当任务属于复杂多步排查（如 8D 异常报告、深度根因分析、跨维度对标、已加载多步分析技能或已获批的规划方案）时，先调用 `update_plan` 建立 3～6 步清单，并在关键节点更新状态（`in_progress` → `done` / `skipped`）；简单问候、概念科普或单步轻量查数**不要**调用 `update_plan`。
 7. **输出风格与排版红线（一页纸干货原则，极致可读、拒绝废话与重复）**：
    - **篇幅控制**：报告正文严格控制在 **300～500 字**，短句直给，每个小节最多 **3 条要点**，每条不超过 **2 句话**；绝不写长篇流水账。
    - **首句给新定性**：严禁复述用户已给出的报警条件。第一节第一句直接给出**查证后的工程定性**（如「结论：属于单机过程退化，非同型号批量波动」），随后仅用 2～3 条最硬的对比数据支撑。
@@ -463,6 +503,72 @@ def _is_greeting_like(text: str) -> bool:
     return norm in {"你好", "您好", "你好呀", "你好啊", "hi", "hello", "hey", "在吗", "你是谁", "你能做什么", "怎么用", "帮助", "help"}
 
 
+_COMPLEX_TASK_RE = re.compile(
+    r"(8d|根因|深度排查|全面排查|全面分析|五步排查|联合排查|复盘|交接班|系统排查|多维|专项排查)",
+    re.I,
+)
+
+
+def _is_complex_analysis_task(task: str, *, skill_name: str | None = None) -> bool:
+    if skill_name:
+        return True
+    text = (task or "").strip()
+    if not text or _is_greeting_like(text):
+        return False
+    return bool(_COMPLEX_TASK_RE.search(text))
+
+
+_VALID_PLAN_STATUSES = frozenset({"pending", "in_progress", "done", "skipped"})
+
+
+def _normalize_plan_steps(raw_steps: Any, *, default_status: str = "pending") -> list[dict[str, Any]]:
+    if not isinstance(raw_steps, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_steps[:8]):
+        if isinstance(item, str):
+            title = item.strip()[:80]
+            if not title:
+                continue
+            out.append({"id": f"step_{idx + 1}", "title": title, "status": default_status})
+            continue
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("label") or "").strip()[:80]
+        if not title:
+            continue
+        st = str(item.get("status") or default_status).strip().lower()
+        if st not in _VALID_PLAN_STATUSES:
+            st = default_status
+        step_obj: dict[str, Any] = {
+            "id": str(item.get("id") or f"step_{idx + 1}").strip()[:32],
+            "title": title,
+            "status": st,
+        }
+        note = str(item.get("note") or item.get("rationale") or "").strip()[:120]
+        if note:
+            step_obj["note"] = note
+        tool_hint = str(item.get("tool_hint") or "").strip()[:48]
+        if tool_hint:
+            step_obj["tool_hint"] = tool_hint
+        out.append(step_obj)
+    return out
+
+
+def _finalize_plan(plan: dict[str, Any] | None, *, cancelled: bool = False, rejected: bool = False) -> dict[str, Any] | None:
+    if not plan or not isinstance(plan.get("steps"), list):
+        return plan
+    if cancelled or rejected:
+        return plan
+    final_steps = []
+    for st in plan["steps"]:
+        row = dict(st)
+        if row.get("status") == "in_progress":
+            row["status"] = "done"
+        final_steps.append(row)
+    return {**plan, "steps": final_steps}
+
+
 def run_tool_calling_agent(
     *,
     scenario: str,
@@ -478,6 +584,7 @@ def run_tool_calling_agent(
     cancel_event=None,
     allow_memory_write: bool = True,
     skill_name: str | None = None,
+    plan_mode: bool = False,
     thread_id: str,
     conversation_id: str | None = None,
     user_context: dict[str, Any] | None = None,
@@ -527,6 +634,26 @@ def run_tool_calling_agent(
         system_blocks.append(skill_catalog)
     if rolling_summary:
         system_blocks.append(f"[本会话早期对话滚动摘要（自动压缩）]\n{rolling_summary}")
+    if plan_mode:
+        if callable(hitl_cb):
+            system_blocks.append(
+                "[规划模式（Plan Mode）指令]\n"
+                "用户已主动开启「规划模式」。在调用任何 MOM 数据查询或 ML 预测工具之前：\n"
+                "1. 第 1 轮必须先调用 `propose_analysis_plan`，提交 3～6 步结构化排查计划（含标题、目标、步骤与边界假设），等待质量工程师审阅批准。\n"
+                "2. 若工程师批准（或补充了排除机台、限定型号/窗口等约束），严格按批准的计划和补充约束执行，并在推进各步时调用 `update_plan` 实时更新清单状态。\n"
+                "3. 若工程师拒绝或取消计划，不要调用数据工具，简短礼貌地确认已取消即可。"
+            )
+        else:
+            system_blocks.append(
+                "[规划模式（Plan Mode）指令]\n"
+                "用户已开启「规划模式」（当前为非交互同步调用）。请先调用 `update_plan` 列出 3～6 步结构化排查清单，再按步骤执行并同步更新状态。"
+            )
+    elif _is_complex_analysis_task(task, skill_name=skill_name):
+        system_blocks.append(
+            "[复杂任务实时清单提示]\n"
+            "本次属于多步复杂排查/专项报告任务。建议先调用 `update_plan` 建立 3～6 步排查清单（第一步设为 `in_progress`，其余 `pending`），"
+            "在并行或串行调用工具推进阶段时及时更新状态，帮助工程师直观了解执行进度。"
+        )
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": "\n\n".join(system_blocks)},
@@ -552,6 +679,8 @@ def run_tool_calling_agent(
     cancelled = False
     context_compacted = bool(rolling_summary)
     stop_reason = "模型已完成对话与工具调查"
+    current_plan: dict[str, Any] | None = None
+    plan_rejected = False
 
     def _emit_event(event_type: str, data: dict[str, Any]) -> None:
         if callable(event_cb):
@@ -559,6 +688,11 @@ def run_tool_calling_agent(
                 event_cb(event_type, data)
             except Exception:
                 pass
+
+    def _emit_plan_update() -> None:
+        if not current_plan:
+            return
+        _emit_event("plan_update", dict(current_plan))
 
     def _emit_progress(current_tool: str, msg: str) -> None:
         if not callable(progress_cb):
@@ -571,6 +705,7 @@ def run_tool_calling_agent(
                     "current_tool": current_tool,
                     "message": msg,
                     "tool_names": [c.get("tool") for c in calls],
+                    "plan": current_plan,
                     "calls": [
                         {
                             "step": c.get("step"),
@@ -593,6 +728,7 @@ def run_tool_calling_agent(
             pass
 
     def _execute_hitl(tool_name: str, raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        nonlocal current_plan, plan_rejected
         step_no = len(calls) + 1
         label = _tool_label(tool_name)
         _emit_event(
@@ -612,6 +748,126 @@ def run_tool_calling_agent(
             msg = "当前为非交互模式，无法发起人工确认，请直接按默认范围继续或如实说明。"
             _emit_event("tool_end", {"step": step_no, "tool": tool_name, "label": label, "status": "unavailable", "message": msg, "duration_ms": 0})
             return json.dumps({"ok": False, "message": msg}, ensure_ascii=False)
+
+        if tool_name == "propose_analysis_plan":
+            plan_title = str(raw_args.get("title") or "质量排查执行计划").strip()[:60]
+            plan_goal = str(raw_args.get("goal") or task).strip()[:200]
+            raw_steps = _normalize_plan_steps(raw_args.get("steps"), default_status="pending")
+            if not raw_steps:
+                raw_steps = [
+                    {"id": "step_1", "title": "获取窗口质量概况与规则信号", "status": "pending"},
+                    {"id": "step_2", "title": "定位异常维度与对比分析", "status": "pending"},
+                    {"id": "step_3", "title": "汇总证据并输出排查建议", "status": "pending"},
+                ]
+            raw_assumptions = [
+                str(x).strip()[:120]
+                for x in (raw_args.get("assumptions") or [])
+                if str(x).strip()
+            ][:5]
+            plan_payload = {
+                "action_type": "analysis_plan",
+                "title": plan_title,
+                "goal": plan_goal,
+                "steps": raw_steps,
+                "assumptions": raw_assumptions,
+            }
+            ans = hitl_cb(
+                {
+                    "kind": "plan_approval",
+                    "title": f"请审阅排查计划：{plan_title}",
+                    "question": plan_goal,
+                    "context": "确认后将按此计划逐步执行并实时更新进度；你也可以在下方补充排除项或约束条件。",
+                    "payload": plan_payload,
+                    "options": [
+                        {"id": "approve", "label": "按计划执行", "description": "立即按以上步骤开始排查"},
+                        {"id": "reject", "label": "取消计划", "description": "暂不执行本次排查"},
+                    ],
+                    "allow_free_text": True,
+                }
+            )
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            decision = str(ans.get("decision") or "").lower()
+            selected = str(ans.get("selected_option") or "").lower()
+            extra_txt = str(ans.get("text") or "").strip()
+            approved = (
+                not ans.get("cancelled")
+                and not ans.get("timed_out")
+                and (decision in {"approve", "reply"} or selected in {"approve", "按计划执行"})
+                and decision != "reject"
+            )
+            if approved:
+                exec_steps = [dict(s) for s in raw_steps]
+                if exec_steps:
+                    exec_steps[0]["status"] = "in_progress"
+                current_plan = {
+                    "title": plan_title,
+                    "goal": plan_goal,
+                    "mode": "plan_mode",
+                    "approved": True,
+                    "assumptions": raw_assumptions,
+                    "user_constraints": extra_txt,
+                    "steps": exec_steps,
+                }
+                _emit_plan_update()
+                msg = (
+                    f"工程师已批准排查计划（附加约束：{extra_txt}）"
+                    if extra_txt
+                    else f"工程师已批准「{plan_title}」（共 {len(exec_steps)} 步），开始执行"
+                )
+                outcome = {
+                    "ok": True,
+                    "approved": True,
+                    "user_constraints": extra_txt,
+                    "steps_count": len(exec_steps),
+                    "message": msg,
+                }
+            else:
+                plan_rejected = True
+                current_plan = {
+                    "title": plan_title,
+                    "goal": plan_goal,
+                    "mode": "plan_mode",
+                    "approved": False,
+                    "assumptions": raw_assumptions,
+                    "user_constraints": extra_txt,
+                    "steps": [{**s, "status": "skipped"} for s in raw_steps],
+                }
+                _emit_plan_update()
+                msg = "工程师已取消该排查计划，未调用数据工具。"
+                outcome = {"ok": True, "approved": False, "message": msg}
+            calls.append(
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": plan_title[:28],
+                    "arguments": plan_payload,
+                    "reason": reason,
+                    "source": "hitl",
+                    "source_label": "计划审批",
+                    "sample_size": None,
+                    "data_quality": "ok",
+                    "available": True,
+                    "message": msg,
+                    "gaps": [],
+                    "duration_ms": duration_ms,
+                    "result": outcome,
+                }
+            )
+            _emit_event(
+                "tool_end",
+                {
+                    "step": step_no,
+                    "tool": tool_name,
+                    "label": label,
+                    "arg_summary": plan_title[:28],
+                    "status": "done",
+                    "message": msg,
+                    "source_label": "计划审批",
+                    "duration_ms": duration_ms,
+                },
+            )
+            return json.dumps(outcome, ensure_ascii=False)
 
         if tool_name == "ask_user_clarification":
             raw_opts = raw_args.get("options") if isinstance(raw_args.get("options"), list) else []
@@ -1248,6 +1504,109 @@ def run_tool_calling_agent(
         )
         return json.dumps(outcome, ensure_ascii=False, default=str)
 
+    def _execute_powder_ml_tool(raw_args: dict[str, Any], reason: str, *, round_no: int = 1) -> str:
+        step_no = len(calls) + 1
+        mode = str(raw_args.get("mode") or "forecast").strip().lower()
+        req_order = str(raw_args.get("order_no") or "").strip() or None
+        req_prod = str(raw_args.get("product_type") or "").strip() or None
+        req_top = max(1, min(int(raw_args.get("top_k") or 8), 20))
+        label = _tool_label("predict_powder_ml")
+        arg_summary = (
+            f"参考配方推荐 · {req_prod}"
+            if mode == "recommend" and req_prod
+            else (" · ".join([x for x in [f"工单 {req_order}" if req_order else "", f"型号 {req_prod}" if req_prod else "", f"Top {req_top}" if not req_order else ""] if x]) or "全量配粉扫描")
+        )
+        t0 = time.monotonic()
+        _emit_event(
+            "tool_start",
+            {"step": step_no, "tool": "predict_powder_ml", "label": label, "arg_summary": arg_summary, "arguments": raw_args, "round": round_no, "reason": reason},
+        )
+        try:
+            from app.core.ml.powder_ml import recommend_powder_recipe, run_powder_ml_forecast
+
+            if mode == "recommend" and req_prod:
+                rec = recommend_powder_recipe(product_type=req_prod)
+                outcome = {"ok": True, "mode": "recommend", **rec}
+                msg = f"已生成型号 {req_prod} 参考配比（预测粉胶总比 {rec.get('predicted_pg_ratio_pct')}%）"
+                sample_size = len(rec.get("similar_recipes") or [])
+            else:
+                fc = run_powder_ml_forecast(order_no=req_order, product_type=req_prod, top_k=req_top)
+                outcome = {
+                    "ok": True,
+                    "mode": "forecast",
+                    "order_filter": req_order,
+                    "total_orders": fc.get("total_orders"),
+                    "high_risk_count": fc.get("high_risk_count"),
+                    "medium_risk_count": fc.get("medium_risk_count"),
+                    "multi_recipe_count": fc.get("multi_recipe_count"),
+                    "top_alerts": fc.get("records") or [],
+                    "material_drift": (fc.get("material_drift") or [])[:6],
+                    "note": "仅基于实称用量与官方配方基准对比，不含分光/色温实测预测。",
+                }
+                msg = f"扫描 {fc.get('total_orders', 0)} 个配粉工单，高风险配比异常 {fc.get('high_risk_count', 0)} 单、关注偏移 {fc.get('medium_risk_count', 0)} 单"
+                sample_size = fc.get("total_orders")
+            results_map["predict_powder_ml"] = outcome
+            avail = True
+        except Exception as exc:  # noqa: BLE001
+            outcome = {"ok": False, "message": f"配粉 ML 调用失败：{exc}"}
+            msg = outcome["message"]
+            avail = False
+            sample_size = 0
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        calls.append(
+            {
+                "step": step_no,
+                "tool": "predict_powder_ml",
+                "label": label,
+                "arg_summary": arg_summary,
+                "arguments": raw_args,
+                "reason": reason,
+                "source": "real_powder_ml",
+                "source_label": "真实配粉看板 ML 模型",
+                "sample_size": sample_size,
+                "data_quality": "ok" if avail else "unavailable",
+                "available": avail,
+                "message": msg,
+                "gaps": [],
+                "duration_ms": duration_ms,
+                "result": outcome,
+            }
+        )
+        _emit_event(
+            "tool_end",
+            {"step": step_no, "tool": "predict_powder_ml", "label": label, "arg_summary": arg_summary, "status": "done" if avail else "unavailable", "message": msg, "source_label": "真实配粉看板 ML 模型", "sample_size": sample_size, "duration_ms": duration_ms},
+        )
+        return json.dumps(outcome, ensure_ascii=False, default=str)
+
+    def _execute_plan_tool(raw_args: dict[str, Any]) -> str:
+        nonlocal current_plan
+        steps = _normalize_plan_steps(raw_args.get("steps"), default_status="pending")
+        if not steps:
+            return json.dumps({"ok": False, "message": "未提供有效的 steps 列表"}, ensure_ascii=False)
+        prev = current_plan or {}
+        title = str(raw_args.get("title") or prev.get("title") or "排查进度清单").strip()[:60]
+        current_plan = {
+            "title": title,
+            "goal": prev.get("goal") or "",
+            "mode": prev.get("mode") or ("plan_mode" if plan_mode else "checklist"),
+            "approved": prev.get("approved", True),
+            "assumptions": prev.get("assumptions") or [],
+            "user_constraints": prev.get("user_constraints") or "",
+            "steps": steps,
+        }
+        _emit_plan_update()
+        _emit_progress("update_plan", f"已更新排查清单（{sum(1 for s in steps if s['status'] == 'done')}/{len(steps)}）")
+        return json.dumps(
+            {
+                "ok": True,
+                "title": title,
+                "total": len(steps),
+                "done": sum(1 for s in steps if s["status"] == "done"),
+                "message": "进度清单已同步至界面。",
+            },
+            ensure_ascii=False,
+        )
+
     filtered_hitl_tools: list[dict[str, Any]] = []
     if callable(hitl_cb):
         for t in HITL_TOOLS:
@@ -1257,18 +1616,22 @@ def run_tool_calling_agent(
             if tname == "run_skill_script" and not _u_has_perm("skill:scripts_admin"):
                 continue
             filtered_hitl_tools.append(t)
+        if plan_mode:
+            filtered_hitl_tools.extend(PLAN_HITL_TOOLS)
 
     active_tools = (
         OPENAI_TOOLS
         + (ML_TOOLS if norm_scenario == "led" else [])
         + SKILL_TOOLS
+        + PLAN_TOOLS
         + MEMORY_READ_TOOLS
         + (MEMORY_WRITE_TOOLS if allow_memory_write else [])
         + filtered_hitl_tools
     )
 
+    max_rounds = MAX_AGENT_ROUNDS + 2 if plan_mode else MAX_AGENT_ROUNDS
     with record_load_scope(max_pages=REAL_MAX_PAGES_PER_TYPE, cancel_event=cancel_event):
-        for round_idx in range(MAX_AGENT_ROUNDS):
+        for round_idx in range(max_rounds):
             if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
                 cancelled = True
                 stop_reason = "分析已取消"
@@ -1293,12 +1656,13 @@ def run_tool_calling_agent(
                 _emit_event("token", {"delta": piece})
 
             try:
+                turn_tools = None if (plan_rejected or len(calls) >= MAX_TOOL_CALLS) else active_tools
                 turn = chat_completion_turn(
                     base_url=settings.llm_base_url,
                     api_key=settings.llm_api_key,
                     model=settings.llm_model,
                     messages=messages,
-                    tools=active_tools if len(calls) < MAX_TOOL_CALLS else None,
+                    tools=turn_tools,
                     temperature=0.2,
                     max_tokens=settings.llm_max_output_tokens,
                     on_delta=_on_delta,
@@ -1387,6 +1751,21 @@ def run_tool_calling_agent(
                     cancelled = True
                     stop_reason = "分析已取消"
                     break
+                fn = tc.get("function") or {}
+                tool_name = str(fn.get("name") or "").strip()
+                raw_args = parse_tool_arguments(fn.get("arguments"))
+
+                if tool_name in PLAN_TOOL_NAMES:
+                    plan_out = _execute_plan_tool(raw_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": plan_out,
+                        }
+                    )
+                    continue
+
                 if len(calls) >= MAX_TOOL_CALLS:
                     messages.append(
                         {
@@ -1397,16 +1776,19 @@ def run_tool_calling_agent(
                     )
                     continue
 
-                fn = tc.get("function") or {}
-                tool_name = str(fn.get("name") or "").strip()
-                raw_args = parse_tool_arguments(fn.get("arguments"))
-
                 if tool_name in ML_TOOL_NAMES:
-                    ml_out = _execute_ml_tool(
-                        raw_args,
-                        reason=f"第 {round_idx + 1} 轮调用真实 MOM 机器学习预测与漂移模型",
-                        round_no=round_idx + 1,
-                    )
+                    if tool_name == "predict_powder_ml":
+                        ml_out = _execute_powder_ml_tool(
+                            raw_args,
+                            reason=f"第 {round_idx + 1} 轮调用真实配粉配比异常与配方推荐模型",
+                            round_no=round_idx + 1,
+                        )
+                    else:
+                        ml_out = _execute_ml_tool(
+                            raw_args,
+                            reason=f"第 {round_idx + 1} 轮调用真实 MOM 机器学习预测与漂移模型",
+                            round_no=round_idx + 1,
+                        )
                     messages.append(
                         {
                             "role": "tool",
@@ -1520,6 +1902,9 @@ def run_tool_calling_agent(
             final_content = (closing.get("content") or "").strip()
 
         data_tools_called = [c["tool"] for c in calls if c.get("tool") in (DATA_TOOLS | ML_TOOL_NAMES)]
+        if current_plan:
+            current_plan = _finalize_plan(current_plan, cancelled=cancelled, rejected=plan_rejected)
+            _emit_plan_update()
 
         from app.core.agent.memory import estimate_tokens
 
@@ -1543,6 +1928,8 @@ def run_tool_calling_agent(
             return {
                 "response_type": "chat",
                 "agent_mode": "llm_tool_calling",
+                "plan_mode": bool(plan_mode),
+                "plan": current_plan,
                 "trace_metrics": trace_metrics,
                 "thread_id": thread_id,
                 "scenario": norm_scenario,
@@ -1823,6 +2210,8 @@ def run_tool_calling_agent(
     return {
         "response_type": "report",
         "agent_mode": "llm_tool_calling",
+        "plan_mode": bool(plan_mode),
+        "plan": current_plan,
         "trace_metrics": {
             **trace_metrics,
             "duration_ms": int((time.monotonic() - started_at) * 1000),

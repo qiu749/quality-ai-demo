@@ -43,6 +43,7 @@ class AnalysisJob:
     hitl_event: threading.Event = field(default_factory=threading.Event)
     hitl_response: dict[str, Any] | None = None
     queue_position: int = 0
+    plan: dict[str, Any] | None = None
 
 
 _JOBS: dict[str, AnalysisJob] = {}
@@ -116,6 +117,8 @@ def _public(job: AnalysisJob) -> dict[str, Any]:
         "task": req.get("task"),
         "scenario": req.get("scenario"),
         "intent_mode": req.get("intent_mode") or "analysis",
+        "plan_mode": bool(req.get("plan_mode")),
+        "plan": job.plan,
         "owner_user_id": req.get("owner_user_id"),
         "queue_position": job.queue_position,
         "pending_interaction": job.pending_interaction,
@@ -391,6 +394,11 @@ def _execute_job_core(
         _sync_state()
 
     def event_cb(event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "plan_update" and isinstance(data, dict):
+            job.plan = data
+            if isinstance(job.progress, dict):
+                job.progress = {**job.progress, "plan": data}
+            _sync_state()
         _emit(event_type, data)
 
     def hitl_cb(interaction: dict[str, Any]) -> dict[str, Any]:
@@ -499,10 +507,12 @@ def _execute_job_core(
             run_kwargs["raw_task"] = request.get("raw_task")
             run_kwargs["conversation_id"] = request.get("conversation_id")
             run_kwargs["skill_name"] = request.get("skill_name")
+            run_kwargs["plan_mode"] = bool(request.get("plan_mode"))
             run_kwargs["event_cb"] = event_cb
             run_kwargs["force_analysis"] = bool(request.get("force_analysis") or request.get("schedule_run_id"))
             run_kwargs["user_context"] = request.get("user_context")
             run_kwargs["patrol_mode"] = bool(request.get("schedule_run_id"))
+            run_kwargs["ml_radar"] = request.get("ml_radar")
             if not run_kwargs["force_analysis"] and not request.get("case_id"):
                 run_kwargs["hitl_cb"] = hitl_cb
         result = fn(**run_kwargs)

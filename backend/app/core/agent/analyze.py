@@ -1158,9 +1158,11 @@ def run_analysis(
     thread_id: str | None = None,
     conversation_id: str | None = None,
     skill_name: str | None = None,
+    plan_mode: bool = False,
     force_analysis: bool = False,
     user_context: dict[str, Any] | None = None,
     patrol_mode: bool = False,
+    ml_radar: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     import logging
     import uuid
@@ -1169,6 +1171,24 @@ def run_analysis(
     norm_scenario = normalize_scenario(scenario)
     intent_text = raw_task if raw_task is not None else task
     settings = get_settings()
+
+    # 定时巡检收口为确定性 Patrol Workflow：固定采集必查数据 + 按信号定向下钻 + 单次 LLM 汇总（失败自动降级）。
+    if patrol_mode and not case_id:
+        from app.core.agent.patrol import run_patrol_workflow
+
+        return run_patrol_workflow(
+            scenario=norm_scenario,
+            task=(intent_text or task or "").strip(),
+            start_time=start_time,
+            end_time=end_time,
+            filters=filters,
+            provider=provider,
+            progress_cb=progress_cb,
+            event_cb=event_cb,
+            cancel_event=cancel_event,
+            thread_id=tid,
+            ml_radar=ml_radar,
+        )
 
     # 交互式对话且已配置 LLM 时，优先走真正的 OpenAI Tool-Calling Agent；失败自动降级回规则图。
     fallback_note = ""
@@ -1198,6 +1218,7 @@ def run_analysis(
                 cancel_event=cancel_event,
                 allow_memory_write=not force_analysis,
                 skill_name=skill_name,
+                plan_mode=bool(plan_mode),
                 thread_id=tid,
                 conversation_id=conversation_id,
                 user_context=user_context,

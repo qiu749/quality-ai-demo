@@ -307,20 +307,108 @@ class MOMApiProvider:
             cache.set(key, payload, ttl)
             return payload
 
-        payload = call("GetOrderNoDetail", {"OrderNo": order_no})
-        rows, _ = _extract_records(payload if isinstance(payload, dict) else {"data": payload})
-        if not rows and isinstance(payload, list):
-            rows = [x for x in payload if isinstance(x, dict)]
-        details = []
-        for row in rows:
-            details.append(
-                {
-                    "material_name": row.get("MaterialName") or row.get("material_name") or row.get("ItemName"),
-                    "target_weight": row.get("StandardQty") or row.get("target_weight") or row.get("TargetWeight"),
-                    "actual_weight": row.get("ActualQty") or row.get("actual_weight") or row.get("ActualWeight"),
-                    "order_no": order_no,
-                }
-            )
+        # 1. 先按工单号查真实配粉称重明细（GetOrderOperForOrderNoNum）
+        actual_by_mat: dict[str, float] = {}
+        payload_num = call(
+            "GetOrderOperForOrderNoNum",
+            {"StartTime": "2020-01-01 00:00:00", "EndTime": "2099-12-31 23:59:59", "OrderNo": order_no},
+        )
+        num_rows = payload_num.get("Data") if isinstance(payload_num, dict) else payload_num
+        if isinstance(num_rows, list):
+            for r in num_rows:
+                if not isinstance(r, dict):
+                    continue
+                mat = str(r.get("MaterialNo") or r.get("MaterialName") or "").strip()
+                val = r.get("ActuralNum")
+                if mat and val is not None:
+                    try:
+                        actual_by_mat[mat] = actual_by_mat.get(mat, 0.0) + float(val)
+                    except (TypeError, ValueError):
+                        pass
+
+        # 2. 再通过 GetOrderNo 查 OrderID（GUID）-> GetOrderNoDetail 拿 BOM 预估量与配方基准值
+        details: list[dict[str, Any]] = []
+        ord_res = call(
+            "GetOrderNo",
+            {
+                "StartTime": "2020-01-01 00:00:00",
+                "EndTime": "2099-12-31 23:59:59",
+                "OrderNo": order_no,
+                "ProductType": "",
+                "MaterialNo": "",
+                "pageIndex": 1,
+                "pageSize": 5,
+            },
+        )
+        order_id = None
+        if isinstance(ord_res, dict) and isinstance(ord_res.get("Data"), dict):
+            oset = ord_res["Data"].get("orderSet") or []
+            for item in oset:
+                if isinstance(item, dict) and str(item.get("OrderNo") or "").strip() == order_no:
+                    order_id = item.get("OrderID")
+                    break
+            if not order_id and oset and isinstance(oset[0], dict):
+                order_id = oset[0].get("OrderID")
+
+        seen_mats: set[str] = set()
+        if order_id:
+            det_res = call("GetOrderNoDetail", {"OrderID": order_id, "OrderNo": order_no})
+            det_data = det_res.get("Data") if isinstance(det_res, dict) else None
+            if isinstance(det_data, dict):
+                # 优先取历史配方中的 orderDetails（含 BaseNum / MaterialDef / Accuracy）
+                order_list = det_data.get("orderList") or []
+                bom_map: dict[str, float] = {}
+                for b in det_data.get("prdTaskDetails") or []:
+                    if not isinstance(b, dict):
+                        continue
+                    mc = str(b.get("MaterialCode") or b.get("MaterialName") or "").strip()
+                    if mc and b.get("StdQty") is not None:
+                        try:
+                            bom_map[mc] = float(b["StdQty"])
+                        except (TypeError, ValueError):
+                            pass
+                if order_list and isinstance(order_list[0], dict):
+                    for od in order_list[0].get("orderDetails") or []:
+                        if not isinstance(od, dict):
+                            continue
+                        mat = str(od.get("MaterialNo") or od.get("MaterialName") or "").strip()
+                        if not mat:
+                            continue
+                        seen_mats.add(mat)
+                        details.append(
+                            {
+                                "material_name": mat,
+                                "material_def": od.get("MaterialDef") or od.get("MaterialTypeName"),
+                                "target_weight": od.get("BaseNum") if od.get("BaseNum") is not None else bom_map.get(mat),
+                                "actual_weight": actual_by_mat.get(mat),
+                                "accuracy": od.get("Accuracy"),
+                                "order_no": order_no,
+                            }
+                        )
+                elif bom_map:
+                    for mat, std_q in bom_map.items():
+                        if mat in actual_by_mat:
+                            seen_mats.add(mat)
+                            details.append(
+                                {
+                                    "material_name": mat,
+                                    "target_weight": std_q,
+                                    "actual_weight": actual_by_mat.get(mat),
+                                    "order_no": order_no,
+                                }
+                            )
+
+        # 3. 补齐仅出现在实称用量里的物料
+        for mat, act in actual_by_mat.items():
+            if mat not in seen_mats:
+                details.append(
+                    {
+                        "material_name": mat,
+                        "target_weight": None,
+                        "actual_weight": act,
+                        "order_no": order_no,
+                    }
+                )
         return details
 
     def list_pull_force(

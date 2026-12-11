@@ -283,7 +283,87 @@ HITL_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol", "run_skill_script"})
+HITL_TOOL_NAMES = frozenset({"ask_user_clarification", "propose_scheduled_patrol", "run_skill_script", "propose_analysis_plan"})
+
+PLAN_HITL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_analysis_plan",
+            "description": (
+                "在规划模式（Plan Mode）下，先向质量工程师提交结构化的排查计划卡片等待人工审批确认（支持一键按计划执行或补充约束条件）。"
+                "在用户开启规划模式时，第 1 轮应优先调用本工具展示 3～6 步排查方案，获批后再按计划逐步调用数据工具。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "简短计划标题，如：G02022474 拉力漂移专项排查计划"},
+                    "goal": {"type": "string", "description": "1～2 句说明本次排查目标与数据口径"},
+                    "steps": {
+                        "type": "array",
+                        "description": "3～6 步结构化排查步骤",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "步骤标识，如 step_1"},
+                                "title": {"type": "string", "description": "简洁中文步骤名（6～24字）"},
+                                "tool_hint": {"type": "string", "description": "可选：拟调用的主要工具或数据来源说明"},
+                                "rationale": {"type": "string", "description": "可选：这一步要验证什么假设"},
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                    "assumptions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：排查前提与边界提示（如时间窗口、不包含机台数采等）",
+                    },
+                },
+                "required": ["title", "goal", "steps"],
+            },
+        },
+    },
+]
+
+PLAN_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": (
+                "创建或更新本次复杂质量分析的实时排查进度清单（Checklist），在界面上同步展示每步状态（pending / in_progress / done / skipped）。"
+                "仅用于多步复杂任务（如 8D 异常报告、深度根因排查、已加载多步分析技能或已获批的规划方案）；简单寒暄或单步查数不要调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "排查清单标题"},
+                    "steps": {
+                        "type": "array",
+                        "description": "完整有序的 2～8 步清单，每次调用发送最新全量状态",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "步骤标识，如 step_1"},
+                                "title": {"type": "string", "description": "步骤名称"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "skipped"],
+                                    "description": "当前状态",
+                                },
+                                "note": {"type": "string", "description": "可选：该步的关键发现或跳过原因（简短）"},
+                            },
+                            "required": ["title", "status"],
+                        },
+                    },
+                },
+                "required": ["steps"],
+            },
+        },
+    },
+]
+
+PLAN_TOOL_NAMES = frozenset({"update_plan"})
 
 MEMORY_READ_TOOLS: list[dict[str, Any]] = [
     {

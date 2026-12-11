@@ -211,6 +211,7 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
             "schedule_task_id": task_id,
             "schedule_run_id": run["id"],
             "schedule_reason": reason,
+            "ml_radar": ml_radar_meta,
         }
 
         def _done(job: Any) -> None:

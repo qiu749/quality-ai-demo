@@ -18,6 +18,12 @@ from app.core.auth import (
     record_audit,
     require_perm,
 )
+from app.core.ml.powder_ml import (
+    load_powder_ml_summary,
+    recommend_powder_recipe,
+    run_powder_ml_forecast,
+    train_powder_ml_models,
+)
 from app.core.ml.process_ml import (
     load_ml_summary,
     run_live_ml_forecast,
@@ -279,3 +285,96 @@ def ml_retrain_schedule_put(
         message=("已开启自动滚动重训：" + pub["schedule_label"]) if pub["enabled"] else "已关闭自动滚动重训",
         disclaimer=COPILOT_DISCLAIMER,
     )
+
+
+class PowderMLTrainRequest(BaseModel):
+    refresh_snapshot: bool = True
+    days: int = Field(default=35, ge=7, le=1500)
+
+
+class PowderRecommendRequest(BaseModel):
+    product_type: str = Field(..., min_length=2, max_length=120)
+    holder_size: str = Field(default="", max_length=160)
+    glue_family: str = Field(default="", max_length=32)
+    chip_spec: str = Field(default="", max_length=120)
+    plan_qty: float = Field(default=100000.0, ge=1000.0)
+
+
+@router.get("/ml/powder/status")
+def powder_ml_status(user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN))):
+    ensure_scenario_access(user, "led")
+    summary = load_powder_ml_summary()
+    return ok(
+        {"trained": summary is not None, "summary": summary},
+        message="已加载真实配粉异常与配方参考模型" if summary else "尚未训练配粉模型",
+        disclaimer=COPILOT_DISCLAIMER,
+    )
+
+
+@router.get("/ml/powder/forecast")
+async def powder_ml_forecast(
+    order_no: str | None = Query(default=None),
+    product_type: str | None = Query(default=None),
+    risk_level: str | None = Query(default=None),
+    top_k: int = Query(default=60, ge=1, le=200),
+    user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
+):
+    ensure_scenario_access(user, "led")
+    try:
+        data = await asyncio.to_thread(
+            run_powder_ml_forecast,
+            order_no=order_no or None,
+            product_type=product_type or None,
+            risk_level=risk_level or None,
+            top_k=top_k,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"运行配粉配比异常预警失败：{exc}", status_code=500)
+    return ok(data, message="已完成配粉配比异常与物料漂移扫描", disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/ml/powder/train")
+async def powder_ml_train(
+    req: PowderMLTrainRequest,
+    request: Request,
+    user: AuthUser = Depends(require_perm(PERM_SCHEDULE_WRITE)),
+):
+    ensure_scenario_access(user, "led")
+    try:
+        summary = await asyncio.to_thread(
+            train_powder_ml_models,
+            refresh_snapshot=req.refresh_snapshot,
+            days=req.days,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"配粉模型训练失败：{exc}", status_code=400)
+    if user.auth_enabled:
+        record_audit(
+            user,
+            action="ml.train_powder_models",
+            resource_type="powder_ml_model",
+            resource_id=summary.get("model_version"),
+            detail={"order_count": summary.get("order_count"), "days": req.days},
+            request=request,
+        )
+    return ok(summary, message=f"已完成真实配粉模型训练（有效工单 {summary.get('order_count')} 单）", disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.post("/ml/powder/recommend")
+async def powder_ml_recommend(
+    req: PowderRecommendRequest,
+    user: AuthUser = Depends(require_perm(PERM_ANALYSIS_RUN)),
+):
+    ensure_scenario_access(user, "led")
+    try:
+        data = await asyncio.to_thread(
+            recommend_powder_recipe,
+            product_type=req.product_type,
+            holder_size=req.holder_size,
+            glue_family=req.glue_family,
+            chip_spec=req.chip_spec,
+            plan_qty=req.plan_qty,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"配粉参考配方推荐失败：{exc}", status_code=400)
+    return ok(data, message="已生成历史参考配方与 ML 预测配比", disclaimer=COPILOT_DISCLAIMER)
