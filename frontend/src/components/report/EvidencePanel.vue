@@ -25,17 +25,26 @@ const lines = computed(() => {
   for (const line of props.technicalLimits || []) add(line)
   if (props.coverage?.summary) add(props.coverage.summary)
   else if (props.coverage?.label) add(props.coverage.label)
-  // 产量口径说明已在指标区展示，这里不再重复追加同一句话。
   if (props.yieldNote && !out.some((x) => x.includes('不是产线生产良率') || x.includes('不等于产线生产良率'))) {
     add(props.yieldNote)
   }
   if (props.ruleDisclaimer) add(props.ruleDisclaimer)
   return out
 })
+
+const summaryMeta = computed(() => {
+  const parts: string[] = []
+  if (lines.value.length) parts.push(`${lines.value.length} 项口径说明`)
+  if (props.toolRuns?.length) parts.push(`${props.toolRuns.length} 步数据核查`)
+  return parts.join(' · ')
+})
 </script>
 <template>
   <details class="rpt-evidence" data-qa="evidence-panel">
-    <summary>数据来源与分析局限</summary>
+    <summary>
+      <span>数据来源与分析局限</span>
+      <span v-if="summaryMeta" class="rpt-ev-meta">{{ summaryMeta }}</span>
+    </summary>
     <ul class="rpt-list">
       <li v-for="(line, i) in lines" :key="i">{{ line }}</li>
     </ul>

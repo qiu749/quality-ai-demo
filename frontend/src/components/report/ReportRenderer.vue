@@ -1,24 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { createMemory } from '../../api/client'
-import { normalizeReport, pct } from './normalize'
-import ReportHeader from './ReportHeader.vue'
+import { createMemory, deleteMemory } from '../../api/client'
+import { pendingScheduleDraft } from '../../stores/context'
+import { currentId, setInvestigationContext } from '../../stores/session'
+import { scheduleUndoable, showToast } from '../../stores/undo'
+import ChartRenderer from './ChartRenderer.vue'
+import EvidencePanel from './EvidencePanel.vue'
 import ExecutiveSummary from './ExecutiveSummary.vue'
 import MetricSummary from './MetricSummary.vue'
-import ChartRenderer from './ChartRenderer.vue'
-import RiskTable from './RiskTable.vue'
-import RiskDetailDrawer from './RiskDetailDrawer.vue'
+import { normalizeReport, pct } from './normalize'
 import RecommendationList from './RecommendationList.vue'
-import EvidencePanel from './EvidencePanel.vue'
-import { currentId, setInvestigationContext } from '../../stores/session'
+import ReportHeader from './ReportHeader.vue'
+import RiskDetailDrawer from './RiskDetailDrawer.vue'
+import RiskTable from './RiskTable.vue'
 
 const props = defineProps<{ result: any; steps?: any[] }>()
 const router = useRouter()
 const selected = ref<any>(null)
 const drawerOpen = ref(false)
 const savingMemory = ref(false)
-const actionToast = ref('')
 const model = computed(() => normalizeReport(props.result, props.steps))
 
 const usedSkills = computed<Array<{ name: string; title: string }>>(() => {
@@ -33,12 +34,7 @@ const recalledMemories = computed<Array<{ id: string; category_label?: string; c
   return list.filter((m: any) => m && m.content).slice(0, 6)
 })
 
-function showToast(msg: string) {
-  actionToast.value = msg
-  window.setTimeout(() => {
-    if (actionToast.value === msg) actionToast.value = ''
-  }, 3000)
-}
+const topRisk = computed(() => (model.value?.risks || [])[0] || null)
 
 function formatMetricVal(m: any): string {
   if (m.value == null || m.value === '') return '—'
@@ -125,7 +121,7 @@ function exportMarkdown() {
   a.click()
   document.body.removeChild(a)
   URL.revokeObjectURL(url)
-  showToast('已导出 Markdown 报告')
+  showToast({ message: `已导出「${rawName}.md」`, tone: 'success' })
 }
 
 function printReport() {
@@ -158,19 +154,52 @@ async function saveFindingToMemory() {
       category: 'verified_note',
       scenario: ['led', 'smt', 'general'].includes(scenario) ? scenario : 'general',
     })
-    if (res.ok) showToast('已沉淀至长期记忆')
-    else showToast(res.message || '沉淀失败')
+    if (res.ok) {
+      const createdId = res.data?.id
+      if (createdId) {
+        scheduleUndoable({
+          message: '已沉淀核心结论至长期记忆',
+          detail: '后续同场景分析将自动参考该结论',
+          tone: 'success',
+          onUndo: async () => {
+            await deleteMemory(createdId)
+          },
+        })
+      } else {
+        showToast({ message: '已沉淀至长期记忆', tone: 'success' })
+      }
+    } else {
+      showToast({ message: res.message || '沉淀失败', tone: 'danger' })
+    }
   } catch (e: any) {
-    showToast(e?.response?.data?.message || '沉淀失败')
+    showToast({ message: e?.response?.data?.message || '沉淀失败', tone: 'danger' })
   } finally {
     savingMemory.value = false
   }
+}
+
+function createPatrolFromReport() {
+  const m = model.value
+  if (!m) return
+  const scenario = (props.result?.scenario || m.result?.scenario) === 'smt' ? 'smt' : 'led'
+  const title = (m.header?.name || '质量专项巡检').slice(0, 32)
+  const instruction = topRisk.value
+    ? `持续监控「${topRisk.value.title}」及相关对象（${topRisk.value.object || '同工序'}），识别漂移、超限或风险恶化趋势。`
+    : `持续追踪「${title}」相关核心质量指标，识别异常波动与潜在风险。`
+  pendingScheduleDraft.value = {
+    name: `${title} · 自动巡检`,
+    instruction,
+    scenario,
+    window_spec: '24h',
+  }
+  router.push('/schedules')
 }
 
 function openRisk(row: any) {
   selected.value = row
   drawerOpen.value = true
 }
+
 function continueInvestigate(risk: any) {
   if (!risk) return
   const facts = (risk.evidence_points || []).map((p: any) => `${p.label} ${p.value}`).join('；')
@@ -207,7 +236,6 @@ function continueInvestigate(risk: any) {
         >
           {{ savingMemory ? '沉淀中…' : '沉淀为记忆' }}
         </button>
-        <span v-if="actionToast" class="rpt-toast">{{ actionToast }}</span>
       </div>
     </div>
 
@@ -244,6 +272,26 @@ function continueInvestigate(risk: any) {
     <ChartRenderer :charts="model.charts" />
     <RiskTable :rows="model.risks" @open="openRisk" />
     <RecommendationList :groups="model.recommendationGroups" :risks="model.risks" @investigate="continueInvestigate" />
+
+    <!-- Intent-driven next steps bar -->
+    <div class="rpt-next-intents no-print" data-qa="report-next-intents">
+      <span class="rpt-next-label">下一步意图：</span>
+      <button
+        v-if="topRisk"
+        type="button"
+        class="rpt-intent-chip is-primary"
+        @click="continueInvestigate(topRisk)"
+      >
+        深挖首项风险「{{ topRisk.title.length > 18 ? topRisk.title.slice(0, 18) + '…' : topRisk.title }}」
+      </button>
+      <button type="button" class="rpt-intent-chip" @click="createPatrolFromReport">
+        转为自动巡检任务
+      </button>
+      <button type="button" class="rpt-intent-chip" :disabled="savingMemory" @click="saveFindingToMemory">
+        沉淀为长期记忆
+      </button>
+    </div>
+
     <EvidencePanel
       :coverage="model.coverage"
       :limitations="model.limitations"

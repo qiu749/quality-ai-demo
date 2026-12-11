@@ -139,6 +139,26 @@ export async function updateMLRetrainSchedule(payload: {
   return data
 }
 
+export async function getPowderMLForecast(params: Record<string, unknown> = {}) {
+  const { data } = await api.get<Envelope<any>>('/ml/powder/forecast', { params })
+  return data
+}
+
+export async function trainPowderMLModels(payload: { refresh_snapshot?: boolean; days?: number } = {}) {
+  const { data } = await api.post<Envelope<any>>('/ml/powder/train', payload)
+  return data
+}
+
+export async function recommendPowderRecipe(payload: {
+  product_type: string
+  holder_size?: string
+  glue_family?: string
+  plan_qty?: number
+}) {
+  const { data } = await api.post<Envelope<any>>('/ml/powder/recommend', payload)
+  return data
+}
+
 export async function getSamples(params: Record<string, unknown>) {
   const { data } = await api.get<Envelope<any>>('/samples', { params })
   return data
@@ -283,6 +303,9 @@ export const TOOL_LABELS: Record<string, string> = {
   search_historical_risks: '查询历史风险台账',
   load_skill: '加载分析技能 SOP',
   predict_quality_ml: '运行真实 MOM 机器学习预测与漂移预警',
+  predict_powder_ml: '运行配粉比例异常检测与配方参考',
+  update_plan: '更新排查进度清单',
+  propose_analysis_plan: '审批排查计划',
 }
 
 export const QUICK_TASKS = [

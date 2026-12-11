@@ -4,6 +4,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { getAnalysisJob, getSchedule, getScheduleRun, retryScheduleRun, runSchedule, updateSchedule } from '../api/client'
 import ReportRenderer from '../components/report/ReportRenderer.vue'
 import ScheduleFormDialog from '../components/ScheduleFormDialog.vue'
+import EmptyState from '../components/ui/EmptyState.vue'
+import ErrorState from '../components/ui/ErrorState.vue'
+import LoadingState from '../components/ui/LoadingState.vue'
+import { refreshWorkspacePulse, setPageBreadcrumb } from '../stores/context'
+import { scheduleUndoable, showToast } from '../stores/undo'
 
 const props = defineProps<{ id: string }>()
 const route = useRoute()
@@ -55,6 +60,9 @@ async function load() {
   try {
     const res = await getSchedule(props.id)
     task.value = res.data
+    if (task.value?.name) {
+      setPageBreadcrumb([{ label: '自动巡检', to: '/schedules' }, { label: task.value.name }])
+    }
     const current = res.data?.latest_run
     if (current && ['pending', 'running'].includes(current.status) && current.job_id) {
       running.value = true
@@ -139,10 +147,26 @@ async function retry(run: any) {
   }
 }
 
-async function toggle() {
+async function toggle(withUndo = true) {
   if (!task.value) return
-  await updateSchedule(props.id, { enabled: !task.value.enabled })
-  await load()
+  const prevEnabled = !!task.value.enabled
+  const nextEnabled = !prevEnabled
+  task.value.enabled = nextEnabled
+  task.value.task_status_label = nextEnabled ? '已启用' : '已暂停'
+  try {
+    await updateSchedule(props.id, { enabled: nextEnabled })
+    refreshWorkspacePulse(true).catch(() => {})
+    if (withUndo) {
+      scheduleUndoable({
+        message: nextEnabled ? `已恢复巡检任务「${task.value.name}」` : `已暂停巡检任务「${task.value.name}」`,
+        onUndo: () => toggle(false),
+      })
+    }
+  } catch (e: any) {
+    task.value.enabled = prevEnabled
+    task.value.task_status_label = prevEnabled ? '已启用' : '已暂停'
+    showToast({ message: e?.response?.data?.message || '状态切换失败，已回滚', tone: 'danger' })
+  }
 }
 
 async function openRun(run: any) {
@@ -182,8 +206,8 @@ onBeforeUnmount(stopPoll)
 <template>
   <section class="page-block biz-page" data-qa="schedule-detail">
     <button class="text-back" type="button" @click="router.push('/schedules')">← 返回任务列表</button>
-    <div v-if="loading && !task" class="rail-empty">正在加载任务详情…</div>
-    <p v-if="error" class="error-text">{{ error }}</p>
+    <LoadingState v-if="loading && !task" variant="detail" text="正在加载任务详情…" />
+    <ErrorState v-if="error" :text="error" @retry="load" />
     <template v-if="task">
       <div class="page-head">
         <div>
@@ -198,7 +222,7 @@ onBeforeUnmount(stopPoll)
         <div class="head-actions">
           <button class="btn primary" type="button" data-qa="run-now" :disabled="running" @click="runNow">{{ running ? '正在执行…' : '立即执行' }}</button>
           <button class="btn ghost" type="button" @click="formOpen = true">编辑</button>
-          <button class="btn ghost" type="button" @click="toggle">{{ task.enabled ? '暂停' : '恢复' }}</button>
+          <button class="btn ghost" type="button" @click="toggle()">{{ task.enabled ? '暂停' : '恢复' }}</button>
         </div>
       </div>
 
@@ -215,10 +239,14 @@ onBeforeUnmount(stopPoll)
           </div>
         </div>
         <p v-if="jobError" class="error-text">{{ jobError }}</p>
-        <div v-else-if="!running && !latest" class="empty-state" data-qa="never-run">
-          该任务尚未执行。点击立即执行，查看 AI 对当前数据窗口的分析结果。
-          <button class="btn primary" type="button" @click="runNow">立即执行</button>
-        </div>
+        <EmptyState
+          v-else-if="!running && !latest"
+          data-qa="never-run"
+          title="该巡检任务尚未执行"
+          text="点击立即执行，查看 AI 对当前数据窗口的分析结果与风险识别。"
+          action-label="立即执行"
+          @action="runNow"
+        />
         <template v-else-if="latest && !running">
           <div class="run-meta">
             <div><span>执行时间</span><strong>{{ latest.started_at_shanghai || fmt(latest.started_at) }}</strong></div>

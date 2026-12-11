@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { isEditableTarget } from '../composables/useHotkeys'
+import { paletteOpen, shortcutHelpOpen } from '../stores/commands'
 
 export interface HitlOption {
   id: string
@@ -9,7 +11,7 @@ export interface HitlOption {
 
 export interface HitlInteraction {
   id: string
-  kind: 'clarification' | 'approval'
+  kind: 'clarification' | 'approval' | 'plan_approval'
   title?: string
   question?: string
   context?: string
@@ -30,10 +32,31 @@ const emit = defineEmits<{
 }>()
 
 const customText = ref('')
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform)
+const modKey = isMac ? '⌘' : 'Ctrl'
 
 const isApproval = computed(() => props.interaction.kind === 'approval')
+const isPlanApproval = computed(() => props.interaction.kind === 'plan_approval')
 const options = computed(() => props.interaction.options || [])
 const allowFreeText = computed(() => !isApproval.value && props.interaction.allow_free_text !== false)
+
+const planSteps = computed<Array<{ id: string; title: string; tool_hint?: string; note?: string; rationale?: string }>>(() => {
+  const p = props.interaction.payload
+  if (!isPlanApproval.value || !p || !Array.isArray(p.steps)) return []
+  return p.steps
+})
+
+const planAssumptions = computed<string[]>(() => {
+  const p = props.interaction.payload
+  if (!isPlanApproval.value || !p || !Array.isArray(p.assumptions)) return []
+  return p.assumptions.filter((x: any) => typeof x === 'string' && x.trim())
+})
+
+const badgeText = computed(() => {
+  if (isPlanApproval.value) return '排查计划'
+  if (isApproval.value) return '需要审批'
+  return '需要确认'
+})
 
 const approveLabel = computed(() => {
   const hit = options.value.find((o) => o.id === 'approve')
@@ -99,6 +122,24 @@ function pickOption(opt: HitlOption) {
   })
 }
 
+function approvePlan() {
+  if (props.submitting) return
+  emit('respond', {
+    decision: 'approve',
+    selected_option: approveLabel.value,
+    text: customText.value.trim(),
+  })
+  customText.value = ''
+}
+
+function rejectPlan() {
+  if (props.submitting) return
+  emit('respond', {
+    decision: 'reject',
+    selected_option: rejectLabel.value,
+  })
+}
+
 function submitFreeText() {
   if (props.submitting) return
   const text = customText.value.trim()
@@ -106,90 +147,178 @@ function submitFreeText() {
   emit('respond', { decision: 'reply', text })
   customText.value = ''
 }
+
+function onKeydown(e: KeyboardEvent) {
+  if (props.submitting || paletteOpen.value || shortcutHelpOpen.value) return
+  const meta = e.metaKey || e.ctrlKey
+  if (meta && e.key === 'Enter') {
+    if (isPlanApproval.value) {
+      e.preventDefault()
+      approvePlan()
+      return
+    }
+    if (isApproval.value) {
+      e.preventDefault()
+      emit('respond', { decision: 'approve', selected_option: approveLabel.value })
+      return
+    }
+  }
+  if (!isEditableTarget(e.target) && !meta && !e.altKey && !isApproval.value && !isPlanApproval.value) {
+    const n = Number(e.key)
+    if (n >= 1 && n <= Math.min(9, options.value.length)) {
+      e.preventDefault()
+      pickOption(options.value[n - 1])
+    }
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>
 
 <template>
-  <div class="hitl-card" :class="isApproval ? 'is-approval' : 'is-clarification'" data-qa="hitl-card">
+  <div
+    class="hitl-card"
+    :class="isPlanApproval ? 'is-plan-approval' : isApproval ? 'is-approval' : 'is-clarification'"
+    data-qa="hitl-card"
+  >
     <div class="hitl-head">
-      <span class="hitl-badge">{{ isApproval ? '需要审批' : '需要确认' }}</span>
-      <strong class="hitl-title">{{ interaction.title || (isApproval ? '请审批操作方案' : '请确认排查方向') }}</strong>
+      <span class="hitl-badge">{{ badgeText }}</span>
+      <strong class="hitl-title">{{ interaction.title || (isPlanApproval ? '请审阅排查计划' : isApproval ? '请审批操作方案' : '请确认排查方向') }}</strong>
     </div>
 
     <p v-if="interaction.question" class="hitl-question">{{ interaction.question }}</p>
 
-    <dl v-if="planSummary.length" class="hitl-plan">
-      <div v-for="row in planSummary" :key="row.label" class="hitl-plan-row">
-        <dt>{{ row.label }}</dt>
-        <dd>{{ row.value }}</dd>
-      </div>
-    </dl>
-    <p v-else-if="interaction.context" class="hitl-context">{{ interaction.context }}</p>
-
-    <details v-if="scriptPreview" class="hitl-script-box" open>
-      <summary>脚本源码预览（请审阅后再决定是否授权执行）</summary>
-      <pre class="hitl-script-pre">{{ scriptPreview }}</pre>
-    </details>
-
-    <div v-if="isApproval" class="hitl-actions">
-      <button
-        type="button"
-        class="hitl-btn primary"
-        :disabled="submitting"
-        data-qa="hitl-approve"
-        @click="emit('respond', { decision: 'approve', selected_option: approveLabel })"
-      >
-        {{ submitting ? '正在提交…' : approveLabel }}
-      </button>
-      <button
-        type="button"
-        class="hitl-btn secondary"
-        :disabled="submitting"
-        data-qa="hitl-reject"
-        @click="emit('respond', { decision: 'reject', selected_option: rejectLabel })"
-      >
-        {{ rejectLabel }}
-      </button>
-    </div>
-
-    <template v-else>
-      <div v-if="options.length" class="hitl-options">
-        <button
-          v-for="opt in options"
-          :key="opt.id"
-          type="button"
-          class="hitl-option-btn"
-          :disabled="submitting"
-          data-qa="hitl-option"
-          @click="pickOption(opt)"
-        >
-          <span class="hitl-option-label">{{ opt.label }}</span>
-          <span v-if="opt.description" class="hitl-option-desc">{{ opt.description }}</span>
-        </button>
-      </div>
-
+    <template v-if="isPlanApproval">
+      <ol v-if="planSteps.length" class="hitl-plan-steps" data-qa="hitl-plan-steps">
+        <li v-for="(st, idx) in planSteps" :key="st.id || idx" class="hitl-plan-step">
+          <span class="hitl-step-num">{{ idx + 1 }}</span>
+          <div class="hitl-step-content">
+            <div class="hitl-step-title">
+              <strong>{{ st.title }}</strong>
+              <span v-if="st.tool_hint" class="ta-arg-pill">{{ st.tool_hint }}</span>
+            </div>
+            <div v-if="st.note || st.rationale" class="hitl-step-note">{{ st.note || st.rationale }}</div>
+          </div>
+        </li>
+      </ol>
+      <ul v-if="planAssumptions.length" class="hitl-plan-assumptions">
+        <li v-for="(a, idx) in planAssumptions" :key="idx">{{ a }}</li>
+      </ul>
       <div v-if="allowFreeText" class="hitl-input-row">
         <input
           v-model="customText"
           type="text"
           class="hitl-input"
           :disabled="submitting"
-          placeholder="或直接输入补充说明（例如指定机台、批次或时间段）"
-          @keydown.enter.prevent="submitFreeText"
+          data-qa="hitl-plan-constraint"
+          placeholder="可选：补充约束或调整项（例如：排除 WB-03 / 只看 BS250G）"
+          @keydown.enter.prevent="approvePlan"
         />
+      </div>
+      <div class="hitl-actions" style="margin-top: 10px">
         <button
           type="button"
           class="hitl-btn primary"
-          :disabled="submitting || !customText.trim()"
-          data-qa="hitl-submit-text"
-          @click="submitFreeText"
+          :disabled="submitting"
+          data-qa="hitl-plan-approve"
+          @click="approvePlan"
         >
-          {{ submitting ? '提交中…' : '确认继续' }}
+          {{ submitting ? '正在启动…' : (customText.trim() ? '按调整后计划执行' : approveLabel) }}
+          <kbd class="hitl-kbd">{{ modKey }}↵</kbd>
+        </button>
+        <button
+          type="button"
+          class="hitl-btn secondary"
+          :disabled="submitting"
+          data-qa="hitl-plan-reject"
+          @click="rejectPlan"
+        >
+          {{ rejectLabel }}
+        </button>
+      </div>
+    </template>
+
+    <template v-else>
+      <dl v-if="planSummary.length" class="hitl-plan">
+        <div v-for="row in planSummary" :key="row.label" class="hitl-plan-row">
+          <dt>{{ row.label }}</dt>
+          <dd>{{ row.value }}</dd>
+        </div>
+      </dl>
+      <p v-else-if="interaction.context" class="hitl-context">{{ interaction.context }}</p>
+
+      <details v-if="scriptPreview" class="hitl-script-box" open>
+        <summary>脚本源码预览（请审阅后再决定是否授权执行）</summary>
+        <pre class="hitl-script-pre">{{ scriptPreview }}</pre>
+      </details>
+
+      <div v-if="isApproval" class="hitl-actions">
+        <button
+          type="button"
+          class="hitl-btn primary"
+          :disabled="submitting"
+          data-qa="hitl-approve"
+          @click="emit('respond', { decision: 'approve', selected_option: approveLabel })"
+        >
+          {{ submitting ? '正在提交…' : approveLabel }}
+          <kbd class="hitl-kbd">{{ modKey }}↵</kbd>
+        </button>
+        <button
+          type="button"
+          class="hitl-btn secondary"
+          :disabled="submitting"
+          data-qa="hitl-reject"
+          @click="emit('respond', { decision: 'reject', selected_option: rejectLabel })"
+        >
+          {{ rejectLabel }}
         </button>
       </div>
 
-      <div class="hitl-foot">
-        <button type="button" class="hitl-link" :disabled="submitting" @click="emit('cancel')">取消本次分析</button>
-      </div>
+      <template v-else>
+        <div v-if="options.length" class="hitl-options">
+          <button
+            v-for="(opt, idx) in options"
+            :key="opt.id"
+            type="button"
+            class="hitl-option-btn"
+            :disabled="submitting"
+            data-qa="hitl-option"
+            @click="pickOption(opt)"
+          >
+            <div class="hitl-option-top">
+              <span class="hitl-option-label">{{ opt.label }}</span>
+              <kbd v-if="idx < 9" class="hitl-opt-key">{{ idx + 1 }}</kbd>
+            </div>
+            <span v-if="opt.description" class="hitl-option-desc">{{ opt.description }}</span>
+          </button>
+        </div>
+
+        <div v-if="allowFreeText" class="hitl-input-row">
+          <input
+            v-model="customText"
+            type="text"
+            class="hitl-input"
+            :disabled="submitting"
+            placeholder="或直接输入补充说明（例如指定机台、批次或时间段）"
+            @keydown.enter.prevent="submitFreeText"
+          />
+          <button
+            type="button"
+            class="hitl-btn primary"
+            :disabled="submitting || !customText.trim()"
+            data-qa="hitl-submit-text"
+            @click="submitFreeText"
+          >
+            {{ submitting ? '提交中…' : '确认继续' }}
+          </button>
+        </div>
+
+        <div class="hitl-foot">
+          <span v-if="options.length" class="hitl-hint">按数字键 1–{{ Math.min(9, options.length) }} 可快速选择</span>
+          <button type="button" class="hitl-link" :disabled="submitting" @click="emit('cancel')">取消本次分析</button>
+        </div>
+      </template>
     </template>
 
     <p v-if="error" class="hitl-error" data-qa="hitl-error">{{ error }}</p>

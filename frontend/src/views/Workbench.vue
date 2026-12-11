@@ -5,8 +5,11 @@ import {
   getMLForecast,
   getMLRoi,
   getMLStatus,
+  getPowderMLForecast,
+  recommendPowderRecipe,
   submitMLFeedback,
   trainMLModels,
+  trainPowderMLModels,
   updateMLRetrainSchedule,
 } from '../api/client'
 import { hasPerm } from '../stores/auth'
@@ -14,11 +17,108 @@ import { setInvestigationContext } from '../stores/session'
 
 const router = useRouter()
 
+const activeTab = ref<'pull_force' | 'powder'>('pull_force')
 const loading = ref(false)
 const training = ref(false)
 const error = ref('')
 const feedback = ref('')
 const confirmedRowFor8D = ref<any | null>(null)
+
+// 配粉 ML 预警与配方推荐状态
+const powderLoading = ref(false)
+const powderTraining = ref(false)
+const powderForecast = ref<any>(null)
+const powderSearch = ref('')
+const powderLevelFilter = ref<'all' | 'high' | 'medium'>('all')
+const recProductInput = ref('FM-TP3528WLS-455QH2-R90-AWXSSJ-QTJ5-3')
+const recLoading = ref(false)
+const recResult = ref<any>(null)
+
+const filteredPowderAlerts = computed(() => {
+  const rows: any[] = powderForecast.value?.records || []
+  const q = powderSearch.value.trim().toLowerCase()
+  return rows.filter((r) => {
+    if (powderLevelFilter.value !== 'all' && r.risk_level !== powderLevelFilter.value) return false
+    if (q && !String(r.order_no || '').toLowerCase().includes(q) && !String(r.product_type || '').toLowerCase().includes(q)) return false
+    return true
+  })
+})
+
+async function loadPowder() {
+  powderLoading.value = true
+  error.value = ''
+  try {
+    const res = await getPowderMLForecast({ top_k: 120 })
+    if (res.ok) {
+      powderForecast.value = res.data || null
+      if (!recResult.value && res.data?.records?.length) {
+        recProductInput.value = res.data.records[0].product_type || recProductInput.value
+      }
+    } else {
+      error.value = res.message || '加载配粉预警失败'
+    }
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '无法加载配粉预警数据'
+  } finally {
+    powderLoading.value = false
+  }
+}
+
+async function switchMainTab(tab: 'pull_force' | 'powder') {
+  activeTab.value = tab
+  error.value = ''
+  if (tab === 'powder' && !powderForecast.value) {
+    await loadPowder()
+  }
+}
+
+async function onRetrainPowder() {
+  if (powderTraining.value || !canTrain.value) return
+  powderTraining.value = true
+  error.value = ''
+  feedback.value = '正在只读拉取配粉看板近 35 天真实数据并更新配粉异常与配方模型…'
+  try {
+    const res = await trainPowderMLModels({ refresh_snapshot: true, days: 35 })
+    if (!res.ok) {
+      error.value = res.message || '配粉模型训练失败'
+      feedback.value = ''
+      return
+    }
+    feedback.value = res.message || '配粉模型训练完成'
+    await loadPowder()
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '配粉模型训练失败'
+    feedback.value = ''
+  } finally {
+    powderTraining.value = false
+  }
+}
+
+async function onRecommendRecipe() {
+  const pt = recProductInput.value.trim()
+  if (!pt || recLoading.value) return
+  recLoading.value = true
+  error.value = ''
+  try {
+    const res = await recommendPowderRecipe({ product_type: pt })
+    if (res.ok) {
+      recResult.value = res.data || null
+    } else {
+      error.value = res.message || '配方推荐失败'
+    }
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '配方推荐失败'
+  } finally {
+    recLoading.value = false
+  }
+}
+
+function askAiToInvestigatePowder(row: any) {
+  const sigText = (row.signals || []).slice(0, 2).join('、')
+  const prompt = `专项排查配粉工单 ${row.order_no}（产品型号 ${row.product_type}）：核查${sigText || '粉胶配比偏离官方配方'}，拆解各荧光粉与 A/B 胶的实称克重对比配方基准，说明可能原因与点胶前拦截复核建议。`
+  setInvestigationContext({ prompt, riskTitle: `配粉工单 ${row.order_no} 异常排查`, object: row.order_no })
+  router.push('/')
+}
 
 const trained = ref(false)
 const summary = ref<any>(null)
@@ -293,21 +393,38 @@ onMounted(() => {
   <div class="ml-page" data-qa="ml-workbench">
     <header class="ml-head">
       <div>
-        <h1>机台过程风险预测与漂移预警</h1>
-        <p>
+        <h1>{{ activeTab === 'pull_force' ? '机台过程风险预测与漂移预警' : '配粉比例异常预警与参考配方推荐' }}</h1>
+        <p v-if="activeTab === 'pull_force'">
           基于真实 MOM 历史抽检记录，按检验项（WP100g / BS250G / BS5KG）预测下一卡最低力值与安全裕量，结合过程均值漂移与离散度变化，提前识别逼近规格下限（LSL）的异常机台。
+        </p>
+        <p v-else>
+          基于真实配粉看板实称用量与官方配方基准，自动核查粉胶总比、A/B 胶比与单项荧光粉偏差，识别跨工单物料漂移，并基于历史工单给出新单参考配比（不含未采集的分光/色温实测预测）。
         </p>
       </div>
       <div class="ml-actions">
-        <button class="btn ghost" type="button" @click="openRetrainModal">
-          重训计划与历史
-        </button>
-        <button class="btn ghost" type="button" :disabled="loading" @click="loadAll">
-          {{ loading ? '刷新中…' : '刷新数据' }}
-        </button>
-        <button v-if="canTrain" class="btn primary" type="button" :disabled="training" @click="onRetrain">
-          {{ training ? '正在拉数并更新模型…' : '拉取最新 MOM 重训' }}
-        </button>
+        <div class="seg seg-main" role="tablist">
+          <button type="button" :class="{ on: activeTab === 'pull_force' }" @click="switchMainTab('pull_force')">推拉力过程预警</button>
+          <button type="button" :class="{ on: activeTab === 'powder' }" @click="switchMainTab('powder')">配粉比例与配方预警</button>
+        </div>
+        <template v-if="activeTab === 'pull_force'">
+          <button class="btn ghost" type="button" @click="openRetrainModal">
+            重训计划与历史
+          </button>
+          <button class="btn ghost" type="button" :disabled="loading" @click="loadAll">
+            {{ loading ? '刷新中…' : '刷新数据' }}
+          </button>
+          <button v-if="canTrain" class="btn primary" type="button" :disabled="training" @click="onRetrain">
+            {{ training ? '正在拉数并更新模型…' : '拉取最新 MOM 重训' }}
+          </button>
+        </template>
+        <template v-else>
+          <button class="btn ghost" type="button" :disabled="powderLoading" @click="loadPowder">
+            {{ powderLoading ? '刷新中…' : '刷新配粉数据' }}
+          </button>
+          <button v-if="canTrain" class="btn primary" type="button" :disabled="powderTraining" @click="onRetrainPowder">
+            {{ powderTraining ? '正在拉取配粉重训…' : '拉取最新配粉重训' }}
+          </button>
+        </template>
       </div>
     </header>
 
@@ -324,6 +441,178 @@ onMounted(() => {
     </div>
     <p v-if="error" class="ml-banner err">{{ error }}</p>
 
+    <!-- ==================== TAB 2: 配粉比例异常与参考配方 ML ==================== -->
+    <template v-if="activeTab === 'powder'">
+      <section class="roi-sec" data-qa="powder-ml-summary">
+        <div class="roi-head">
+          <span class="roi-title">
+            配粉真实数据监控概览（全量 {{ powderForecast?.all_history_orders ?? powderForecast?.total_orders ?? 0 }} 单训练 · 榜单：{{ powderForecast?.window_label || '近 60 天活跃工单' }}）
+          </span>
+          <span class="sec-meta" v-if="powderForecast?.snapshot_fetched_at">更新于 {{ fmtTime(powderForecast.snapshot_fetched_at) }}</span>
+        </div>
+        <div class="roi-grid">
+          <div class="roi-card">
+            <span class="roi-l">当前窗口监控工单</span>
+            <strong class="roi-v">{{ powderForecast?.total_orders ?? 0 }} 单</strong>
+            <span class="roi-sub">全量库覆盖 {{ powderForecast?.unique_products ?? 0 }} 款产品型号</span>
+          </div>
+          <div class="roi-card">
+            <span class="roi-l">高风险配比异常</span>
+            <strong class="roi-v" style="color: #c0392b">{{ powderForecast?.high_risk_count ?? 0 }} 单</strong>
+            <span class="roi-sub">粉胶总比 / A·B 胶比或单项荧光粉显著偏离</span>
+          </div>
+          <div class="roi-card">
+            <span class="roi-l">关注偏移 / 中途换配方</span>
+            <strong class="roi-v">{{ powderForecast?.medium_risk_count ?? 0 }} 单</strong>
+            <span class="roi-sub">其中单工单多次调粉 {{ powderForecast?.multi_recipe_count ?? 0 }} 单</span>
+          </div>
+          <div class="roi-card">
+            <span class="roi-l">配方粉胶比预测模型</span>
+            <strong class="roi-v good">
+              R² {{ powderForecast?.summary?.recipe_models?.phosphor_glue_ratio?.r2 ?? '—' }}
+            </strong>
+            <span class="roi-sub">
+              未来盲测误差较基线降低 {{ powderForecast?.summary?.recipe_models?.phosphor_glue_ratio?.mae_gain_pct ?? '—' }}%
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 配粉工单异常预警榜 -->
+      <section class="ml-sec">
+        <div class="sec-head">
+          <div>
+            <h2>实时配粉配比异常预警榜</h2>
+            <span class="sec-meta" v-if="powderForecast">
+              已自动对齐工单实称克重与官方配方基准（多配方工单按 NNLS 自动拆锅核对）
+            </span>
+          </div>
+          <div class="ml-filters">
+            <input v-model="powderSearch" type="search" class="equip-search" placeholder="搜工单号或产品型号…" />
+            <div class="seg">
+              <button type="button" :class="{ on: powderLevelFilter === 'all' }" @click="powderLevelFilter = 'all'">全部</button>
+              <button type="button" :class="{ on: powderLevelFilter === 'high' }" @click="powderLevelFilter = 'high'">高风险</button>
+              <button type="button" :class="{ on: powderLevelFilter === 'medium' }" @click="powderLevelFilter = 'medium'">关注偏移</button>
+            </div>
+          </div>
+        </div>
+        <div class="ml-table-wrap">
+          <table class="ml-table">
+            <thead>
+              <tr>
+                <th>风险等级</th>
+                <th>工单号</th>
+                <th>产品型号</th>
+                <th>实称总重</th>
+                <th>实称 / 配方粉胶比</th>
+                <th>粉胶比偏差</th>
+                <th>A/B 胶偏差</th>
+                <th>异常与漂移信号</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in filteredPowderAlerts.slice(0, 35)" :key="row.order_no">
+                <td>
+                  <span class="lvl-pill" :class="row.risk_level">{{ row.risk_level_label }} · {{ row.risk_score }}</span>
+                </td>
+                <td class="mono"><strong>{{ row.order_no }}</strong></td>
+                <td class="part-cell" :title="row.product_type">{{ row.product_type }}</td>
+                <td class="mono">{{ row.total_actual_g }} g</td>
+                <td class="mono">{{ row.phosphor_glue_ratio_pct }}% / <span class="muted-sm">{{ row.expected_pg_ratio_pct }}%</span></td>
+                <td class="mono" :class="{ 'txt-bad': Math.abs(row.pg_dev_pct) >= 3, 'txt-warn': Math.abs(row.pg_dev_pct) >= 1.2 && Math.abs(row.pg_dev_pct) < 3 }">
+                  {{ row.pg_dev_pct > 0 ? '+' : '' }}{{ row.pg_dev_pct }}%
+                </td>
+                <td class="mono" :class="{ 'txt-bad': row.ab_dev_pct != null && Math.abs(row.ab_dev_pct) >= 1 }">
+                  <template v-if="row.ab_dev_pct != null">{{ row.ab_dev_pct > 0 ? '+' : '' }}{{ row.ab_dev_pct }}%</template>
+                  <template v-else>—</template>
+                </td>
+                <td class="sig-cell">
+                  {{ (row.signals || []).slice(0, 2).join('；') }}
+                </td>
+                <td>
+                  <button type="button" class="link-btn" @click="askAiToInvestigatePowder(row)">AI 排查</button>
+                </td>
+              </tr>
+              <tr v-if="!powderLoading && !filteredPowderAlerts.length">
+                <td colspan="9" class="empty-td">当前筛选条件下暂无配粉预警工单。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 跨工单物料系统性偏移 + 智能参考配方推荐 -->
+      <section class="ml-sec powder-bottom-grid">
+        <div class="powder-card">
+          <div class="sec-head" style="margin-bottom: 10px">
+            <h2>高频荧光粉 / 胶水系统性称重偏移</h2>
+            <span class="sec-meta">跨工单统计，辅助识别电子秤漂移或某款粉持续偏多/偏少</span>
+          </div>
+          <table class="ml-table">
+            <thead>
+              <tr>
+                <th>物料编号</th>
+                <th>类型</th>
+                <th>涉及工单</th>
+                <th>平均偏移</th>
+                <th>超 ±1% 工单</th>
+                <th>趋势判定</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in (powderForecast?.material_drift || []).slice(0, 8)" :key="m.material_no">
+                <td class="mono"><strong>{{ m.material_no }}</strong></td>
+                <td>{{ m.role }}</td>
+                <td class="mono">{{ m.order_count }} 单</td>
+                <td class="mono" :class="{ 'txt-bad': Math.abs(m.mean_dev_pct) >= 1.5, 'txt-warn': Math.abs(m.mean_dev_pct) >= 0.8 && Math.abs(m.mean_dev_pct) < 1.5 }">
+                  {{ m.mean_dev_pct > 0 ? '+' : '' }}{{ m.mean_dev_pct }}%
+                </td>
+                <td class="mono">{{ m.over_1pct_count }} 单</td>
+                <td><span class="lvl-pill" :class="m.bias_label === '均值居中' ? 'low' : 'medium'">{{ m.bias_label }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="powder-card">
+          <div class="sec-head" style="margin-bottom: 10px">
+            <h2>智能参考配方查询（全量历史检索 + ML 预测）</h2>
+            <span class="sec-meta">输入产品型号，结合芯片/支架 BOM 特征预测粉胶比与最相似真实历史配方</span>
+          </div>
+          <div class="rec-form">
+            <input v-model="recProductInput" type="text" class="equip-search" style="flex: 1" placeholder="输入产品型号，如 FM-TP3528WLS-455QH2-R90..." @keyup.enter="onRecommendRecipe" />
+            <button type="button" class="btn primary" :disabled="recLoading" @click="onRecommendRecipe">
+              {{ recLoading ? '预测中…' : '查询参考配方' }}
+            </button>
+          </div>
+          <div v-if="recResult" class="rec-result">
+            <div class="rec-kpis">
+              <div><span>ML 预测粉胶总比</span><strong>{{ recResult.predicted_pg_ratio_pct }}%</strong></div>
+              <div><span>ML 预测红粉占比</span><strong>{{ recResult.predicted_red_share_pct }}%</strong></div>
+              <div><span>识别系列 / 显指</span><strong>{{ recResult.query?.parsed_features?.color_series }} · {{ recResult.query?.parsed_features?.cri_code }}</strong></div>
+            </div>
+            <div v-for="sim in (recResult.similar_recipes || []).slice(0, 2)" :key="sim.order_no" class="sim-card">
+              <div class="sim-head">
+                <strong>相似工单 {{ sim.order_no }}</strong>
+                <span>匹配度 {{ sim.similarity_score }} · 粉胶比 {{ sim.expected_pg_ratio_pct }}%</span>
+              </div>
+              <div class="sim-pt">{{ sim.product_type }}</div>
+              <div class="sim-items">
+                <span v-for="it in sim.recipe_items" :key="it.material_no" class="sim-chip">
+                  {{ it.material_no }}（{{ it.def_name }}）：<b>{{ it.base_num }}g</b>
+                </span>
+              </div>
+            </div>
+            <p class="rec-note">{{ recResult.note }}</p>
+          </div>
+          <p v-else class="rec-note" style="margin-top: 12px">点击「查询参考配方」即可按产品型号特征预测粉胶比，并调出历史最相似真实工单的官方基准配比。</p>
+        </div>
+      </section>
+    </template>
+
+    <!-- ==================== TAB 1: 推拉力过程预测与漂移预警 ==================== -->
+    <template v-else>
     <!-- 0. 预警成效与 ROI 概览条 -->
     <section class="roi-sec" data-qa="ml-roi-strip">
       <div class="roi-head">
@@ -608,6 +897,7 @@ onMounted(() => {
       尚未训练过程预测模型，请点击右上角「拉取最新 MOM 重训」。
     </section>
     </Transition>
+    </template>
 
     <!-- 3. 现场核查回流弹窗（真异常 / 误报 / 已处置 -> 同步团队长期记忆） -->
     <div v-if="fbModalRow" class="fb-mask" @click.self="!fbSaving && (fbModalRow = null)">
@@ -768,7 +1058,26 @@ onMounted(() => {
 }
 .ml-head h1 { margin: 0; font-size: 22px; color: var(--ink); }
 .ml-head p { margin: 6px 0 0; font-size: 13px; color: var(--muted); max-width: 780px; line-height: 1.55; }
-.ml-actions { display: flex; gap: 8px; }
+.ml-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.seg-main { margin-right: 4px; }
+.powder-bottom-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 16px; }
+.powder-card { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.rec-form { display: flex; gap: 8px; margin-bottom: 12px; }
+.rec-kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+.rec-kpis > div { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.rec-kpis span { display: block; font-size: 11px; color: var(--muted); }
+.rec-kpis strong { display: block; font-size: 16px; color: var(--ink); margin-top: 2px; }
+.sim-card { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.sim-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink); }
+.sim-head span { color: var(--muted); }
+.sim-pt { font-size: 11.5px; color: var(--muted); margin: 3px 0 6px; word-break: break-all; }
+.sim-items { display: flex; flex-wrap: wrap; gap: 6px; }
+.sim-chip { font-size: 11.5px; background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 2px 7px; color: #334155; }
+.rec-note { margin: 6px 0 0; font-size: 11.8px; color: var(--muted); line-height: 1.5; }
+.txt-bad { color: #c0392b; font-weight: 700; }
+.txt-warn { color: #b45309; font-weight: 600; }
+.muted-sm { color: var(--muted); }
+@media (max-width: 980px) { .powder-bottom-grid { grid-template-columns: 1fr; } }
 .ml-banner { padding: 10px 14px; border-radius: 8px; font-size: 13px; margin: 0 0 14px; }
 .ml-banner.ok { background: #e8f5ee; color: #1b7f4d; }
 .ml-banner.err { background: #fdecec; color: #c0392b; }

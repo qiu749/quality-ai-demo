@@ -9,5 +9,8 @@ function cls() {
 }
 </script>
 <template>
-  <span class="status-badge" :class="cls()">{{ label || status || '—' }}</span>
+  <span class="status-badge" :class="cls()">
+    <i class="sb-dot" aria-hidden="true"></i>
+    <span>{{ label || status || '—' }}</span>
+  </span>
 </template>

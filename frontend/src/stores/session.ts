@@ -144,10 +144,21 @@ export async function openConversation(id: string) {
 }
 
 export async function renameCurrent(id: string, title: string) {
-  const res = await renameConversationApi(id, title)
-  const item = res.data
-  conversations.value = conversations.value.map((c) => (c.id === id ? { ...c, ...item } : c))
-  return item
+  const prev = conversations.value.find((c) => c.id === id)?.title
+  // Optimistic update
+  conversations.value = conversations.value.map((c) => (c.id === id ? { ...c, title } : c))
+  try {
+    const res = await renameConversationApi(id, title)
+    const item = res.data
+    conversations.value = conversations.value.map((c) => (c.id === id ? { ...c, ...item } : c))
+    return item
+  } catch (err) {
+    // Rollback on failure
+    if (prev !== undefined) {
+      conversations.value = conversations.value.map((c) => (c.id === id ? { ...c, title: prev } : c))
+    }
+    throw err
+  }
 }
 
 export async function removeConversation(id: string) {
@@ -157,6 +168,50 @@ export async function removeConversation(id: string) {
     currentId.value = ''
     currentThreadId.value = ''
     enterDraft()
+  }
+}
+
+/**
+ * Optimistically remove conversation from local list; returns a restore handle
+ * and a commit function so callers can implement Undo-over-Confirmation.
+ */
+export function removeConversationOptimistic(id: string) {
+  const idx = conversations.value.findIndex((c) => c.id === id)
+  const snapshot = idx >= 0 ? conversations.value[idx] : null
+  const wasActive = currentId.value === id
+  const prevThreadId = currentThreadId.value
+
+  conversations.value = conversations.value.filter((c) => c.id !== id)
+  if (wasActive) {
+    currentId.value = ''
+    currentThreadId.value = ''
+    enterDraft()
+  }
+
+  return {
+    snapshot,
+    wasActive,
+    restore() {
+      if (!snapshot) return
+      if (!conversations.value.some((c) => c.id === snapshot.id)) {
+        const next = [...conversations.value]
+        next.splice(Math.min(Math.max(0, idx), next.length), 0, snapshot)
+        conversations.value = next
+      }
+      if (wasActive) {
+        currentId.value = snapshot.id
+        currentThreadId.value = prevThreadId || snapshot.thread_id || ''
+        draftSession.value = null
+      }
+    },
+    async commit() {
+      try {
+        await deleteConversationApi(id)
+      } catch (err) {
+        this.restore()
+        throw err
+      }
+    },
   }
 }
 

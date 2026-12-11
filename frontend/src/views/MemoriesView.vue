@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { createMemory, deleteMemory, listMemories, updateMemory } from '../api/client'
-import { hasPerm } from '../stores/auth'
-import PageHeader from '../components/ui/PageHeader.vue'
-import FilterBar from '../components/ui/FilterBar.vue'
 import DataTable from '../components/ui/DataTable.vue'
-import StatusBadge from '../components/ui/StatusBadge.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
-import LoadingState from '../components/ui/LoadingState.vue'
 import ErrorState from '../components/ui/ErrorState.vue'
-import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
+import FilterBar from '../components/ui/FilterBar.vue'
+import LoadingState from '../components/ui/LoadingState.vue'
+import PageHeader from '../components/ui/PageHeader.vue'
+import StatusBadge from '../components/ui/StatusBadge.vue'
+import { useListKeyboardNav } from '../composables/useHotkeys'
+import { hasPerm } from '../stores/auth'
+import { registerPageCommands } from '../stores/commands'
+import { scheduleUndoable, showToast } from '../stores/undo'
 
 const records = ref<any[]>([])
 const loading = ref(false)
@@ -18,7 +20,6 @@ const dialogOpen = ref(false)
 const editingId = ref('')
 const saving = ref(false)
 const formError = ref('')
-const confirmId = ref('')
 
 const overview = reactive({
   total: 0,
@@ -43,6 +44,13 @@ const form = reactive({
   ttl_days: null as number | null,
 })
 
+const hasActiveFilters = computed(() => !!(filters.category || filters.scenario || filters.q.trim()))
+
+const { activeIndex } = useListKeyboardNav(records, {
+  enabled: () => !dialogOpen.value,
+  onOpen: (row) => openEdit(row),
+})
+
 function fmt(ts?: string) {
   if (!ts) return '长期有效'
   const d = new Date(ts.endsWith('Z') ? ts : ts)
@@ -55,6 +63,18 @@ function fmtFull(ts?: string) {
   const d = new Date(ts.endsWith('Z') ? ts : ts)
   if (Number.isNaN(d.getTime())) return ts
   return d.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
+}
+
+function resetFilters() {
+  filters.category = ''
+  filters.scenario = ''
+  filters.q = ''
+  load()
+}
+
+function toggleCategory(cat: string) {
+  filters.category = filters.category === cat ? '' : cat
+  load()
 }
 
 async function load() {
@@ -108,6 +128,7 @@ async function submitForm() {
   saving.value = true
   formError.value = ''
   try {
+    const wasEdit = !!editingId.value
     if (editingId.value) {
       await updateMemory(editingId.value, {
         content,
@@ -126,6 +147,7 @@ async function submitForm() {
       })
     }
     dialogOpen.value = false
+    showToast({ message: wasEdit ? '长期记忆已更新' : '已新增长期记忆', tone: 'success' })
     await load()
   } catch (e: any) {
     formError.value = e?.response?.data?.message || e?.message || '保存失败'
@@ -134,28 +156,74 @@ async function submitForm() {
   }
 }
 
-async function toggleEnabled(row: any) {
+async function toggleEnabled(row: any, withUndo = true) {
+  const prev = !!row.enabled
+  const next = !prev
+  row.enabled = next
+  if (!row.expired) overview.active = Math.max(0, overview.active + (next ? 1 : -1))
   try {
-    await updateMemory(row.id, { enabled: !row.enabled })
-    await load()
+    await updateMemory(row.id, { enabled: next })
+    if (withUndo) {
+      scheduleUndoable({
+        message: next ? '已启用该条长期记忆' : '已停用该条长期记忆',
+        onUndo: () => toggleEnabled(row, false),
+      })
+    }
   } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '无法切换状态'
+    row.enabled = prev
+    if (!row.expired) overview.active = Math.max(0, overview.active + (prev ? 1 : -1))
+    showToast({ message: e?.response?.data?.message || e?.message || '无法切换状态，已回滚', tone: 'danger' })
   }
 }
 
-async function confirmDelete() {
-  const id = confirmId.value
-  confirmId.value = ''
-  if (!id) return
-  try {
-    await deleteMemory(id)
-    await load()
-  } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '删除失败'
+function deleteWithUndo(row: any) {
+  const idx = records.value.findIndex((r) => r.id === row.id)
+  if (idx < 0) return
+  const snapshot = records.value[idx]
+  records.value = records.value.filter((r) => r.id !== row.id)
+  if (snapshot.enabled && !snapshot.expired) overview.active = Math.max(0, overview.active - 1)
+
+  const restore = () => {
+    if (!records.value.some((r) => r.id === snapshot.id)) {
+      const next = [...records.value]
+      next.splice(Math.min(idx, next.length), 0, snapshot)
+      records.value = next
+      if (snapshot.enabled && !snapshot.expired) overview.active += 1
+    }
   }
+
+  scheduleUndoable({
+    message: '已删除该条长期记忆',
+    detail: '5 秒内可撤销，撤销后立即恢复',
+    onUndo: restore,
+    onCommit: async () => {
+      try {
+        await deleteMemory(snapshot.id)
+      } catch (e) {
+        restore()
+        throw e
+      }
+    },
+  })
 }
 
-onMounted(load)
+let unregisterCmds: (() => void) | null = null
+
+onMounted(() => {
+  load()
+  unregisterCmds = registerPageCommands('memories', () => [
+    {
+      id: 'mem-create',
+      title: '新增一条长期记忆',
+      subtitle: '记录分析偏好、产线背景或已核实结论',
+      group: 'context',
+      keywords: ['create', 'new', 'memory', '新增', '记忆'],
+      run: openCreate,
+    },
+  ])
+})
+
+onBeforeUnmount(() => unregisterCmds?.())
 </script>
 
 <template>
@@ -167,13 +235,43 @@ onMounted(load)
       <el-button type="primary" data-qa="memory-create" @click="openCreate">新增记忆</el-button>
     </PageHeader>
 
-    <p class="metric-line" data-qa="memory-metrics">
-      生效中 <strong>{{ overview.active }}</strong>
-      · 分析偏好 <strong>{{ overview.preference_count }}</strong>
-      · 产线背景 <strong>{{ overview.line_context_count }}</strong>
-      · 核实结论 <strong>{{ overview.verified_note_count }}</strong>
-      · 已过期 <strong>{{ overview.expired }}</strong>
-    </p>
+    <div class="metric-pills" data-qa="memory-metrics">
+      <span class="metric-pill is-static is-ok">
+        <span>生效中</span>
+        <strong>{{ overview.active }}</strong>
+      </span>
+      <button
+        type="button"
+        class="metric-pill"
+        :class="{ on: filters.category === 'preference' }"
+        @click="toggleCategory('preference')"
+      >
+        <span>分析偏好</span>
+        <strong>{{ overview.preference_count }}</strong>
+      </button>
+      <button
+        type="button"
+        class="metric-pill is-warn"
+        :class="{ on: filters.category === 'line_context' }"
+        @click="toggleCategory('line_context')"
+      >
+        <span>产线背景</span>
+        <strong>{{ overview.line_context_count }}</strong>
+      </button>
+      <button
+        type="button"
+        class="metric-pill is-ok"
+        :class="{ on: filters.category === 'verified_note' }"
+        @click="toggleCategory('verified_note')"
+      >
+        <span>核实结论</span>
+        <strong>{{ overview.verified_note_count }}</strong>
+      </button>
+      <span v-if="overview.expired > 0" class="metric-pill is-static">
+        <span>已过期</span>
+        <strong>{{ overview.expired }}</strong>
+      </span>
+    </div>
 
     <FilterBar>
       <el-select v-model="filters.category" clearable placeholder="分类" style="width: 136px" @change="load">
@@ -186,14 +284,26 @@ onMounted(load)
         <el-option label="SMT 演示" value="smt" />
         <el-option label="通用" value="general" />
       </el-select>
-      <el-input v-model="filters.q" clearable placeholder="搜索记忆内容或编号" style="width: 220px" @change="load" @keyup.enter="load" />
+      <div data-hotkey-search>
+        <el-input v-model="filters.q" clearable placeholder="搜索记忆内容或编号（按 / 聚焦）" style="width: 240px" @change="load" @keyup.enter="load" />
+      </div>
+      <button v-if="hasActiveFilters" type="button" class="filter-reset-btn" @click="resetFilters">清空筛选</button>
+      <span class="kb-hint"><kbd>J</kbd><kbd>K</kbd> 选择 · <kbd>↵</kbd> 编辑</span>
     </FilterBar>
 
-    <ErrorState v-if="error" :text="error" />
-    <LoadingState v-else-if="loading && !records.length" text="正在加载长期记忆…" />
-    <EmptyState v-else-if="!records.length" text="暂无长期记忆。可在对话中对助手说「记住以后优先看 BS250G」，或点击右上角手动新增。" />
+    <ErrorState v-if="error" :text="error" @retry="load" />
+    <LoadingState v-else-if="loading && !records.length" variant="table" text="正在加载长期记忆…" />
+    <EmptyState
+      v-else-if="!records.length"
+      :filtered="hasActiveFilters"
+      :title="hasActiveFilters ? '没有匹配的长期记忆' : '暂无长期记忆'"
+      :text="hasActiveFilters ? '可以清空筛选条件查看全部记忆。' : '可在对话中对助手说「记住以后优先看 BS250G」，或点击下方手动新增。'"
+      :action-label="hasActiveFilters ? '' : '新增长期记忆'"
+      @reset="resetFilters"
+      @action="openCreate"
+    />
 
-    <DataTable v-else :rows="records" :loading="loading" data-qa="memories-table">
+    <DataTable v-else :rows="records" :loading="loading" :active-index="activeIndex" data-qa="memories-table" @row-click="openEdit">
       <el-table-column prop="content" label="记忆内容" min-width="240">
         <template #default="{ row }">
           <div>
@@ -202,7 +312,7 @@ onMounted(load)
           </div>
         </template>
       </el-table-column>
-      <el-table-column label="分类" width="96" align="center">
+      <el-table-column label="分类" width="102" align="center">
         <template #default="{ row }">
           <StatusBadge
             :status="row.category === 'line_context' ? 'warn' : row.category === 'verified_note' ? 'ok' : 'info'"
@@ -210,7 +320,7 @@ onMounted(load)
           />
         </template>
       </el-table-column>
-      <el-table-column label="作用域" width="92" align="center">
+      <el-table-column label="作用域" width="96" align="center">
         <template #default="{ row }">
           <StatusBadge
             :status="row.scope === 'personal' ? 'info' : 'ok'"
@@ -221,7 +331,7 @@ onMounted(load)
       <el-table-column label="场景" width="92">
         <template #default="{ row }">{{ row.scenario_label || '通用' }}</template>
       </el-table-column>
-      <el-table-column label="状态" width="84" align="center">
+      <el-table-column label="状态" width="92" align="center">
         <template #default="{ row }">
           <StatusBadge
             :status="row.expired ? 'failed' : row.enabled ? 'ok' : 'paused'"
@@ -240,7 +350,7 @@ onMounted(load)
         <template #default="{ row }">
           <el-button link type="primary" @click.stop="openEdit(row)">编辑</el-button>
           <el-button link type="info" @click.stop="toggleEnabled(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
-          <el-button link type="danger" @click.stop="confirmId = row.id">删除</el-button>
+          <el-button link type="danger" @click.stop="deleteWithUndo(row)">删除</el-button>
         </template>
       </el-table-column>
     </DataTable>
@@ -291,16 +401,6 @@ onMounted(load)
         <el-button type="primary" :loading="saving" @click="submitForm">保存</el-button>
       </template>
     </el-dialog>
-
-    <ConfirmDialog
-      :open="!!confirmId"
-      title="删除长期记忆"
-      message="确定删除该条长期记忆？删除后后续对话将不再引用。"
-      confirm-text="删除"
-      danger
-      @close="confirmId = ''"
-      @confirm="confirmDelete"
-    />
   </section>
 </template>
 

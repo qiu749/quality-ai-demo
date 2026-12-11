@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   createSkill,
   deleteSkill,
@@ -15,14 +16,20 @@ import {
   TOOL_LABELS,
   updateSkill,
 } from '../api/client'
-import PageHeader from '../components/ui/PageHeader.vue'
-import FilterBar from '../components/ui/FilterBar.vue'
 import DataTable from '../components/ui/DataTable.vue'
-import StatusBadge from '../components/ui/StatusBadge.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
-import LoadingState from '../components/ui/LoadingState.vue'
 import ErrorState from '../components/ui/ErrorState.vue'
-import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
+import FilterBar from '../components/ui/FilterBar.vue'
+import LoadingState from '../components/ui/LoadingState.vue'
+import PageHeader from '../components/ui/PageHeader.vue'
+import StatusBadge from '../components/ui/StatusBadge.vue'
+import { useListKeyboardNav } from '../composables/useHotkeys'
+import { registerPageCommands } from '../stores/commands'
+import { pendingWorkbenchAction } from '../stores/context'
+import { enterDraft } from '../stores/session'
+import { scheduleUndoable, showToast } from '../stores/undo'
+
+const router = useRouter()
 
 const TOOL_OPTIONS = Object.entries(TOOL_LABELS)
   .filter(([k]) => !['ask_user_clarification', 'propose_scheduled_patrol', 'load_skill', 'save_memory'].includes(k))
@@ -31,7 +38,6 @@ const TOOL_OPTIONS = Object.entries(TOOL_LABELS)
 const records = ref<any[]>([])
 const loading = ref(false)
 const error = ref('')
-const confirmName = ref('')
 
 const overview = reactive({
   total: 0,
@@ -47,6 +53,8 @@ const filters = reactive({
   source: '',
   q: '',
 })
+
+const hasActiveFilters = computed(() => !!(filters.scenario || filters.source || filters.q.trim()))
 
 // 创建 / 查看 / 编辑弹窗
 const editorOpen = ref(false)
@@ -84,6 +92,23 @@ const installSubmitting = ref(false)
 const installError = ref('')
 const previewData = ref<any | null>(null)
 
+const { activeIndex } = useListKeyboardNav(records, {
+  enabled: () => !editorOpen.value && !installOpen.value,
+  onOpen: (row) => openEdit(row, false),
+})
+
+function resetFilters() {
+  filters.scenario = ''
+  filters.source = ''
+  filters.q = ''
+  load()
+}
+
+function toggleSource(src: string) {
+  filters.source = filters.source === src ? '' : src
+  load()
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -101,6 +126,18 @@ async function load() {
   } finally {
     loading.value = false
   }
+}
+
+function useSkillNow(row: any) {
+  const targetScene = row.scenario === 'smt' ? 'smt' : 'led'
+  enterDraft(targetScene)
+  pendingWorkbenchAction.value = {
+    skillName: row.name,
+    scene: targetScene,
+    autoSubmit: false,
+  }
+  router.push('/')
+  showToast({ message: `已装载技能「${row.title || row.name}」，直接输入问题即可分析` })
 }
 
 function openCreate() {
@@ -149,7 +186,7 @@ async function openEdit(row: any, forkAsCustom = false) {
     aiGoal.value = ''
     editorOpen.value = true
   } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '无法读取技能详情'
+    showToast({ message: e?.response?.data?.message || e?.message || '无法读取技能详情', tone: 'danger' })
   }
 }
 
@@ -170,6 +207,7 @@ async function runAiGenerate() {
       form.recommended_tools = Array.isArray(d.recommended_tools) ? d.recommended_tools : []
       form.body = d.body || ''
       form.content_md = d.content_md || ''
+      showToast({ message: 'AI 技能草稿已生成，可直接审阅微调', tone: 'success' })
     }
   } catch (e: any) {
     formError.value = e?.response?.data?.message || e?.message || '生成草稿失败'
@@ -190,6 +228,7 @@ async function submitEditor() {
       .split(/[,，、;；\n]+/)
       .map((s) => s.trim())
       .filter(Boolean)
+    const wasEdit = !!editingName.value
     if (editingName.value) {
       if (editorMode.value === 'raw') {
         await updateSkill(editingName.value, { content_md: form.content_md })
@@ -221,6 +260,7 @@ async function submitEditor() {
       }
     }
     editorOpen.value = false
+    showToast({ message: wasEdit ? '技能已保存更新' : '新技能已创建并生效', tone: 'success' })
     await load()
   } catch (e: any) {
     formError.value = e?.response?.data?.message || e?.message || '保存失败'
@@ -229,12 +269,23 @@ async function submitEditor() {
   }
 }
 
-async function toggleEnabled(row: any) {
+async function toggleEnabled(row: any, withUndo = true) {
+  const prev = !!row.enabled
+  const next = !prev
+  row.enabled = next
+  overview.active = Math.max(0, overview.active + (next ? 1 : -1))
   try {
-    await updateSkill(row.name, { enabled: !row.enabled })
-    await load()
+    await updateSkill(row.name, { enabled: next })
+    if (withUndo) {
+      scheduleUndoable({
+        message: next ? `已启用技能「${row.title || row.name}」` : `已停用技能「${row.title || row.name}」`,
+        onUndo: () => toggleEnabled(row, false),
+      })
+    }
   } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '无法切换状态'
+    row.enabled = prev
+    overview.active = Math.max(0, overview.active + (prev ? 1 : -1))
+    showToast({ message: e?.response?.data?.message || e?.message || '无法切换状态，已回滚', tone: 'danger' })
   }
 }
 
@@ -242,16 +293,35 @@ function exportSkill(row: any) {
   window.open(`/api/skills/${encodeURIComponent(row.name)}/export`, '_blank')
 }
 
-async function confirmDelete() {
-  const name = confirmName.value
-  confirmName.value = ''
-  if (!name) return
-  try {
-    await deleteSkill(name)
-    await load()
-  } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '删除失败'
+function deleteWithUndo(row: any) {
+  const idx = records.value.findIndex((r) => r.name === row.name)
+  if (idx < 0) return
+  const snapshot = records.value[idx]
+  records.value = records.value.filter((r) => r.name !== row.name)
+  if (snapshot.enabled) overview.active = Math.max(0, overview.active - 1)
+
+  const restore = () => {
+    if (!records.value.some((r) => r.name === snapshot.name)) {
+      const next = [...records.value]
+      next.splice(Math.min(idx, next.length), 0, snapshot)
+      records.value = next
+      if (snapshot.enabled) overview.active += 1
+    }
   }
+
+  scheduleUndoable({
+    message: `已删除技能「${snapshot.title || snapshot.name}」`,
+    detail: '5 秒内可撤销；确认后本地 SKILL.md 文件将同步移除',
+    onUndo: restore,
+    onCommit: async () => {
+      try {
+        await deleteSkill(snapshot.name)
+      } catch (e) {
+        restore()
+        throw e
+      }
+    },
+  })
 }
 
 // 安装流
@@ -296,9 +366,10 @@ async function onPickFile(ev: Event) {
 async function handleRevokeScripts(row: any) {
   try {
     await revokeSkillScripts(row.name)
+    showToast({ message: `已撤销「${row.title || row.name}」的脚本授权`, tone: 'warn' })
     await load()
   } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '撤销脚本授权失败'
+    showToast({ message: e?.response?.data?.message || e?.message || '撤销脚本授权失败', tone: 'danger' })
   }
 }
 
@@ -348,6 +419,7 @@ async function confirmInstall() {
       await createSkill({ content_md: pasteMd.value, overwrite: installOverwrite.value })
     }
     installOpen.value = false
+    showToast({ message: '技能已安装并启用', tone: 'success' })
     await load()
   } catch (e: any) {
     installError.value = e?.response?.data?.message || e?.message || '安装失败'
@@ -356,14 +428,38 @@ async function confirmInstall() {
   }
 }
 
-onMounted(load)
+let unregisterCmds: (() => void) | null = null
+
+onMounted(() => {
+  load()
+  unregisterCmds = registerPageCommands('skills', () => [
+    {
+      id: 'skill-create-cmd',
+      title: '创建新的分析技能',
+      subtitle: '支持用大白话由 AI 自动生成标准 SKILL.md 草稿',
+      group: 'context',
+      keywords: ['create', 'new', 'skill', '创建', '技能'],
+      run: openCreate,
+    },
+    {
+      id: 'skill-install-cmd',
+      title: '安装外部 SKILL.md / ZIP 技能包',
+      subtitle: '支持上传文件、URL 拉取或粘贴源码预览安装',
+      group: 'context',
+      keywords: ['install', 'import', 'zip', '安装', '导入'],
+      run: openInstall,
+    },
+  ])
+})
+
+onBeforeUnmount(() => unregisterCmds?.())
 </script>
 
 <template>
   <section class="page-block" data-qa="skills-page">
     <PageHeader
       title="技能库"
-      description="兼容标准 SKILL.md 的质量分析 SOP 技能。支持上传 .md/.zip 技能包或 URL 安装、表单/AI 创建与启停管理；Agent 按需渐进加载，安全边界只读指令、不执行外部脚本。"
+      description="兼容标准 SKILL.md 的质量分析 SOP 技能。支持上传 .md/.zip 技能包或 URL 安装、表单/AI 创建与启停管理；Agent 按需渐进加载，安全边界只读指令、脚本需显式审批。"
     >
       <div style="display:flex;gap:8px">
         <el-button data-qa="skill-install-btn" @click="openInstall">安装技能</el-button>
@@ -371,13 +467,43 @@ onMounted(load)
       </div>
     </PageHeader>
 
-    <p class="metric-line" data-qa="skill-metrics">
-      生效中 <strong>{{ overview.active }}</strong>
-      · 内置 <strong>{{ overview.builtin_count }}</strong>
-      · 自建 <strong>{{ overview.created_count }}</strong>
-      · 已安装 <strong>{{ overview.installed_count }}</strong>
-      · 累计调用 <strong>{{ overview.total_uses }}</strong>
-    </p>
+    <div class="metric-pills" data-qa="skill-metrics">
+      <span class="metric-pill is-static is-ok">
+        <span>生效中</span>
+        <strong>{{ overview.active }}</strong>
+      </span>
+      <button
+        type="button"
+        class="metric-pill"
+        :class="{ on: filters.source === 'builtin' }"
+        @click="toggleSource('builtin')"
+      >
+        <span>内置</span>
+        <strong>{{ overview.builtin_count }}</strong>
+      </button>
+      <button
+        type="button"
+        class="metric-pill"
+        :class="{ on: filters.source === 'created' }"
+        @click="toggleSource('created')"
+      >
+        <span>自建</span>
+        <strong>{{ overview.created_count }}</strong>
+      </button>
+      <button
+        type="button"
+        class="metric-pill"
+        :class="{ on: filters.source === 'installed' }"
+        @click="toggleSource('installed')"
+      >
+        <span>已安装</span>
+        <strong>{{ overview.installed_count }}</strong>
+      </button>
+      <span class="metric-pill is-static">
+        <span>累计调用</span>
+        <strong>{{ overview.total_uses }}</strong>
+      </span>
+    </div>
 
     <FilterBar>
       <el-select v-model="filters.scenario" clearable placeholder="场景" style="width: 132px" @change="load">
@@ -390,14 +516,26 @@ onMounted(load)
         <el-option label="自建技能" value="created" />
         <el-option label="导入安装" value="installed" />
       </el-select>
-      <el-input v-model="filters.q" clearable placeholder="搜索技能名 / 简介 / 触发词" style="width: 240px" @change="load" @keyup.enter="load" />
+      <div data-hotkey-search>
+        <el-input v-model="filters.q" clearable placeholder="搜索技能名 / 简介 / 触发词（按 / 聚焦）" style="width: 260px" @change="load" @keyup.enter="load" />
+      </div>
+      <button v-if="hasActiveFilters" type="button" class="filter-reset-btn" @click="resetFilters">清空筛选</button>
+      <span class="kb-hint"><kbd>J</kbd><kbd>K</kbd> 选择 · <kbd>↵</kbd> 详情</span>
     </FilterBar>
 
-    <ErrorState v-if="error" :text="error" />
-    <LoadingState v-else-if="loading && !records.length" text="正在加载技能库…" />
-    <EmptyState v-else-if="!records.length" text="当前没有符合条件的技能。" />
+    <ErrorState v-if="error" :text="error" @retry="load" />
+    <LoadingState v-else-if="loading && !records.length" variant="table" text="正在加载技能库…" />
+    <EmptyState
+      v-else-if="!records.length"
+      :filtered="hasActiveFilters"
+      :title="hasActiveFilters ? '没有符合条件的技能' : '技能库暂无技能'"
+      :text="hasActiveFilters ? '尝试清空筛选条件，或新建一个定制分析技能。' : '可以通过 AI 一句话生成 SOP 技能，或安装外部 SKILL.md 技能包。'"
+      :action-label="hasActiveFilters ? '' : '创建首个技能'"
+      @reset="resetFilters"
+      @action="openCreate"
+    />
 
-    <DataTable v-else :rows="records" :loading="loading" data-qa="skills-table" @row-click="(r) => openEdit(r, false)">
+    <DataTable v-else :rows="records" :loading="loading" :active-index="activeIndex" data-qa="skills-table" @row-click="(r) => openEdit(r, false)">
       <el-table-column label="技能名称" min-width="240">
         <template #default="{ row }">
           <div class="skill-name-cell">
@@ -427,16 +565,17 @@ onMounted(load)
           />
         </template>
       </el-table-column>
-      <el-table-column label="状态" width="84" align="center">
+      <el-table-column label="状态" width="90" align="center">
         <template #default="{ row }">
           <StatusBadge :status="row.enabled ? 'ok' : 'paused'" :label="row.enabled ? '生效中' : '已停用'" />
         </template>
       </el-table-column>
       <el-table-column label="调用" width="66" align="center" prop="use_count" />
-      <el-table-column label="操作" width="210" fixed="right" align="center">
+      <el-table-column label="操作" width="248" fixed="right" align="center">
         <template #default="{ row }">
+          <el-button v-if="row.enabled" link type="primary" @click.stop="useSkillNow(row)">去使用</el-button>
           <el-button link type="primary" @click.stop="openEdit(row, false)">{{ row.source === 'builtin' ? '查看' : '编辑' }}</el-button>
-          <el-button v-if="row.source === 'builtin'" link type="primary" @click.stop="openEdit(row, true)">复制改造</el-button>
+          <el-button v-if="row.source === 'builtin'" link type="primary" @click.stop="openEdit(row, true)">改造</el-button>
           <el-button link type="info" @click.stop="toggleEnabled(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
           <el-button link type="info" @click.stop="exportSkill(row)">导出</el-button>
           <el-button
@@ -444,8 +583,8 @@ onMounted(load)
             link
             type="warning"
             @click.stop="handleRevokeScripts(row)"
-          >撤销脚本授权</el-button>
-          <el-button v-if="row.deletable" link type="danger" @click.stop="confirmName = row.name">删除</el-button>
+          >撤权</el-button>
+          <el-button v-if="row.deletable" link type="danger" @click.stop="deleteWithUndo(row)">删除</el-button>
         </template>
       </el-table-column>
     </DataTable>
@@ -491,21 +630,32 @@ onMounted(load)
               <el-option label="通用" value="general" />
             </el-select>
           </el-form-item>
-          <el-form-item label="触发词（用顿号或逗号分隔）">
-            <el-input v-model="form.triggersText" placeholder="例如：早会审计、BS250G 巡检" />
+          <el-form-item label="一句话简介（用于 Agent 技能目录匹配）">
+            <el-input v-model="form.description" placeholder="清晰说明何时启用该技能以及核心目标" />
           </el-form-item>
         </div>
-        <el-form-item label="一句话简介（用于 Agent 技能目录匹配）">
-          <el-input v-model="form.description" placeholder="清晰说明何时启用该技能以及核心目标" />
-        </el-form-item>
-        <el-form-item label="推荐调用工具（可选）">
-          <el-select v-model="form.recommended_tools" multiple collapse-tags collapse-tags-tooltip style="width:100%">
-            <el-option v-for="t in TOOL_OPTIONS" :key="t.value" :label="`${t.label} (${t.value})`" :value="t.value" />
-          </el-select>
-        </el-form-item>
         <el-form-item label="SOP 指令正文（Markdown）">
           <el-input v-model="form.body" type="textarea" :rows="9" />
         </el-form-item>
+        <!-- Progressive disclosure for optional advanced routing fields -->
+        <details class="adv-fields">
+          <summary>高级匹配配置（触发词、推荐工具与版本号）</summary>
+          <div style="padding-top: 10px">
+            <el-form-item label="触发词（用顿号或逗号分隔）">
+              <el-input v-model="form.triggersText" placeholder="例如：早会审计、BS250G 巡检" />
+            </el-form-item>
+            <div style="display:grid;grid-template-columns:1fr 120px;gap:12px">
+              <el-form-item label="推荐调用工具（可选）">
+                <el-select v-model="form.recommended_tools" multiple collapse-tags collapse-tags-tooltip style="width:100%">
+                  <el-option v-for="t in TOOL_OPTIONS" :key="t.value" :label="`${t.label} (${t.value})`" :value="t.value" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="版本">
+                <el-input v-model="form.version" placeholder="1.0.0" />
+              </el-form-item>
+            </div>
+          </div>
+        </details>
       </el-form>
 
       <div v-else>
@@ -621,16 +771,6 @@ onMounted(load)
         </el-button>
       </template>
     </el-dialog>
-
-    <ConfirmDialog
-      :open="!!confirmName"
-      title="删除技能"
-      :message="`确定删除技能「${confirmName}」？本地 SKILL.md 文件也将一并移除。`"
-      confirm-text="删除"
-      danger
-      @close="confirmName = ''"
-      @confirm="confirmDelete"
-    />
   </section>
 </template>
 
@@ -640,6 +780,8 @@ onMounted(load)
 .skill-desc { margin: 2px 0 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
 .ai-draft-bar { display: flex; gap: 8px; margin-bottom: 14px; padding: 10px 12px; background: #f5f8fc; border: 1px solid #d9e3ef; border-radius: 10px; }
 .mono-area :deep(textarea) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.55; }
+.adv-fields { margin-top: 6px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fafbfd; }
+.adv-fields summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); }
 .install-hint { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
 .install-preview { margin-top: 14px; padding: 12px 14px; background: #fbfbfc; border: 1px solid var(--line); border-radius: 10px; }
 .preview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }

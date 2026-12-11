@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   deleteKnowledgeDocument,
@@ -8,16 +8,19 @@ import {
   searchKnowledgeDocuments,
   uploadKnowledgeDocument,
 } from '../api/client'
-import PageHeader from '../components/ui/PageHeader.vue'
-import FilterBar from '../components/ui/FilterBar.vue'
+import MarkdownDoc from '../components/knowledge/MarkdownDoc.vue'
 import DataTable from '../components/ui/DataTable.vue'
 import DetailDrawer from '../components/ui/DetailDrawer.vue'
-import StatusBadge from '../components/ui/StatusBadge.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
-import LoadingState from '../components/ui/LoadingState.vue'
 import ErrorState from '../components/ui/ErrorState.vue'
-import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
-import MarkdownDoc from '../components/knowledge/MarkdownDoc.vue'
+import FilterBar from '../components/ui/FilterBar.vue'
+import LoadingState from '../components/ui/LoadingState.vue'
+import PageHeader from '../components/ui/PageHeader.vue'
+import StatusBadge from '../components/ui/StatusBadge.vue'
+import { useListKeyboardNav } from '../composables/useHotkeys'
+import { registerPageCommands } from '../stores/commands'
+import { pendingKnowledgeQuery, setPageBreadcrumb } from '../stores/context'
+import { scheduleUndoable, showToast } from '../stores/undo'
 
 const props = defineProps<{ id?: string }>()
 const route = useRoute()
@@ -31,8 +34,6 @@ const drawerOpen = ref(false)
 const uploadOpen = ref(false)
 const uploading = ref(false)
 const uploadError = ref('')
-const confirmId = ref('')
-const confirmError = ref('')
 const searchHits = ref<any[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
 const pageIndex = ref(1)
@@ -51,6 +52,15 @@ const form = reactive({
   file: null as File | null,
 })
 
+const hasActiveFilters = computed(
+  () => !!(filters.scenario || filters.doc_type || filters.source || filters.q.trim()),
+)
+
+const { activeIndex } = useListKeyboardNav(records, {
+  enabled: () => !drawerOpen.value && !uploadOpen.value,
+  onOpen: (row) => openDrawer(row.id),
+})
+
 function fmt(ts?: string) {
   if (!ts) return '—'
   const d = new Date(ts.endsWith('Z') ? ts : ts)
@@ -60,6 +70,14 @@ function fmt(ts?: string) {
 
 function currentId() {
   return props.id || (typeof route.params.id === 'string' ? route.params.id : '')
+}
+
+function resetFilters() {
+  filters.scenario = ''
+  filters.doc_type = ''
+  filters.source = ''
+  filters.q = ''
+  load()
 }
 
 async function load() {
@@ -106,6 +124,9 @@ async function openDrawer(id: string, pushRoute = true) {
     focused.value = { ...(one || {}), ...detail }
     pageIndex.value = (focused.value?.pages || [])[0]?.index || 1
     drawerOpen.value = !!focused.value
+    if (focused.value?.title) {
+      setPageBreadcrumb([{ label: '知识库', to: '/knowledge' }, { label: focused.value.title }])
+    }
     if (pushRoute && route.path !== `/knowledge/${id}`) router.replace(`/knowledge/${id}`)
   } catch {
     focused.value = null
@@ -117,6 +138,7 @@ async function openDrawer(id: string, pushRoute = true) {
 function closeDrawer() {
   drawerOpen.value = false
   focused.value = null
+  setPageBreadcrumb([{ label: '知识库' }])
   if (route.path !== '/knowledge') router.replace('/knowledge')
 }
 
@@ -148,6 +170,7 @@ async function submitUpload() {
     form.title = ''
     form.file = null
     if (fileInput.value) fileInput.value.value = ''
+    showToast({ message: '文档已上传并完成本地索引', tone: 'success' })
     await load()
     if (res.data?.id) await openDrawer(res.data.id)
   } catch (e: any) {
@@ -157,23 +180,35 @@ async function submitUpload() {
   }
 }
 
-function askDelete(row: any) {
+function deleteWithUndo(row: any) {
   if (!row?.deletable || row.source === 'builtin_demo') return
-  confirmError.value = ''
-  confirmId.value = row.id
-}
+  const idx = records.value.findIndex((r) => r.id === row.id)
+  const snapshot = idx >= 0 ? records.value[idx] : row
+  const wasFocused = focused.value?.id === row.id
+  records.value = records.value.filter((r) => r.id !== row.id)
+  if (wasFocused) closeDrawer()
 
-async function confirmDelete() {
-  const id = confirmId.value
-  if (!id) return
-  try {
-    await deleteKnowledgeDocument(id)
-    confirmId.value = ''
-    if (focused.value?.id === id) closeDrawer()
-    await load()
-  } catch (e: any) {
-    confirmError.value = e?.response?.data?.message || e?.message || '删除失败'
+  const restore = () => {
+    if (!records.value.some((r) => r.id === snapshot.id)) {
+      const next = [...records.value]
+      next.splice(Math.min(Math.max(0, idx), next.length), 0, snapshot)
+      records.value = next
+    }
   }
+
+  scheduleUndoable({
+    message: `已删除文档「${snapshot.title || snapshot.filename || '未命名'}」`,
+    detail: '5 秒内可撤销；确认后原文与索引将同步清理',
+    onUndo: restore,
+    onCommit: async () => {
+      try {
+        await deleteKnowledgeDocument(snapshot.id)
+      } catch (e) {
+        restore()
+        throw e
+      }
+    },
+  })
 }
 
 const drawerSourceStatus = computed(() => (focused.value?.source === 'builtin_demo' ? 'warn' : 'ok'))
@@ -182,8 +217,41 @@ const currentPage = computed(() => {
   return pages.find((p: any) => p.index === pageIndex.value) || pages[0] || null
 })
 
+function consumePendingKnowledgeQuery() {
+  if (!pendingKnowledgeQuery.value) return
+  filters.q = pendingKnowledgeQuery.value
+  pendingKnowledgeQuery.value = ''
+  load()
+}
+
+let unregisterCmds: (() => void) | null = null
+
+watch(pendingKnowledgeQuery, (q) => {
+  if (q) consumePendingKnowledgeQuery()
+})
 watch(() => route.params.id, () => { load() })
-onMounted(load)
+
+onMounted(() => {
+  if (pendingKnowledgeQuery.value) {
+    consumePendingKnowledgeQuery()
+  } else {
+    load()
+  }
+  unregisterCmds = registerPageCommands('knowledge', () => [
+    {
+      id: 'kb-upload-cmd',
+      title: '上传新知识文档（PDF / Markdown / TXT）',
+      subtitle: '本地解析表格、插图与中文 OCR，并生成向量索引',
+      group: 'context',
+      keywords: ['upload', 'pdf', 'doc', '上传', '文档'],
+      run: () => {
+        uploadOpen.value = true
+      },
+    },
+  ])
+})
+
+onBeforeUnmount(() => unregisterCmds?.())
 </script>
 
 <template>
@@ -192,25 +260,29 @@ onMounted(load)
       <el-button type="primary" data-qa="knowledge-upload" @click="uploadOpen = true">上传文档</el-button>
     </PageHeader>
     <FilterBar>
-      <el-select v-model="filters.scenario" clearable placeholder="场景" style="width: 160px" data-qa="knowledge-filter-scenario" @change="load">
+      <el-select v-model="filters.scenario" clearable placeholder="场景" style="width: 150px" data-qa="knowledge-filter-scenario" @change="load">
         <el-option label="LED 封装" value="led" />
         <el-option label="SMT" value="smt" />
         <el-option label="通用质量知识" value="general" />
       </el-select>
-      <el-select v-model="filters.doc_type" clearable placeholder="类型" style="width: 140px" @change="load">
+      <el-select v-model="filters.doc_type" clearable placeholder="类型" style="width: 132px" @change="load">
         <el-option label="SOP" value="sop" />
         <el-option label="检验标准" value="standard" />
         <el-option label="历史案例" value="case" />
         <el-option label="其他" value="other" />
       </el-select>
-      <el-select v-model="filters.source" clearable placeholder="来源" style="width: 140px" @change="load">
+      <el-select v-model="filters.source" clearable placeholder="来源" style="width: 132px" @change="load">
         <el-option label="DEMO" value="builtin_demo" />
         <el-option label="用户上传" value="user_upload" />
       </el-select>
-      <el-input v-model="filters.q" clearable placeholder="搜索标题或语义问题" style="width: 260px" data-qa="knowledge-search" @change="load" @keyup.enter="load" />
+      <div data-hotkey-search>
+        <el-input v-model="filters.q" clearable placeholder="搜索标题或语义问题（按 / 聚焦）" style="width: 260px" data-qa="knowledge-search" @change="load" @keyup.enter="load" />
+      </div>
+      <button v-if="hasActiveFilters" type="button" class="filter-reset-btn" @click="resetFilters">清空筛选</button>
+      <span class="kb-hint"><kbd>J</kbd><kbd>K</kbd> 选择 · <kbd>↵</kbd> 预览</span>
     </FilterBar>
     <section v-if="searchHits.length" class="search-hits" data-qa="knowledge-search-hits">
-      <h3 class="section-title">检索命中</h3>
+      <h3 class="section-title" style="margin-top: 4px">检索命中（{{ searchHits.length }} 条相关片段）</h3>
       <ul>
         <li v-for="hit in searchHits" :key="hit.chunk_id || hit.doc_id">
           <button class="text-action" type="button" @click="openDrawer(hit.doc_id)">{{ hit.title || '未命名片段' }}</button>
@@ -219,10 +291,18 @@ onMounted(load)
         </li>
       </ul>
     </section>
-    <ErrorState v-if="error" :text="error" />
-    <LoadingState v-else-if="loading && !records.length" text="正在加载知识文档…" />
-    <EmptyState v-else-if="!records.length" text="当前没有知识文档。" />
-    <DataTable v-else :rows="records" :loading="loading" data-qa="knowledge-table" @row-click="(row) => openDrawer(row.id)">
+    <ErrorState v-if="error" :text="error" @retry="load" />
+    <LoadingState v-else-if="loading && !records.length" variant="table" text="正在加载知识文档…" />
+    <EmptyState
+      v-else-if="!records.length"
+      :filtered="hasActiveFilters"
+      :title="hasActiveFilters ? '没有匹配的知识文档' : '当前没有知识文档'"
+      :text="hasActiveFilters ? '可以清空筛选或尝试更宽泛的工艺关键词。' : '上传 SOP、检验标准或历史案例文档后，AI 排查时会自动按场景检索参考。'"
+      :action-label="hasActiveFilters ? '' : '上传首份文档'"
+      @reset="resetFilters"
+      @action="uploadOpen = true"
+    />
+    <DataTable v-else :rows="records" :loading="loading" :active-index="activeIndex" data-qa="knowledge-table" @row-click="(row) => openDrawer(row.id)">
       <el-table-column prop="title" label="标题" min-width="200">
         <template #default="{ row }">
           <button class="text-action" style="text-align:left;line-height:1.45" type="button" @click.stop="openDrawer(row.id)">{{ row.title }}</button>
@@ -239,7 +319,7 @@ onMounted(load)
       <el-table-column label="类型" width="90">
         <template #default="{ row }">{{ row.type_label || row.doc_type || '—' }}</template>
       </el-table-column>
-      <el-table-column label="来源" width="100" align="center">
+      <el-table-column label="来源" width="106" align="center">
         <template #default="{ row }">
           <StatusBadge :status="row.source === 'builtin_demo' ? 'warn' : 'ok'" :label="row.source_label || (row.source === 'builtin_demo' ? 'DEMO' : '用户上传')" />
         </template>
@@ -250,7 +330,7 @@ onMounted(load)
       <el-table-column label="操作" width="110" fixed="right" align="center">
         <template #default="{ row }">
           <el-button link type="primary" @click.stop="openDrawer(row.id)">查看</el-button>
-          <el-button v-if="row.deletable" link type="danger" data-qa="knowledge-delete" @click.stop="askDelete(row)">删除</el-button>
+          <el-button v-if="row.deletable" link type="danger" data-qa="knowledge-delete" @click.stop="deleteWithUndo(row)">删除</el-button>
         </template>
       </el-table-column>
     </DataTable>
@@ -310,7 +390,7 @@ onMounted(load)
         </p>
 
         <div class="doc-actions" v-if="focused.deletable">
-          <el-button type="danger" data-qa="knowledge-delete-in-drawer" @click="askDelete(focused)">删除文档</el-button>
+          <el-button type="danger" data-qa="knowledge-delete-in-drawer" @click="deleteWithUndo(focused)">删除文档</el-button>
         </div>
       </template>
     </DetailDrawer>
@@ -357,16 +437,6 @@ onMounted(load)
         <el-button type="primary" :loading="uploading" data-qa="knowledge-upload-submit" @click="submitUpload">上传</el-button>
       </template>
     </el-dialog>
-
-    <ConfirmDialog
-      :open="!!confirmId"
-      title="删除文档"
-      :message="confirmError || '确定删除该用户上传文档？此操作不可恢复，原文与抽取的页图会一并删除。内置 DEMO 文档不能删除。'"
-      confirm-text="删除"
-      danger
-      @close="confirmId = ''"
-      @confirm="confirmDelete"
-    />
   </section>
 </template>
 
@@ -422,9 +492,10 @@ onMounted(load)
   background: #fff;
 }
 .kb-figure figcaption { margin-top: 6px; color: var(--muted, #667085); font-size: 12px; }
-.search-hits { margin: 8px 0 16px; padding: 8px 12px; background: var(--el-fill-color-lighter, #f7f8fa); border-radius: 8px; }
+.search-hits { margin: 8px 0 16px; padding: 12px 14px; background: #f8fafd; border: 1px solid #e3eaf3; border-radius: 12px; }
 .search-hits ul { list-style: none; margin: 0; padding: 0; }
 .search-hits li { margin: 0 0 10px; }
+.search-hits li:last-child { margin-bottom: 0; }
 .hit-meta { margin-left: 8px; color: var(--muted, #667085); font-size: 12px; }
 .hit-snippet { margin: 4px 0 0; font-size: 13px; color: #334; }
 </style>
