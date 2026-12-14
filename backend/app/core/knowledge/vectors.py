@@ -24,6 +24,7 @@ _TOKENIZER = None
 _DIM: int | None = None
 _READY_ERROR: str | None = None
 _INIT_DONE = False
+_MODEL_ROOT: Path | None = None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS knowledge_vectors (
@@ -69,13 +70,20 @@ def embedding_dim() -> int:
 
 
 def _ensure_model() -> None:
-    global _SESSION, _TOKENIZER, _DIM, _READY_ERROR, _INIT_DONE
-    if _INIT_DONE:
+    global _SESSION, _TOKENIZER, _DIM, _READY_ERROR, _INIT_DONE, _MODEL_ROOT
+    target_root = model_dir()
+    if _INIT_DONE and _MODEL_ROOT == target_root:
         return
     with _LOCK:
-        if _INIT_DONE:
+        target_root = model_dir()
+        if _INIT_DONE and _MODEL_ROOT == target_root:
             return
-        root = model_dir()
+        _SESSION = None
+        _TOKENIZER = None
+        _DIM = None
+        _READY_ERROR = None
+        _MODEL_ROOT = target_root
+        root = target_root
         tok_path = root / "tokenizer.json"
         onnx_path = _pick_onnx(root)
         if not tok_path.is_file() or onnx_path is None:

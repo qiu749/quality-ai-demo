@@ -4,9 +4,36 @@ const KEY = 'qai.ui.v1'
 
 export type ModuleId = 'analysis' | 'risks' | 'schedules' | 'knowledge' | 'memories' | 'skills' | 'admin' | 'pull-force'
 
+export const MOBILE_BREAKPOINT = 860
+
 export const sidebarCollapsed = ref(false)
+export const isMobileViewport = ref(
+  typeof window !== 'undefined' ? window.innerWidth <= MOBILE_BREAKPOINT : false,
+)
+export const mobileSidebarOpen = ref(false)
 export const activeModule = ref<ModuleId>('analysis')
 export const analysisStatus = ref('')
+
+export function syncMobileViewport() {
+  if (typeof window === 'undefined') return
+  const mobile = window.innerWidth <= MOBILE_BREAKPOINT
+  if (mobile !== isMobileViewport.value) {
+    isMobileViewport.value = mobile
+    mobileSidebarOpen.value = false
+  }
+}
+
+export function toggleSidebar() {
+  if (isMobileViewport.value) {
+    mobileSidebarOpen.value = !mobileSidebarOpen.value
+  } else {
+    sidebarCollapsed.value = !sidebarCollapsed.value
+  }
+}
+
+export function closeMobileSidebar() {
+  mobileSidebarOpen.value = false
+}
 
 function load() {
   try {

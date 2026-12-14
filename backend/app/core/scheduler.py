@@ -121,17 +121,53 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
         if ml_radar_enabled:
             try:
                 from app.core.ml.process_ml import run_live_ml_forecast
+                from app.core.ml.real_dataset import sanitize_error_message
 
                 fc = run_live_ml_forecast(top_k=40)
+                data_status = str(fc.get("data_status") or ("fresh" if int(fc.get("total_machines") or 0) > 0 else "no_valid_data"))
+                total_machines = int(fc.get("total_machines") or 0)
+                trained = bool(fc.get("trained"))
+                model_available = bool(fc.get("model_available") if "model_available" in fc else trained)
+                can_judge_calm = bool(
+                    fc.get("can_judge_calm")
+                    if "can_judge_calm" in fc
+                    else (data_status == "fresh" and model_available and total_machines > 0)
+                )
                 recs = fc.get("records") or []
-                triggered = [
-                    r for r in recs
-                    if not r.get("is_recent_dismissed") and float(r.get("risk_score") or 0.0) >= min_risk
-                ]
+                triggered = (
+                    [
+                        r for r in recs
+                        if not r.get("is_recent_dismissed") and float(r.get("risk_score") or 0.0) >= min_risk
+                    ]
+                    if can_judge_calm
+                    else []
+                )
+
+                fallback_reason: str | None = None
+                if not can_judge_calm:
+                    if data_status != "fresh":
+                        fallback_reason = f"data_{data_status}"
+                    elif total_machines <= 0:
+                        fallback_reason = "no_valid_machines"
+                    elif not trained or not model_available:
+                        fallback_reason = "model_unavailable"
+                    else:
+                        fallback_reason = "radar_not_ready"
+
                 ml_radar_meta = {
                     "enabled": True,
+                    "fallback": not can_judge_calm,
+                    "fallback_reason": fallback_reason,
+                    "can_judge_calm": can_judge_calm,
+                    "data_status": data_status,
+                    "data_status_label": fc.get("data_status_label"),
+                    "data_status_message": fc.get("data_status_message"),
+                    "snapshot_fetched_at": fc.get("snapshot_fetched_at"),
+                    "latest_record_time": fc.get("latest_record_time"),
+                    "trained": trained,
+                    "model_available": model_available,
                     "min_risk_score": min_risk,
-                    "total_machines": int(fc.get("total_machines") or 0),
+                    "total_machines": total_machines,
                     "dismissed_recent_count": int(fc.get("dismissed_recent_count") or 0),
                     "triggered_count": len(triggered),
                     "triggered_machines": [
@@ -146,7 +182,7 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
                         for r in triggered[:6]
                     ],
                 }
-                if not triggered:
+                if can_judge_calm and not triggered:
                     calm_summary = (
                         f"ML 雷达前置扫描平稳：共监控 {ml_radar_meta['total_machines']} 台次，"
                         f"无活跃高风险漂移（阈值 ≥ {min_risk:.0f}，近期已核查消警 {ml_radar_meta['dismissed_recent_count']} 台），"
@@ -156,7 +192,7 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
                         run["id"],
                         status="succeeded",
                         summary=calm_summary,
-                        risk_result="no_new_risk",
+                        risk_result="no_new",
                         new_risk_count=0,
                         worsened_count=0,
                         logs={"ml_radar": ml_radar_meta, "skipped_llm": True},
@@ -165,31 +201,49 @@ def execute_task(task_id: str, *, reason: str = "schedule") -> dict[str, Any]:
                     with _RUN_GUARD:
                         _RUNNING_TASKS.discard(task_id)
                     return {
-                        "run": {**run, "status": "succeeded", "summary": calm_summary, "risk_result": "no_new_risk"},
+                        "run": {**run, "status": "succeeded", "summary": calm_summary, "risk_result": "no_new"},
                         "job": None,
                         "ml_radar": ml_radar_meta,
                     }
 
-                radar_lines = []
-                for r in triggered[:5]:
-                    sigs = "；".join((r.get("signals") or [])[:2])
-                    fb = r.get("latest_feedback")
-                    fb_txt = f"｜历史核查：{fb['verdict_label']}({fb['note']})" if fb and fb.get("note") else ""
-                    radar_lines.append(
-                        f"- 机台 {r['equip_id']}（{r['check_item']}，型号 {r['part_model']}）："
-                        f"风险分 {r['risk_score']}，最新最弱点 {r['latest_f_min']}，预测下卡 P50={r['pred_next_fmin_p50']} / "
-                        f"P15={r['pred_next_fmin_p15']}（下限 {r['spec_low']}），CUSUM {r['cusum_lower']}σ；信号：{sigs}{fb_txt}"
+                if can_judge_calm and triggered:
+                    radar_lines = []
+                    for r in triggered[:5]:
+                        sigs = "；".join((r.get("signals") or [])[:2])
+                        fb = r.get("latest_feedback")
+                        fb_txt = f"｜历史核查：{fb['verdict_label']}({fb['note']})" if fb and fb.get("note") else ""
+                        p50_txt = f"{r['pred_next_fmin_p50']}" if r.get("pred_next_fmin_p50") is not None else "—"
+                        p15_txt = f"{r['pred_next_fmin_p15']}" if r.get("pred_next_fmin_p15") is not None else "—"
+                        radar_lines.append(
+                            f"- 机台 {r['equip_id']}（{r['check_item']}，型号 {r['part_model']}）："
+                            f"风险分 {r['risk_score']}，最新最弱点 {r['latest_f_min']}，预测下卡 P50={p50_txt} / "
+                            f"P15={p15_txt}（下限 {r['spec_low']}），CUSUM {r['cusum_lower']}σ；信号：{sigs}{fb_txt}"
+                        )
+                    effective_instruction = (
+                        f"{effective_instruction}\n\n"
+                        f"【ML 雷达前置检出清单（阈值≥{min_risk:.0f}，共触发 {len(triggered)} 台次）】\n"
+                        + "\n".join(radar_lines)
+                        + "\n请重点围绕上述高风险机台，交叉核查真实 MOM 抽检明细（是否换料/换线/同批次并发）、"
+                        "检索知识库对应 SOP，给出按优先级排序的根因判断与现场排查动作。"
                     )
-                effective_instruction = (
-                    f"{effective_instruction}\n\n"
-                    f"【ML 雷达前置检出清单（阈值≥{min_risk:.0f}，共触发 {len(triggered)} 台次）】\n"
-                    + "\n".join(radar_lines)
-                    + "\n请重点围绕上述高风险机台，交叉核查真实 MOM 抽检明细（是否换料/换线/同批次并发）、"
-                    "检索知识库对应 SOP，给出按优先级排序的根因判断与现场排查动作。"
-                )
+                else:
+                    logger.info(
+                        "ML 雷达不满足平稳跳过条件（reason=%s, status=%s），降级执行常规巡检",
+                        fallback_reason,
+                        data_status,
+                    )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("ML 雷达前置扫描异常，降级为常规全量巡检：%s", exc)
-                ml_radar_meta = {"enabled": True, "fallback": True, "error": str(exc)}
+                from app.core.ml.real_dataset import sanitize_error_message
+
+                safe_err = sanitize_error_message(exc)
+                logger.warning("ML 雷达前置扫描异常，降级为常规全量巡检：%s", safe_err)
+                ml_radar_meta = {
+                    "enabled": True,
+                    "fallback": True,
+                    "fallback_reason": "radar_exception",
+                    "can_judge_calm": False,
+                    "error": safe_err,
+                }
 
         window_text = window_label(task)
         if start_time and end_time:
@@ -461,19 +515,22 @@ def execute_ml_retrain(*, reason: str = "schedule", created_by: str | None = Non
         )
         return {"ok": True, "summary": summary}
     except Exception as exc:  # noqa: BLE001
-        logger.warning("ML 定时滚动重训失败：%s", exc)
+        from app.core.ml.real_dataset import sanitize_error_message
+
+        safe_err = sanitize_error_message(exc)
+        logger.warning("ML 定时滚动重训失败：%s", safe_err)
         try:
             store.record_ml_training_run(
                 model_version=MODEL_VERSION,
                 trigger=reason,
                 valid_record_count=0,
                 status="failed",
-                error=str(exc),
+                error=safe_err,
                 created_by=created_by or ("scheduler" if reason == "schedule" else "engineer"),
             )
         except Exception:
             pass
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": safe_err}
     finally:
         _ML_RETRAIN_LOCK.release()
 

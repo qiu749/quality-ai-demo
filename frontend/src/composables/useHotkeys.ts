@@ -1,6 +1,6 @@
 import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
 import type { Router } from 'vue-router'
-import { sidebarCollapsed } from '../stores/ui'
+import { closeMobileSidebar, mobileSidebarOpen, toggleSidebar } from '../stores/ui'
 import { enterDraft } from '../stores/session'
 import {
   closeCommandPalette,
@@ -48,7 +48,7 @@ export function useGlobalHotkeys(router: Router) {
     // 2. Cmd/Ctrl + B -> Toggle sidebar (when not in text editor)
     if (meta && !e.shiftKey && !e.altKey && key === 'b' && !editable) {
       e.preventDefault()
-      sidebarCollapsed.value = !sidebarCollapsed.value
+      toggleSidebar()
       return
     }
 
@@ -79,6 +79,11 @@ export function useGlobalHotkeys(router: Router) {
       if (shortcutHelpOpen.value) {
         e.preventDefault()
         shortcutHelpOpen.value = false
+        return
+      }
+      if (mobileSidebarOpen.value) {
+        e.preventDefault()
+        closeMobileSidebar()
         return
       }
       clearChord()

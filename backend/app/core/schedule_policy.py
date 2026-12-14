@@ -54,6 +54,7 @@ RUN_STATUS_LABEL = {
 }
 RISK_RESULT_LABEL = {
     "no_new": "未发现新增风险",
+    "no_new_risk": "未发现新增风险",
     "new_found": "发现新增风险",
     "worsened": "已有风险恶化",
     "insufficient": "数据不足，暂无法判断",

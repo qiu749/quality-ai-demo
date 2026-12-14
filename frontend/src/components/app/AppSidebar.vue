@@ -15,7 +15,17 @@ import {
   renameCurrent,
   sessionReady,
 } from '../../stores/session'
-import { activeModule, moduleFromPath, pathForModule, sidebarCollapsed, type ModuleId } from '../../stores/ui'
+import {
+  activeModule,
+  closeMobileSidebar,
+  isMobileViewport,
+  mobileSidebarOpen,
+  moduleFromPath,
+  pathForModule,
+  sidebarCollapsed,
+  toggleSidebar,
+  type ModuleId,
+} from '../../stores/ui'
 import { scheduleUndoable, showToast } from '../../stores/undo'
 
 const router = useRouter()
@@ -66,6 +76,7 @@ function badgeFor(id: ModuleId): { text: string; tone: 'danger' | 'warn' | 'live
 }
 
 function onNew() {
+  closeMobileSidebar()
   if (isDraft.value) {
     if (route.path !== '/') router.push({ path: '/' })
     return
@@ -75,6 +86,7 @@ function onNew() {
 }
 
 function goModule(id: ModuleId) {
+  closeMobileSidebar()
   activeModule.value = id
   const path = pathForModule(id)
   if (id === 'analysis') {
@@ -87,6 +99,7 @@ function goModule(id: ModuleId) {
 
 function onOpen(id: string) {
   menuId.value = ''
+  closeMobileSidebar()
   router.push({ path: '/', query: { c: id } })
 }
 
@@ -202,17 +215,22 @@ onBeforeUnmount(() => document.removeEventListener('click', closeMenu))
 </script>
 
 <template>
-  <aside class="app-sidebar" data-qa="session-sidebar">
+  <aside
+    class="app-sidebar"
+    data-qa="session-sidebar"
+    :inert="isMobileViewport && !mobileSidebarOpen"
+    :aria-hidden="isMobileViewport && !mobileSidebarOpen ? 'true' : undefined"
+  >
     <div class="app-sidebar-top">
       <div class="app-sidebar-tools">
         <button
           class="app-icon-btn"
           type="button"
           data-qa="toggle-sidebar"
-          :title="sidebarCollapsed ? '展开侧栏 (⌘B)' : '收起侧栏 (⌘B)'"
-          @click="sidebarCollapsed = !sidebarCollapsed"
+          :title="isMobileViewport ? '收起导航抽屉' : (sidebarCollapsed ? '展开侧栏 (⌘B)' : '收起侧栏 (⌘B)')"
+          @click="toggleSidebar"
         >
-          <el-icon><Expand v-if="sidebarCollapsed" /><Fold v-else /></el-icon>
+          <el-icon><Expand v-if="!isMobileViewport && sidebarCollapsed" /><Fold v-else /></el-icon>
         </button>
       </div>
       <button class="app-new-btn" type="button" data-qa="new-conversation" title="新建分析 (⌘⇧O)" @click="onNew">
@@ -257,7 +275,7 @@ onBeforeUnmount(() => document.removeEventListener('click', closeMenu))
         class="app-conv on"
         type="button"
         data-qa="draft-session"
-        @click="router.push({ path: '/' })"
+        @click="closeMobileSidebar(); router.push({ path: '/' })"
       >
         <span class="app-conv-title">{{ draftSession.title }}</span>
         <span class="app-conv-meta">尚未发送，不会写入记录</span>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppHeader from './components/app/AppHeader.vue'
 import AppSidebar from './components/app/AppSidebar.vue'
@@ -9,7 +9,16 @@ import UndoToaster from './components/ui/UndoToaster.vue'
 import { useGlobalHotkeys } from './composables/useHotkeys'
 import { authEnabled, authenticated, authLoaded } from './stores/auth'
 import { refreshWorkspacePulse, setPageBreadcrumb } from './stores/context'
-import { activeModule, moduleFromPath, sidebarCollapsed, type ModuleId } from './stores/ui'
+import {
+  activeModule,
+  closeMobileSidebar,
+  isMobileViewport,
+  mobileSidebarOpen,
+  moduleFromPath,
+  sidebarCollapsed,
+  syncMobileViewport,
+  type ModuleId,
+} from './stores/ui'
 
 const route = useRoute()
 const router = useRouter()
@@ -52,13 +61,39 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => route.fullPath,
+  () => {
+    closeMobileSidebar()
+  },
+)
+
+onMounted(() => {
+  syncMobileViewport()
+  window.addEventListener('resize', syncMobileViewport)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncMobileViewport)
+})
 </script>
 
 <template>
   <router-view v-if="isLogin" />
-  <div v-else class="app-shell" :class="{ 'is-collapsed': sidebarCollapsed }">
+  <div
+    v-else
+    class="app-shell"
+    :class="{ 'is-collapsed': sidebarCollapsed, 'is-mobile-nav-open': mobileSidebarOpen }"
+  >
     <AppHeader />
     <div class="app-body">
+      <div
+        v-if="isMobileViewport && mobileSidebarOpen"
+        class="app-sidebar-backdrop"
+        data-qa="sidebar-backdrop"
+        aria-hidden="true"
+        @click="closeMobileSidebar"
+      />
       <AppSidebar />
       <main class="app-main" :class="isChat ? 'is-chat' : 'is-workspace'" data-qa="app-main">
         <router-view v-slot="{ Component, route: currentRoute }">

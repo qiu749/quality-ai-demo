@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,10 +34,70 @@ from app.core.ml.real_dataset import (
     CHECK_ITEM_LABELS,
     build_feature_frame,
     fetch_real_mom_snapshot,
+    is_known_equip,
     load_cached_snapshot,
+    sanitize_error_message,
 )
+from app.timeutil import parse_utc
 
 MODEL_VERSION = "real-process-ml-v2"
+SNAPSHOT_FRESH_MAX_AGE_HOURS = 24.0
+RECORD_FRESH_MAX_AGE_HOURS = 48.0
+FUTURE_CLOCK_SKEW_HOURS = 0.25
+
+DATA_STATUS_LABELS = {
+    "fresh": "数据新鲜",
+    "stale": "历史快照已过期",
+    "incomplete": "快照数据不完整",
+    "no_valid_data": "无有效数据",
+    "unavailable": "实时数据源不可用",
+}
+
+
+def summarize_ml_forecast_status(fc: dict[str, Any]) -> dict[str, Any]:
+    """统一解析过程预测返回的数据状态，供巡检工作流与问答 Agent 共用，杜绝过期数据入账为新风险。"""
+    total_machines = int(fc.get("total_machines") or 0)
+    has_explicit_status = "data_status" in fc and bool(fc.get("data_status"))
+    data_status = str(fc.get("data_status")) if has_explicit_status else ("fresh" if total_machines > 0 else "no_valid_data")
+    is_stale = bool(fc.get("is_stale")) or data_status == "stale"
+    trained = bool(fc.get("trained", fc.get("model_available", True)))
+    model_available = bool(fc.get("model_available")) if "model_available" in fc else trained
+    if "can_ingest_as_new_risk" in fc:
+        can_ingest = bool(fc["can_ingest_as_new_risk"]) and (not is_stale) and (data_status == "fresh")
+    else:
+        can_ingest = (data_status == "fresh") and model_available and (total_machines > 0)
+
+    status_label = str(fc.get("data_status_label") or DATA_STATUS_LABELS.get(data_status, data_status))
+    status_msg = str(fc.get("data_status_message") or "").strip()
+    if data_status == "stale":
+        data_quality = "stale"
+        available = total_machines > 0
+        gap = status_msg or "过程预测历史快照已过期，仅作参考，不作为新增风险入账。"
+    elif data_status == "incomplete":
+        data_quality = "partial"
+        available = total_machines > 0
+        gap = status_msg or "过程预测快照数据不完整，结果仅供辅助参考，不作为新增风险入账。"
+    elif data_status in {"no_valid_data", "unavailable"}:
+        data_quality = "unavailable"
+        available = False
+        gap = status_msg or "暂无可用的过程预测与漂移数据。"
+    else:
+        data_quality = "ok" if model_available else "partial"
+        available = True
+        gap = "" if model_available else (status_msg or "部分检验项尚未训练预测模型，仅提供过程漂移监控。")
+
+    return {
+        "data_status": data_status,
+        "data_status_label": status_label,
+        "data_status_message": status_msg,
+        "is_stale": is_stale,
+        "trained": trained,
+        "model_available": model_available,
+        "can_ingest_as_new_risk": can_ingest,
+        "data_quality": data_quality,
+        "available": available,
+        "gaps": [gap] if gap else [],
+    }
 
 CAT_FEATURES = [
     "part_model_clean",
@@ -514,11 +575,34 @@ def train_real_process_models(
     created_by: str | None = None,
 ) -> dict[str, Any]:
     """拉取/读取真实 MOM 样本，为 WP100g / BS250G / BS5KG 各自独立训练、验证并保存模型包。"""
+    settings = get_settings()
     snapshot_meta: dict[str, Any] = {}
     if records is None:
+        is_real_mode = (getattr(provider, "source", None) == "real") if provider is not None else settings.is_real
+        if not is_real_mode and refresh_snapshot:
+            raise RuntimeError("当前为模拟模式（DATA_SOURCE=mock），禁止刷新真实 MOM 快照并覆盖模型")
         snap = None if refresh_snapshot else load_cached_snapshot()
         if snap is None:
+            if not is_real_mode:
+                raise RuntimeError("当前为模拟模式且本地暂无过程缓存快照，未连接真实 MOM 接口")
             snap = fetch_real_mom_snapshot(pages_per_process=pages_per_process, provider=provider, save_cache=True)
+        # 真实工序数据不完整时禁止训练覆盖现有模型
+        missing_procs = [str(p) for p in (snap.get("missing_processes") or []) if str(p).strip()]
+        fetch_errs = [sanitize_error_message(e, fallback="部分工序拉取异常") for e in (snap.get("fetch_errors") or [])]
+        if (
+            snap.get("complete") is False
+            or snap.get("partial") is True
+            or snap.get("incomplete") is True
+            or missing_procs
+            or fetch_errs
+        ):
+            reasons = []
+            if missing_procs:
+                reasons.append(f"缺失工序 {'、'.join(missing_procs)}")
+            if fetch_errs:
+                reasons.extend(fetch_errs[:2])
+            detail_txt = "；".join(reasons) or "拉取中断或仅包含部分工序"
+            raise RuntimeError(f"真实 MOM 工序快照不完整（{detail_txt}），已禁止训练覆盖现有模型")
         records = snap.get("records") or []
         snapshot_meta = {
             "fetched_at": snap.get("fetched_at"),
@@ -539,19 +623,29 @@ def train_real_process_models(
     if df.empty:
         raise RuntimeError("有效数值样本为空，无法训练模型")
 
+    training_run_id = uuid.uuid4().hex
+    trained_artifacts: dict[str, dict[str, Any]] = {}
     trained_reports: dict[str, Any] = {}
     skipped: dict[str, str] = {}
     for item in CHECK_ITEMS:
         sub = df[df["check_item_clean"] == item].copy()
         try:
             artifact, rep = _train_single_item(sub, item)
-            joblib.dump(artifact, _artifact_path(item))
+            artifact["training_run_id"] = training_run_id
+            trained_artifacts[item] = artifact
             trained_reports[item] = rep
         except ValueError as exc:
             skipped[item] = str(exc)
 
+    if not trained_reports:
+        raise RuntimeError(f"所有检验项均未达到训练门槛，未覆盖现有模型（{'; '.join(f'{k}: {v}' for k, v in skipped.items())}）")
+
+    for item, artifact in trained_artifacts.items():
+        joblib.dump(artifact, _artifact_path(item))
+
     summary = {
         "model_version": MODEL_VERSION,
+        "training_run_id": training_run_id,
         "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "snapshot": snapshot_meta,
         "valid_record_count": int(len(df)),
@@ -603,14 +697,23 @@ def load_ml_summary() -> dict[str, Any] | None:
         return None
 
 
-def _load_artifact(check_item: str) -> dict[str, Any] | None:
+def _load_artifact(check_item: str, summary: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """加载检验项模型产物；若提供当前训练摘要，则校验该项确在本次训练产物中，避免旧 artifact 冒充已训练项。"""
+    if isinstance(summary, dict) and isinstance(summary.get("models"), dict):
+        if check_item not in summary["models"]:
+            return None
     p = _artifact_path(check_item)
     if not p.is_file():
         return None
     try:
-        return joblib.load(p)
+        art = joblib.load(p)
     except Exception:
         return None
+    if isinstance(summary, dict) and summary.get("training_run_id"):
+        art_run_id = art.get("training_run_id") if isinstance(art, dict) else None
+        if art_run_id != summary["training_run_id"]:
+            return None
+    return art
 
 
 # ---------- 无监督机台漂移与异常预警 + 融合预测推理 ----------
@@ -680,6 +783,145 @@ def _ewma_cusum_drift(z_vals: np.ndarray, ts_days: np.ndarray, fmin_vals: np.nda
     }
 
 
+def _assess_snapshot_quality(
+    snap: dict[str, Any] | None,
+    df: pd.DataFrame,
+    *,
+    now_utc: datetime,
+    max_age_hours: float,
+    record_max_age_hours: float,
+    raw_record_count: int,
+    from_cache: bool,
+) -> dict[str, Any]:
+    fetched_raw = (snap.get("fetched_at") if isinstance(snap, dict) else None) or None
+    fetched_dt = parse_utc(fetched_raw)
+    latest_rec_dt: datetime | None = None
+    if not df.empty:
+        max_ts = df["ts"].max()
+        if pd.notna(max_ts):
+            latest_rec_dt = max_ts.to_pydatetime()
+            if latest_rec_dt.tzinfo is None:
+                latest_rec_dt = latest_rec_dt.replace(tzinfo=timezone.utc)
+            else:
+                latest_rec_dt = latest_rec_dt.astimezone(timezone.utc)
+
+    raw_snapshot_age = (now_utc - fetched_dt).total_seconds() / 3600.0 if fetched_dt is not None else None
+    raw_record_age = (now_utc - latest_rec_dt).total_seconds() / 3600.0 if latest_rec_dt is not None else None
+    snapshot_age_hours = (
+        round(0.0 if (-FUTURE_CLOCK_SKEW_HOURS <= raw_snapshot_age < 0.0) else raw_snapshot_age, 2)
+        if raw_snapshot_age is not None
+        else None
+    )
+    record_age_hours = (
+        round(0.0 if (-FUTURE_CLOCK_SKEW_HOURS <= raw_record_age < 0.0) else raw_record_age, 2)
+        if raw_record_age is not None
+        else None
+    )
+
+    stale_reasons: list[str] = []
+    if snapshot_age_hours is not None and snapshot_age_hours > float(max_age_hours):
+        stale_reasons.append(f"快照缓存已超过 {float(max_age_hours):.0f} 小时（距今 {snapshot_age_hours:.1f} 小时）")
+    if record_age_hours is not None and record_age_hours > float(record_max_age_hours):
+        stale_reasons.append(f"最新抽检记录已超过 {float(record_max_age_hours):.0f} 小时（距今 {record_age_hours:.1f} 小时）")
+
+    incomplete_reasons: list[str] = []
+    missing_processes: list[str] = []
+    if raw_snapshot_age is not None and raw_snapshot_age < -FUTURE_CLOCK_SKEW_HOURS:
+        incomplete_reasons.append(f"快照拉取时间超前当前系统时间 {abs(raw_snapshot_age):.1f} 小时（时钟异常）")
+    if raw_record_age is not None and raw_record_age < -FUTURE_CLOCK_SKEW_HOURS:
+        incomplete_reasons.append(f"抽检记录时间超前当前系统时间 {abs(raw_record_age):.1f} 小时（时钟异常）")
+    if isinstance(snap, dict):
+        missing_processes = [str(p) for p in (snap.get("missing_processes") or []) if str(p).strip()]
+        if missing_processes:
+            incomplete_reasons.append(f"缺失工序：{'、'.join(missing_processes)}")
+        if snap.get("partial") is True or snap.get("incomplete") is True or snap.get("complete") is False:
+            if not missing_processes:
+                incomplete_reasons.append("拉取快照仅包含部分工序或中途中断")
+        for err in (snap.get("fetch_errors") or [])[:2]:
+            err_txt = sanitize_error_message(err, fallback="部分工序拉取异常")
+            if err_txt and err_txt not in incomplete_reasons:
+                incomplete_reasons.append(err_txt)
+        if from_cache and fetched_dt is None:
+            incomplete_reasons.append("本地缓存快照缺少有效的拉取时间 fetched_at")
+
+    unknown_equip_count = int((~df["equip_known"]).sum()) if (not df.empty and "equip_known" in df.columns) else 0
+    if raw_record_count > 0 and not df.empty and (len(df) / float(raw_record_count)) < 0.5:
+        incomplete_reasons.append(f"有效数值抽检记录占比不足 50%（{len(df)}/{raw_record_count}）")
+    if not df.empty and unknown_equip_count > 0 and (unknown_equip_count / float(len(df))) > 0.5:
+        incomplete_reasons.append(f"超过半数抽检记录无法辨识机台/工位（{unknown_equip_count}/{len(df)}）")
+
+    return {
+        "snapshot_fetched_at": fetched_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if fetched_dt is not None else fetched_raw,
+        "latest_record_time": latest_rec_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if latest_rec_dt is not None else None,
+        "snapshot_age_hours": snapshot_age_hours,
+        "record_age_hours": record_age_hours,
+        "is_stale": bool(stale_reasons),
+        "stale_reasons": stale_reasons,
+        "is_incomplete": bool(incomplete_reasons),
+        "incomplete_reasons": incomplete_reasons,
+        "missing_processes": missing_processes,
+        "unknown_equip_record_count": unknown_equip_count,
+    }
+
+
+def _empty_forecast_payload(
+    *,
+    summary: dict[str, Any] | None,
+    equip_id: str | None,
+    data_status: str,
+    data_status_message: str,
+    is_real_mode: bool,
+    snapshot_fetched_at: str | None = None,
+    latest_record_time: str | None = None,
+    snapshot_age_hours: float | None = None,
+    record_age_hours: float | None = None,
+    raw_record_count: int = 0,
+    valid_record_count: int = 0,
+    unknown_equip_record_count: int = 0,
+    stale_excluded_machines: int = 0,
+    missing_processes: list[str] | None = None,
+    refresh_attempted: bool = False,
+    refresh_succeeded: bool = False,
+    refresh_error: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "trained": summary is not None,
+        "model_available": False,
+        "model_used_count": 0,
+        "model_missing_count": 0,
+        "model_version": MODEL_VERSION,
+        "equip_filter": equip_id or None,
+        "data_source": "real" if is_real_mode else "mock",
+        "data_status": data_status,
+        "data_status_label": DATA_STATUS_LABELS.get(data_status, data_status),
+        "data_status_message": data_status_message,
+        "is_fresh": False,
+        "is_stale": data_status == "stale",
+        "can_judge_calm": False,
+        "can_ingest_as_new_risk": False,
+        "snapshot_fetched_at": snapshot_fetched_at,
+        "latest_record_time": latest_record_time,
+        "snapshot_age_hours": snapshot_age_hours,
+        "record_age_hours": record_age_hours,
+        "raw_record_count": raw_record_count,
+        "valid_record_count": valid_record_count,
+        "unknown_equip_record_count": unknown_equip_record_count,
+        "stale_excluded_machines": stale_excluded_machines,
+        "stale_excluded_machine_ids": [],
+        "missing_processes": missing_processes or [],
+        "refresh_attempted": refresh_attempted,
+        "refresh_succeeded": refresh_succeeded,
+        "refresh_error": refresh_error,
+        "records": [],
+        "total_machines": 0,
+        "high_risk_count": 0,
+        "active_high_risk_count": 0,
+        "medium_risk_count": 0,
+        "dismissed_recent_count": 0,
+        "summary": summary,
+    }
+
+
 def run_live_ml_forecast(
     *,
     records: list[dict[str, Any]] | None = None,
@@ -687,31 +929,123 @@ def run_live_ml_forecast(
     equip_id: str | None = None,
     top_k: int = 20,
     provider=None,
+    max_age_hours: float = SNAPSHOT_FRESH_MAX_AGE_HOURS,
+    record_max_age_hours: float = RECORD_FRESH_MAX_AGE_HOURS,
+    allow_refresh: bool = True,
 ) -> dict[str, Any]:
-    """对近期真实 MOM 样本运行「残差/分位数下批预测 + EWMA/CUSUM/IsolationForest 机台漂移预警」。
-    支持按 equip_id 定点查询单台机台，并自动关联现场工程师近期核查反馈。
+    """对近期 MOM 样本运行「残差/分位数下批预测 + EWMA/CUSUM/IsolationForest 机台漂移预警」。
+    明确区分快照新鲜、过期、不完整、无有效数据与不可用状态：
+    - 真实模式下过期或无缓存时尝试只读刷新；刷新失败可返回明确标识过期的历史快照；
+    - 模拟模式下绝不连接真实 MOM 接口；
+    - 无法辨识机台名的记录（UNKNOWN）不混成同一台做漂移。
     """
     summary = load_ml_summary()
+    settings = get_settings()
+    now_utc = datetime.now(timezone.utc)
+    is_real_mode = (getattr(provider, "source", None) == "real") if provider is not None else settings.is_real
+
+    snap: dict[str, Any] | None = None
+    from_cache = False
+    refresh_attempted = False
+    refresh_succeeded = False
+    refresh_error: str | None = None
+
     if records is None:
         snap = load_cached_snapshot()
-        if snap and snap.get("records"):
-            records = snap["records"]
+        from_cache = snap is not None
+        if not snap or not (snap.get("records") or []):
+            if is_real_mode and allow_refresh:
+                refresh_attempted = True
+                try:
+                    snap = fetch_real_mom_snapshot(pages_per_process=12, provider=provider, save_cache=True)
+                    refresh_succeeded = True
+                    from_cache = False
+                    records = snap.get("records") or []
+                except Exception as exc:  # noqa: BLE001
+                    refresh_error = sanitize_error_message(exc)
+                    return _empty_forecast_payload(
+                        summary=summary,
+                        equip_id=equip_id,
+                        data_status="unavailable",
+                        data_status_message=f"真实 MOM 只读拉取失败且无本地历史快照：{refresh_error}",
+                        is_real_mode=True,
+                        refresh_attempted=True,
+                        refresh_succeeded=False,
+                        refresh_error=refresh_error,
+                    )
+            else:
+                msg = (
+                    "当前为模拟模式且本地暂无过程预测快照，未连接真实 MOM 接口。"
+                    if not is_real_mode
+                    else "本地暂无可用过程预测快照，且当前未开启只读刷新。"
+                )
+                return _empty_forecast_payload(
+                    summary=summary,
+                    equip_id=equip_id,
+                    data_status="no_valid_data",
+                    data_status_message=msg,
+                    is_real_mode=is_real_mode,
+                )
         else:
-            snap = fetch_real_mom_snapshot(pages_per_process=12, provider=provider, save_cache=True)
             records = snap.get("records") or []
 
-    df = build_feature_frame(records)
+    raw_record_count = len(records or [])
+    df = build_feature_frame(records or [])
+    qual = _assess_snapshot_quality(
+        snap,
+        df,
+        now_utc=now_utc,
+        max_age_hours=max_age_hours,
+        record_max_age_hours=record_max_age_hours,
+        raw_record_count=raw_record_count,
+        from_cache=from_cache,
+    )
+
+    # 真实模式下若本地缓存快照过期或不完整，先尝试只读刷新；失败则保留并明确标示历史过期快照
+    if from_cache and is_real_mode and allow_refresh and (qual["is_stale"] or qual["is_incomplete"] or df.empty):
+        refresh_attempted = True
+        try:
+            fresh_snap = fetch_real_mom_snapshot(pages_per_process=12, provider=provider, save_cache=True)
+            fresh_records = fresh_snap.get("records") or []
+            if fresh_records:
+                snap = fresh_snap
+                records = fresh_records
+                raw_record_count = len(records)
+                df = build_feature_frame(records)
+                from_cache = False
+                refresh_succeeded = True
+                qual = _assess_snapshot_quality(
+                    snap,
+                    df,
+                    now_utc=now_utc,
+                    max_age_hours=max_age_hours,
+                    record_max_age_hours=record_max_age_hours,
+                    raw_record_count=raw_record_count,
+                    from_cache=False,
+                )
+            else:
+                refresh_error = "只读刷新返回空记录，继续展示历史快照"
+        except Exception as exc:  # noqa: BLE001
+            refresh_error = sanitize_error_message(exc)
+
     if df.empty:
-        return {
-            "trained": summary is not None,
-            "records": [],
-            "total_machines": 0,
-            "high_risk_count": 0,
-            "active_high_risk_count": 0,
-            "medium_risk_count": 0,
-            "dismissed_recent_count": 0,
-            "summary": summary,
-        }
+        return _empty_forecast_payload(
+            summary=summary,
+            equip_id=equip_id,
+            data_status="no_valid_data",
+            data_status_message="当前快照中无有效数值抽检记录（缺少有效时间、力值或规格下限）。",
+            is_real_mode=is_real_mode,
+            snapshot_fetched_at=qual["snapshot_fetched_at"],
+            latest_record_time=qual["latest_record_time"],
+            snapshot_age_hours=qual["snapshot_age_hours"],
+            record_age_hours=qual["record_age_hours"],
+            raw_record_count=raw_record_count,
+            valid_record_count=0,
+            unknown_equip_record_count=0,
+            refresh_attempted=refresh_attempted,
+            refresh_succeeded=refresh_succeeded,
+            refresh_error=refresh_error,
+        )
 
     # 读取现场工程师近期核查反馈（48h 内标为误报/已处置的不再重复触发雷达告警）
     feedback_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -722,17 +1056,19 @@ def run_live_ml_forecast(
     except Exception:
         feedback_map = {}
 
-    now_utc = datetime.now(timezone.utc)
     equip_query = (equip_id or "").strip().lower()
-
     target_items = [check_item] if (check_item in CHECK_ITEMS) else list(CHECK_ITEMS)
     machine_alerts: list[dict[str, Any]] = []
+    model_used_count = 0
+    model_missing_count = 0
+    stale_excluded_machines = 0
+    stale_excluded_machine_ids: list[str] = []
 
     for item in target_items:
         sub = df[df["check_item_clean"] == item].sort_values("ts").copy()
         if sub.empty:
             continue
-        artifact = _load_artifact(item)
+        artifact = _load_artifact(item, summary=summary)
 
         # 组内标准化残差 Z-score（消除产品型号/线径的固有差异）
         g_mean = sub.groupby("spec_group")["force_val"].transform("mean")
@@ -752,25 +1088,41 @@ def run_live_ml_forecast(
             iso_scores = np.clip((raw_s - float(np.percentile(raw_s, 10))) / max(float(np.ptp(raw_s)), 1e-3), 0.0, 1.0)
         sub["iso_anomaly"] = iso_scores
 
-        # 逐机台做预测 + 漂移检测
-        for equip_id, grp in sub.groupby("equip_id", sort=False):
+        # 逐有效机台做预测 + 漂移检测（无法辨识机台的 UNKNOWN 记录不混成同一台做漂移）
+        for eq_id, grp in sub.groupby("equip_id", sort=False):
+            if not is_known_equip(eq_id):
+                continue
             if len(grp) < 3:
                 continue
             grp = grp.sort_values("ts")
             latest = grp.iloc[-1:]
             latest_row = latest.iloc[0]
+
+            # 不能用全局最新一条掩盖单台旧机台：在非整包过期回退模式下，单机最新记录超期则排除出当前实时告警
+            eq_latest_dt = latest_row["ts"].to_pydatetime()
+            if eq_latest_dt.tzinfo is None:
+                eq_latest_dt = eq_latest_dt.replace(tzinfo=timezone.utc)
+            else:
+                eq_latest_dt = eq_latest_dt.astimezone(timezone.utc)
+            eq_age_hours = (now_utc - eq_latest_dt).total_seconds() / 3600.0
+            if (not qual["is_stale"]) and eq_age_hours > float(record_max_age_hours):
+                stale_excluded_machines += 1
+                if len(stale_excluded_machine_ids) < 10:
+                    stale_excluded_machine_ids.append(f"{eq_id}({item})")
+                continue
+
             spec_low = float(latest_row["spec_low"])
             latest_force = float(latest_row["force_val"])
             latest_fmin = float(latest_row["f_min"])
 
-            # 监督模型预测（使用最近一行因果特征预测下一卡预期 P50 与保守 P15 下界）
-            pred_force = latest_force
-            pred_fmin = latest_fmin
-            pred_fmin_p15 = latest_fmin
+            # 监督模型预测（缺模型时返回 None，绝不把原始实测值伪装成有效预测）
+            pred_force: float | None = None
+            pred_fmin: float | None = None
+            pred_fmin_p15: float | None = None
+            pred_p15_margin_pct: float | None = None
             model_used = False
             if artifact is not None:
                 fcols = artifact["feat_cols"]
-                # 构造“下一卡”的因果特征快照：把最新实际表现推入 prev / roll5
                 next_df = latest.copy()
                 next_df["eq_prev_force"] = latest_force
                 next_df["eq_prev_f_min"] = latest_fmin
@@ -787,7 +1139,6 @@ def run_live_ml_forecast(
                 next_df["eq_delta_force"] = latest_force - float(tail10["force_val"].mean())
                 next_df["eq_ewma_f_min"] = float(grp["f_min"].ewm(alpha=0.3, min_periods=1).mean().iloc[-1])
                 next_df["eq_ewma_margin"] = float(grp["margin_ratio"].ewm(alpha=0.3, min_periods=1).mean().iloc[-1])
-                # 同步推进同工单滞后特征
                 wo_id = str(latest_row.get("wo_no_clean") or "NONE")
                 if wo_id != "NONE":
                     wo_grp = sub[sub["wo_no_clean"] == wo_id].tail(5)
@@ -818,9 +1169,11 @@ def run_live_ml_forecast(
                 pred_force = round(raw_f, 2)
                 pred_fmin = round(raw_m, 2)
                 pred_fmin_p15 = round(min(pred_fmin, raw_q), 2)
+                pred_p15_margin_pct = round(((pred_fmin_p15 - spec_low) / max(spec_low, 1.0)) * 100.0, 1)
                 model_used = True
-
-            pred_p15_margin_pct = round(((pred_fmin_p15 - spec_low) / max(spec_low, 1.0)) * 100.0, 1)
+                model_used_count += 1
+            else:
+                model_missing_count += 1
 
             # 无监督漂移与孤立森林异常分
             ts_days = (grp["ts"] - grp["ts"].iloc[0]).dt.total_seconds().to_numpy() / 86400.0
@@ -832,22 +1185,27 @@ def run_live_ml_forecast(
             )
             recent_iso = float(grp["iso_anomaly"].tail(3).mean())
             signals = list(drift["drift_signals"])
-            if pred_fmin_p15 <= spec_low:
-                signals.insert(0, f"下卡保守下界({pred_fmin_p15}g)已触及规格下限({spec_low}g)")
-            elif pred_p15_margin_pct < 15.0:
-                signals.insert(0, f"下卡安全裕量仅余 {pred_p15_margin_pct}%（逼近 LSL）")
+            if model_used and pred_fmin_p15 is not None and pred_p15_margin_pct is not None:
+                if pred_fmin_p15 <= spec_low:
+                    signals.insert(0, f"下卡保守下界({pred_fmin_p15}g)已触及规格下限({spec_low}g)")
+                elif pred_p15_margin_pct < 15.0:
+                    signals.insert(0, f"下卡安全裕量仅余 {pred_p15_margin_pct}%（逼近 LSL）")
+                margin_risk = max(0.0, min(45.0, (25.0 - pred_p15_margin_pct) * 1.6))
+            else:
+                signals.insert(0, "该检验项尚未训练预测模型，仅提供过程漂移监控（无下卡力值预测）")
+                obs_margin_pct = ((latest_fmin - spec_low) / max(spec_low, 1.0)) * 100.0
+                margin_risk = max(0.0, min(45.0, (25.0 - obs_margin_pct) * 1.6))
             if recent_iso >= 0.65:
                 signals.append("综合过程特征偏离历史常规分布")
 
-            # 综合风险分 (0-100)：融合 P15 裕量紧迫度 + CUSUM 漂移 + 方差放大 + IsolationForest
-            margin_risk = max(0.0, min(45.0, (25.0 - pred_p15_margin_pct) * 1.6))
+            # 综合风险分 (0-100)：融合裕量紧迫度 + CUSUM 漂移 + 方差放大 + IsolationForest
             cusum_risk = min(25.0, drift["cusum_lower"] * 6.0)
             vol_risk = min(15.0, max(0.0, (drift["vol_ratio"] - 1.1) * 18.0))
             iso_risk = min(15.0, recent_iso * 15.0)
             risk_score = round(min(100.0, margin_risk + cusum_risk + vol_risk + iso_risk), 1)
             risk_level = "high" if risk_score >= 55 else ("medium" if risk_score >= 30 else "low")
 
-            fb = feedback_map.get((str(equip_id), item))
+            fb = feedback_map.get((str(eq_id), item))
             is_recent_dismissed = False
             fb_public: dict[str, Any] | None = None
             if fb:
@@ -869,9 +1227,14 @@ def run_live_ml_forecast(
                     "is_recent_dismissed": is_recent_dismissed,
                 }
 
+            risk_level_label = (
+                {"high": "高风险预警", "medium": "关注漂移", "low": "过程平稳"}[risk_level]
+                if model_used
+                else {"high": "高风险漂移（未建模）", "medium": "关注漂移（未建模）", "low": "仅漂移监控（未建模）"}[risk_level]
+            )
             machine_alerts.append(
                 {
-                    "equip_id": str(equip_id),
+                    "equip_id": str(eq_id),
                     "check_item": item,
                     "check_item_label": CHECK_ITEM_LABELS.get(item, item),
                     "part_model": str(latest_row["part_model_clean"]),
@@ -881,9 +1244,9 @@ def run_live_ml_forecast(
                     "spec_low": round(spec_low, 2),
                     "latest_force": round(latest_force, 2),
                     "latest_f_min": round(latest_fmin, 2),
-                    "pred_next_force": round(pred_force, 2),
-                    "pred_next_fmin_p50": round(pred_fmin, 2),
-                    "pred_next_fmin_p15": round(pred_fmin_p15, 2),
+                    "pred_next_force": pred_force,
+                    "pred_next_fmin_p50": pred_fmin,
+                    "pred_next_fmin_p15": pred_fmin_p15,
                     "pred_p15_margin_pct": pred_p15_margin_pct,
                     "ewma_z": drift["ewma_z"],
                     "cusum_lower": drift["cusum_lower"],
@@ -893,7 +1256,7 @@ def run_live_ml_forecast(
                     "iso_anomaly": round(recent_iso, 3),
                     "risk_score": risk_score,
                     "risk_level": risk_level,
-                    "risk_level_label": {"high": "高风险预警", "medium": "关注漂移", "low": "过程平稳"}[risk_level],
+                    "risk_level_label": risk_level_label,
                     "signals": signals or ["近期过程受控，裕量充足"],
                     "model_used": model_used,
                     "latest_feedback": fb_public,
@@ -901,19 +1264,108 @@ def run_live_ml_forecast(
                 }
             )
 
+    total_machines_unfiltered = len(machine_alerts)
     if equip_query:
         exact = [r for r in machine_alerts if r["equip_id"].lower() == equip_query]
         machine_alerts = exact if exact else [r for r in machine_alerts if equip_query in r["equip_id"].lower()]
 
-    machine_alerts.sort(key=lambda x: (1 if x["is_recent_dismissed"] else 0, -x["risk_score"], x["pred_p15_margin_pct"]))
+    if total_machines_unfiltered == 0 and stale_excluded_machines > 0:
+        data_status = "stale"
+        data_status_message = (
+            f"全部 {stale_excluded_machines} 台次机台最新抽检记录均已超过 {float(record_max_age_hours):.0f} 小时，"
+            "已从当前实时告警排除，不可标为平稳。"
+        )
+    elif total_machines_unfiltered == 0:
+        data_status = "no_valid_data"
+        data_status_message = (
+            f"有效可辨识机台为 0 台（共 {len(df)} 条有效数值记录，其中 {qual['unknown_equip_record_count']} 条缺少机台/工位名或单机样本不足 3 卡），不可标为平稳。"
+        )
+    elif qual["is_stale"]:
+        data_status = "stale"
+        reason_txt = "；".join(qual["stale_reasons"])
+        if refresh_attempted and not refresh_succeeded:
+            data_status_message = f"真实 MOM 只读刷新失败（{refresh_error}），当前展示已过期历史快照（{reason_txt}），仅作参考，不可作为平稳跳过或新增风险入账。"
+        elif not is_real_mode:
+            data_status_message = f"当前为模拟模式（未连接真实 MOM 接口），本地历史快照已过期（{reason_txt}），仅作历史参考。"
+        else:
+            data_status_message = f"当前快照已过期（{reason_txt}），仅作历史参考，不可作为平稳跳过或新增风险入账。"
+    elif qual["is_incomplete"]:
+        data_status = "incomplete"
+        reason_txt = "；".join(qual["incomplete_reasons"])
+        data_status_message = f"当前快照数据不完整（{reason_txt}），结果仅供辅助参考，不可作为平稳跳过依据。"
+    else:
+        data_status = "fresh"
+        extra_notes: list[str] = []
+        if stale_excluded_machines > 0:
+            extra_notes.append(f"已排除 {stale_excluded_machines} 台次超期旧机台（未混入当前告警）")
+        if qual["unknown_equip_record_count"] > 0:
+            extra_notes.append(f"已跳过 {qual['unknown_equip_record_count']} 条无法辨识机台的记录")
+        if model_missing_count > 0:
+            extra_notes.append(f"其中 {model_missing_count} 台次尚未训练预测模型（不可判平稳）")
+        data_status_message = (
+            f"快照数据新鲜（{'；'.join(extra_notes)}）。"
+            if extra_notes
+            else "快照数据新鲜完整，可用于实时过程风险监测。"
+        )
+
+    trained = summary is not None
+    # 严格要求所有纳入评估的机台均有对应模型，部分缺模型或指定机台过滤后无结果时一律不可判平稳
+    filtered_model_missing = sum(1 for r in machine_alerts if not r.get("model_used"))
+    model_available = trained and (len(machine_alerts) > 0) and (filtered_model_missing == 0)
+    can_judge_calm = (
+        (data_status == "fresh")
+        and trained
+        and (total_machines_unfiltered > 0)
+        and (len(machine_alerts) > 0)
+        and (model_missing_count == 0)
+        and (filtered_model_missing == 0)
+    )
+    can_ingest_as_new_risk = (
+        (data_status == "fresh")
+        and trained
+        and (len(machine_alerts) > 0)
+        and (filtered_model_missing == 0)
+    )
+
+    machine_alerts.sort(
+        key=lambda x: (
+            1 if x["is_recent_dismissed"] else 0,
+            -x["risk_score"],
+            float("inf") if x["pred_p15_margin_pct"] is None else x["pred_p15_margin_pct"],
+        )
+    )
     high_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "high")
     active_high_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "high" and not r["is_recent_dismissed"])
     med_cnt = sum(1 for r in machine_alerts if r["risk_level"] == "medium")
     dismissed_cnt = sum(1 for r in machine_alerts if r["is_recent_dismissed"])
     return {
-        "trained": summary is not None,
+        "trained": trained,
+        "model_available": model_available,
+        "model_used_count": model_used_count,
+        "model_missing_count": model_missing_count,
         "model_version": MODEL_VERSION,
         "equip_filter": equip_id or None,
+        "data_source": "real" if is_real_mode else "mock",
+        "data_status": data_status,
+        "data_status_label": DATA_STATUS_LABELS.get(data_status, data_status),
+        "data_status_message": data_status_message,
+        "is_fresh": data_status == "fresh",
+        "is_stale": data_status == "stale",
+        "can_judge_calm": can_judge_calm,
+        "can_ingest_as_new_risk": can_ingest_as_new_risk,
+        "snapshot_fetched_at": qual["snapshot_fetched_at"],
+        "latest_record_time": qual["latest_record_time"],
+        "snapshot_age_hours": qual["snapshot_age_hours"],
+        "record_age_hours": qual["record_age_hours"],
+        "raw_record_count": raw_record_count,
+        "valid_record_count": int(len(df)),
+        "unknown_equip_record_count": qual["unknown_equip_record_count"],
+        "stale_excluded_machines": stale_excluded_machines,
+        "stale_excluded_machine_ids": stale_excluded_machine_ids,
+        "missing_processes": qual["missing_processes"],
+        "refresh_attempted": refresh_attempted,
+        "refresh_succeeded": refresh_succeeded,
+        "refresh_error": refresh_error,
         "total_machines": len(machine_alerts),
         "high_risk_count": high_cnt,
         "active_high_risk_count": active_high_cnt,

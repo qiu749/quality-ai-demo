@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sys
 import time
 
@@ -12,18 +11,19 @@ from app.main import app
 
 
 @pytest.fixture
-def chat_env(tmp_path):
+def chat_env(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    os.environ["DATA_SOURCE"] = "mock"
-    os.environ["MOCK_MOM_DB"] = str(data_dir / "mock_mom.sqlite")
-    os.environ["PREDICTION_DB"] = str(data_dir / "predictions.sqlite")
-    os.environ["MODELS_DIR"] = str(data_dir / "models")
-    os.environ["DATA_DIR"] = str(data_dir)
-    os.environ["ARTIFACTS_DIR"] = str(data_dir / "artifacts")
-    os.environ["LLM_API_KEY"] = ""
-    os.environ["LLM_BASE_URL"] = ""
-    os.environ["LLM_MODEL"] = ""
+    monkeypatch.setenv("DATA_SOURCE", "mock")
+    monkeypatch.setenv("AUTH_MODE", "off")
+    monkeypatch.setenv("MOCK_MOM_DB", str(data_dir / "mock_mom.sqlite"))
+    monkeypatch.setenv("PREDICTION_DB", str(data_dir / "predictions.sqlite"))
+    monkeypatch.setenv("MODELS_DIR", str(data_dir / "models"))
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(data_dir / "artifacts"))
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("LLM_BASE_URL", "")
+    monkeypatch.setenv("LLM_MODEL", "")
 
     from app.config import get_settings
     from app.core.agent.analyze import reset_analyze_graph

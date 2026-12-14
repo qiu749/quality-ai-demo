@@ -699,13 +699,93 @@
 .app-main.is-chat .home { height: 100%; min-height: 0; overflow: hidden; }
 .app-main.is-chat .home-landing { overflow: auto; min-height: 0; height: 100%; }
 
+.header-menu-btn {
+  display: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  place-items: center;
+  flex-shrink: 0;
+  padding: 0;
+}
+.header-menu-btn svg {
+  width: 17px;
+  height: 17px;
+}
+.header-menu-btn:hover {
+  background: var(--soft);
+}
+.app-sidebar-backdrop {
+  position: fixed;
+  top: var(--header-h);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(15, 23, 42, 0.36);
+  z-index: 29;
+}
+
 @media (max-width: 980px) {
   .header-cmd-trigger .cmd-placeholder { display: none; }
   .header-cmd-trigger { flex: 0 0 auto; min-width: 0; padding: 0 8px; }
   .kb-hint { display: none; }
 }
 @media (max-width: 860px) {
-  .header-crumb { display: none; }
+  .app-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .app-header-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 6px;
+  }
+  .header-menu-btn {
+    display: inline-grid;
+  }
+  .app-header .brand {
+    gap: 6px;
+    font-size: 13.5px;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .app-header .brand-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .header-crumb,
+  .header-kbd-btn,
+  .app-header .conn.user-pill {
+    display: none;
+  }
+  .header-cmd-trigger {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+    flex: none;
+  }
+  .header-cmd-trigger kbd {
+    display: none;
+  }
+  .app-header-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .app-header .ghost-link {
+    padding: 4px 5px;
+    font-size: 12px;
+  }
+  .conn-popover {
+    width: min(300px, calc(100vw - 20px));
+  }
+  .app-main.is-workspace {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
   .app-sidebar {
     position: fixed;
     z-index: 30;
@@ -713,10 +793,62 @@
     bottom: 0;
     left: 0;
     width: var(--sidebar-w);
+    max-width: calc(100vw - 44px);
     box-shadow: var(--shadow);
-  }
-  .app-shell.is-collapsed .app-sidebar {
     transform: translateX(-100%);
+    visibility: hidden;
     pointer-events: none;
+    transition: transform 0.22s var(--ease-out), visibility 0.22s var(--ease-out);
+  }
+  .app-shell.is-mobile-nav-open .app-sidebar {
+    transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+  }
+  /* 保持桌面收起偏好独立，移动端抽屉打开时始终完整展示导航与会话列表 */
+  .app-shell.is-collapsed .app-sidebar {
+    width: var(--sidebar-w);
+  }
+  .app-shell.is-collapsed .app-sidebar-top {
+    align-items: stretch;
+    padding: 8px;
+  }
+  .app-shell.is-collapsed .app-new-btn,
+  .app-shell.is-collapsed .app-nav-btn {
+    width: 100%;
+    padding: 0 10px;
+    justify-content: flex-start;
+    margin: 0;
+  }
+  .app-shell.is-collapsed .app-new-btn .label,
+  .app-shell.is-collapsed .app-nav-btn .label,
+  .app-shell.is-collapsed .nav-badge {
+    display: inline-block;
+  }
+  .app-shell.is-collapsed .app-sidebar-history {
+    display: block;
+  }
+  .app-shell.is-collapsed .app-sidebar-tools {
+    justify-content: flex-start;
+  }
+}
+@media (max-width: 560px) {
+  .app-header .conn-text {
+    display: none;
+  }
+  .app-header .conn.conn-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    justify-content: center;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #fff;
+  }
+  .live-job-chip span {
+    display: none;
+  }
+  .live-job-chip {
+    padding: 6px;
   }
 }

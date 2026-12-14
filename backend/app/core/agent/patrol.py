@@ -281,13 +281,22 @@ def run_patrol_workflow(
         )
         t0 = time.monotonic()
         try:
-            from app.core.ml.process_ml import run_live_ml_forecast
+            from app.core.ml.process_ml import run_live_ml_forecast, summarize_ml_forecast_status
 
             fc = run_live_ml_forecast(top_k=8)
+            st = summarize_ml_forecast_status(fc)
             recs = fc.get("records") or []
             outcome: dict[str, Any] = {
-                "ok": True,
-                "model_available": bool(fc.get("model_available")),
+                "ok": st["available"],
+                "model_available": st["model_available"],
+                "data_status": st["data_status"],
+                "data_status_label": st["data_status_label"],
+                "data_status_message": st["data_status_message"],
+                "is_stale": st["is_stale"],
+                "can_ingest_as_new_risk": st["can_ingest_as_new_risk"],
+                "snapshot_fetched_at": fc.get("snapshot_fetched_at"),
+                "latest_record_time": fc.get("latest_record_time"),
+                "stale_excluded_machines": int(fc.get("stale_excluded_machines") or 0),
                 "total_machines": fc.get("total_machines", 0),
                 "high_risk_count": fc.get("high_risk_count", 0),
                 "active_high_risk_count": fc.get("active_high_risk_count", fc.get("high_risk_count", 0)),
@@ -303,6 +312,7 @@ def run_patrol_workflow(
                         "spec_low": r.get("spec_low"),
                         "pred_next_fmin_p50": r.get("pred_next_fmin_p50"),
                         "pred_next_fmin_p15": r.get("pred_next_fmin_p15"),
+                        "model_used": r.get("model_used"),
                         "risk_score": r.get("risk_score"),
                         "risk_level": r.get("risk_level"),
                         "risk_level_label": r.get("risk_level_label"),
@@ -314,13 +324,32 @@ def run_patrol_workflow(
                 ],
             }
             results_map["predict_quality_ml"] = outcome
-            msg = f"监控 {outcome['total_machines']} 台次，活跃高风险 {outcome['active_high_risk_count']} 台、关注漂移 {outcome['medium_risk_count']} 台"
-            avail = True
+            if st["data_status"] == "fresh":
+                msg = f"监控 {outcome['total_machines']} 台次，活跃高风险 {outcome['active_high_risk_count']} 台、关注漂移 {outcome['medium_risk_count']} 台"
+            elif st["data_status"] == "stale":
+                msg = f"历史快照已过期（{outcome['snapshot_fetched_at'] or outcome['latest_record_time'] or '时间未知'}），仅作参考，不作为新增风险入账"
+            else:
+                msg = st["data_status_message"] or f"过程预测状态：{st['data_status_label']}"
+            avail = st["available"]
+            data_quality = st["data_quality"]
+            gaps = st["gaps"]
             sample_size = outcome["total_machines"]
         except Exception as exc:  # noqa: BLE001
-            outcome = {"ok": False, "message": f"机器学习漂移扫描暂不可用：{exc.__class__.__name__}", "top_alerts": []}
+            from app.core.ml.real_dataset import sanitize_error_message
+
+            safe_err = sanitize_error_message(exc)
+            outcome = {
+                "ok": False,
+                "data_status": "unavailable",
+                "is_stale": False,
+                "can_ingest_as_new_risk": False,
+                "message": f"机器学习漂移扫描暂不可用：{safe_err}",
+                "top_alerts": [],
+            }
             msg = outcome["message"]
             avail = False
+            data_quality = "unavailable"
+            gaps = [msg]
             sample_size = 0
         duration_ms = int((time.monotonic() - t0) * 1000)
         calls.append(
@@ -334,10 +363,10 @@ def run_patrol_workflow(
                 "source": "real_ml",
                 "source_label": "真实 MOM 预测与漂移模型",
                 "sample_size": sample_size,
-                "data_quality": "ok" if avail else "unavailable",
+                "data_quality": data_quality,
                 "available": avail,
                 "message": msg,
-                "gaps": [],
+                "gaps": gaps,
                 "duration_ms": duration_ms,
                 "result": outcome,
                 "_compact": json.dumps(outcome, ensure_ascii=False, default=str),
@@ -462,7 +491,11 @@ def run_patrol_workflow(
         summary_data = (summary_res.get("data") or {}) if isinstance(summary_res, dict) else {}
         fail_qty = int(summary_data.get("fail_qty") or 0)
         meas_findings = list(((results_map.get("analyze_measurement_process") or {}).get("data") or {}).get("findings") or [])
-        ml_alerts = list((ml_outcome or {}).get("top_alerts") or []) if (ml_outcome and ml_outcome.get("ok")) else []
+        ml_alerts = (
+            list((ml_outcome or {}).get("top_alerts") or [])
+            if (ml_outcome and ml_outcome.get("ok") and ml_outcome.get("can_ingest_as_new_risk"))
+            else []
+        )
         radar_triggered = list((ml_radar or {}).get("triggered_machines") or []) if isinstance(ml_radar, dict) else []
 
         deep_dive_notes: list[str] = []
@@ -543,7 +576,12 @@ def run_patrol_workflow(
     }
     state["risks"] = _build_risks(state)
 
-    if ml_outcome and ml_outcome.get("ok") and (ml_outcome.get("top_alerts") or []):
+    if (
+        ml_outcome
+        and ml_outcome.get("ok")
+        and ml_outcome.get("can_ingest_as_new_risk")
+        and (ml_outcome.get("top_alerts") or [])
+    ):
         ml_risks: list[dict[str, Any]] = []
         for al in (ml_outcome.get("top_alerts") or [])[:5]:
             if al.get("is_recent_dismissed"):
@@ -553,6 +591,12 @@ def run_patrol_workflow(
                 continue
             sev = "high" if lvl == "high" else "medium"
             sigs = [str(s) for s in (al.get("signals") or []) if s]
+            p15_val = al.get("pred_next_fmin_p15")
+            fallback_ev = (
+                f"下卡保守下界 {p15_val}g（LSL {al.get('spec_low')}g）"
+                if p15_val is not None
+                else f"最近最弱点 {al.get('latest_f_min')}g（LSL {al.get('spec_low')}g）"
+            )
             ml_risks.append(
                 {
                     "title": f"{al.get('equip_id')}（{al.get('check_item')}）{al.get('risk_level_label') or '过程漂移风险'}",
@@ -563,7 +607,7 @@ def run_patrol_workflow(
                     "severity": sev,
                     "severity_label": "高" if sev == "high" else "中",
                     "rule_label": "过程预测与漂移预警",
-                    "evidence": "；".join(sigs[:2]) if sigs else f"下卡保守下界 {al.get('pred_next_fmin_p15')}g（LSL {al.get('spec_low')}g）",
+                    "evidence": "；".join(sigs[:2]) if sigs else fallback_ev,
                     "signals": sigs,
                     "evidence_source": "过程预测与漂移模型",
                 }
@@ -690,6 +734,18 @@ def run_patrol_workflow(
     )
 
     report = _build_report(state)
+    if ml_outcome and not ml_outcome.get("can_ingest_as_new_risk"):
+        ml_lim = (
+            ml_outcome.get("data_status_message")
+            or ml_outcome.get("message")
+            or "过程预测快照非新鲜有效状态，历史告警未计入本轮新增风险。"
+        )
+        lims = list(report.get("limitations") or [])
+        if ml_lim not in lims:
+            lims.append(ml_lim)
+            report["limitations"] = lims
+            if isinstance(report.get("conclusion"), dict):
+                report["conclusion"]["limitations"] = lims
     formal_title = llm_title or _formal_fallback_title(norm_scenario, effective_task)
     if isinstance(report.get("header"), dict):
         report["header"]["name"] = formal_title

@@ -2555,9 +2555,9 @@ def get_ml_roi_summary(days: int = 30) -> dict[str, Any]:
             if not isinstance(mr, dict) or not mr.get("enabled"):
                 continue
             radar_scans += 1
-            if lg.get("skipped_llm") or int(mr.get("triggered_count") or 0) == 0:
+            if lg.get("skipped_llm"):
                 radar_calm_skips += 1
-            else:
+            elif not mr.get("fallback") and int(mr.get("triggered_count") or 0) > 0:
                 radar_triggered += 1
 
         return {

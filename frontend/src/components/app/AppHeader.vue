@@ -11,6 +11,7 @@ import {
   runningAnalysisLabel,
 } from '../../stores/context'
 import { currentId } from '../../stores/session'
+import { mobileSidebarOpen, toggleSidebar } from '../../stores/ui'
 
 const router = useRouter()
 const route = useRoute()
@@ -106,9 +107,22 @@ onBeforeUnmount(() => {
   <div class="app-header-wrap">
     <header class="app-header">
       <div class="app-header-left">
+        <button
+          class="header-menu-btn"
+          type="button"
+          data-qa="mobile-menu-toggle"
+          :aria-label="mobileSidebarOpen ? '收起导航菜单' : '展开导航菜单'"
+          :aria-expanded="mobileSidebarOpen"
+          @click="toggleSidebar"
+        >
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path v-if="mobileSidebarOpen" d="M5 5L15 15M15 5L5 15" stroke-linecap="round" />
+            <path v-else d="M3.5 5.5H16.5M3.5 10H16.5M3.5 14.5H16.5" stroke-linecap="round" />
+          </svg>
+        </button>
         <button class="brand" type="button" @click="router.push('/')">
           <span class="brand-mark" aria-hidden="true"></span>
-          <span>Quality AI Copilot</span>
+          <span class="brand-text">Quality AI Copilot</span>
         </button>
         <nav v-if="pageBreadcrumb.length" class="header-crumb" aria-label="当前位置">
           <template v-for="(item, idx) in pageBreadcrumb" :key="idx">
@@ -157,9 +171,11 @@ onBeforeUnmount(() => {
             class="conn conn-btn"
             :class="!healthState.connected ? 'is-down' : healthState.sourceCode === 'real' ? 'is-real' : 'is-mock'"
             :aria-expanded="connOpen"
+            :aria-label="statusText"
+            :title="statusText"
             @click.stop="connOpen = !connOpen"
           >
-            <i></i>{{ statusText }}
+            <i></i><span class="conn-text">{{ statusText }}</span>
           </button>
           <div v-if="connOpen" class="conn-popover" @click.stop>
             <div class="conn-pop-head">

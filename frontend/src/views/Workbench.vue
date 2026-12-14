@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   getMLForecast,
@@ -31,8 +31,25 @@ const powderForecast = ref<any>(null)
 const powderSearch = ref('')
 const powderLevelFilter = ref<'all' | 'high' | 'medium'>('all')
 const recProductInput = ref('FM-TP3528WLS-455QH2-R90-AWXSSJ-QTJ5-3')
+const recChipInput = ref('')
+const recHolderInput = ref('')
+const recGlueInput = ref('')
+const recPlanQtyInput = ref<string | number>('')
 const recLoading = ref(false)
 const recResult = ref<any>(null)
+const recError = ref('')
+let recRequestSeq = 0
+
+function resetRecipeQueryState() {
+  recRequestSeq += 1
+  recLoading.value = false
+  recResult.value = null
+  recError.value = ''
+}
+
+watch([recProductInput, recChipInput, recHolderInput, recGlueInput, recPlanQtyInput], () => {
+  resetRecipeQueryState()
+})
 
 const filteredPowderAlerts = computed(() => {
   const rows: any[] = powderForecast.value?.records || []
@@ -85,6 +102,7 @@ async function onRetrainPowder() {
       return
     }
     feedback.value = res.message || '配粉模型训练完成'
+    resetRecipeQueryState()
     await loadPowder()
   } catch (e: any) {
     error.value = e?.response?.data?.message || e?.message || '配粉模型训练失败'
@@ -95,22 +113,77 @@ async function onRetrainPowder() {
 }
 
 async function onRecommendRecipe() {
-  const pt = recProductInput.value.trim()
+  const pt = String(recProductInput.value ?? '').trim()
   if (!pt || recLoading.value) return
+  const payload: {
+    product_type: string
+    chip_spec?: string
+    holder_size?: string
+    glue_family?: string
+    plan_qty?: number
+  } = { product_type: pt }
+  const chipStr = String(recChipInput.value ?? '').trim()
+  const holderStr = String(recHolderInput.value ?? '').trim()
+  const glueStr = String(recGlueInput.value ?? '').trim()
+  if (chipStr) payload.chip_spec = chipStr
+  if (holderStr) payload.holder_size = holderStr
+  if (glueStr) payload.glue_family = glueStr
+
+  const rawQty = recPlanQtyInput.value === null || recPlanQtyInput.value === undefined ? '' : String(recPlanQtyInput.value).trim()
+  if (rawQty !== '') {
+    const parsedQty = Number(rawQty)
+    if (!Number.isFinite(parsedQty) || parsedQty < 1000) {
+      recResult.value = null
+      recError.value = '计划产量须为不小于 1000 的有效数字；如需使用默认 100000 请留空。'
+      return
+    }
+    payload.plan_qty = parsedQty
+  }
+
+  const seq = ++recRequestSeq
   recLoading.value = true
+  recResult.value = null
+  recError.value = ''
   error.value = ''
   try {
-    const res = await recommendPowderRecipe({ product_type: pt })
+    const res = await recommendPowderRecipe(payload)
+    if (seq !== recRequestSeq) return
     if (res.ok) {
       recResult.value = res.data || null
     } else {
-      error.value = res.message || '配方推荐失败'
+      recResult.value = null
+      recError.value = res.message || '配方查询失败'
     }
   } catch (e: any) {
-    error.value = e?.response?.data?.message || e?.message || '配方推荐失败'
+    if (seq !== recRequestSeq) return
+    recResult.value = null
+    recError.value = e?.response?.data?.message || e?.message || '配方查询失败'
   } finally {
-    recLoading.value = false
+    if (seq === recRequestSeq) {
+      recLoading.value = false
+    }
   }
+}
+
+function fmtPct(val: unknown): string {
+  if (val === null || val === undefined || val === '') return '—'
+  const num = Number(val)
+  if (!Number.isFinite(num)) return '—'
+  return `${num}%`
+}
+
+function fmtRange(range: any): string {
+  if (!range || range.min == null || range.max == null) return ''
+  if (range.p25 != null && range.p75 != null) {
+    return `历史分布 ${range.min}%–${range.max}%（四分位 ${range.p25}%–${range.p75}%）`
+  }
+  return `分布 ${range.min}%–${range.max}%`
+}
+
+function recSourceClass(source?: string): string {
+  if (source === 'history_exact') return 'good'
+  if (source === 'ml_estimate') return 'mid'
+  return 'warn'
 }
 
 function askAiToInvestigatePowder(row: any) {
@@ -129,7 +202,7 @@ const trainingRuns = ref<any[]>([])
 const retrainCfg = ref<any>(null)
 
 const itemFilter = ref<string>('all')
-const levelFilter = ref<string>('all')
+const levelFilter = ref<'all' | 'priority' | 'high' | 'medium'>('all')
 const equipFilter = ref<string>('')
 
 // 现场核查回流弹窗状态
@@ -166,12 +239,45 @@ const modelCards = computed(() => {
   return ['WP100g', 'BS250G', 'BS5KG'].map((k) => models[k]).filter(Boolean)
 })
 
+const isSnapshotDegraded = computed(() => {
+  const st = forecast.value?.data_status
+  return !!st && st !== 'fresh'
+})
+
+const hasMissingModel = computed(() => {
+  if (!forecast.value) return false
+  return !forecast.value.trained || Number(forecast.value.model_missing_count || 0) > 0
+})
+
+const priorityCheckCount = computed(() => {
+  if (isSnapshotDegraded.value) return 0
+  const rows: any[] = forecast.value?.records || []
+  return rows.filter((r) => !r.is_recent_dismissed && (r.risk_level === 'high' || r.risk_level === 'medium')).length
+})
+
+watch(isSnapshotDegraded, (degraded) => {
+  if (degraded && levelFilter.value === 'priority') {
+    levelFilter.value = 'all'
+  }
+})
+
+const dataStatusClass = computed(() => {
+  const st = forecast.value?.data_status
+  if (st === 'fresh') return 'st-fresh'
+  if (st === 'stale' || st === 'incomplete') return 'st-warn'
+  return 'st-bad'
+})
+
 const filteredAlerts = computed(() => {
   const rows: any[] = forecast.value?.records || []
   const q = equipFilter.value.trim().toLowerCase()
   return rows.filter((r) => {
     if (itemFilter.value !== 'all' && r.check_item !== itemFilter.value) return false
-    if (levelFilter.value !== 'all' && r.risk_level !== levelFilter.value) return false
+    if (levelFilter.value === 'priority' && !isSnapshotDegraded.value) {
+      if (r.is_recent_dismissed || (r.risk_level !== 'high' && r.risk_level !== 'medium')) return false
+    } else if (levelFilter.value !== 'all' && levelFilter.value !== 'priority' && r.risk_level !== levelFilter.value) {
+      return false
+    }
     if (q && !String(r.equip_id || '').toLowerCase().includes(q) && !String(r.part_model || '').toLowerCase().includes(q)) return false
     return true
   })
@@ -179,7 +285,8 @@ const filteredAlerts = computed(() => {
 
 function fmtTime(iso?: string) {
   if (!iso) return '—'
-  const d = new Date(iso.endsWith('Z') ? iso : iso + 'Z')
+  const normalized = /([zZ]|[+-]\d{2}:\d{2})$/.test(iso) ? iso : iso + 'Z'
+  const d = new Date(normalized)
   if (Number.isNaN(d.getTime())) return iso
   return d.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
@@ -295,14 +402,25 @@ async function onRetrain() {
 }
 
 function askAiToInvestigate(row: any) {
-  const sigText = (row.signals || []).slice(0, 2).join('、')
+  const sigText = (row.signals || [])
+    .filter((s: unknown) => typeof s === 'string' && s.trim() && !s.includes('null'))
+    .slice(0, 2)
+    .join('、')
   const fbTxt = row.latest_feedback ? `（近期核查：${row.latest_feedback.verdict_label}）` : ''
-  const prompt = `专项排查机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）${fbTxt}：核查${sigText || '逼近规格下限与过程漂移'}属于单机个体退化还是同型号共性波动，对比同型号机台并结合 SOP 给出排查步骤。`
+  const predTxt =
+    row.model_used && row.pred_next_fmin_p15 != null
+      ? `，当前下卡保守下界 ${row.pred_next_fmin_p15}g（规格下限 ${row.spec_low}g）`
+      : `，当前仅依据过程漂移监控（最近实测最低值 ${row.latest_f_min}g，规格下限 ${row.spec_low}g，该项未建模）`
+  const prompt = `专项排查机台 ${row.equip_id}（${row.check_item_label}，型号 ${row.part_model}）${fbTxt}${predTxt}：核查${sigText || '逼近规格下限与过程漂移'}属于单机个体退化还是同型号共性波动，对比同型号机台并结合 SOP 给出排查步骤。`
   setInvestigationContext({ prompt, riskTitle: `${row.equip_id} ${row.check_item} 漂移预警`, object: row.equip_id })
   router.push('/')
 }
 
 function openFeedback(row: any) {
+  if (isSnapshotDegraded.value) {
+    error.value = '当前快照非新鲜有效状态，仅支持查看历史记录，暂不支持写入现场核查结论。'
+    return
+  }
   fbModalRow.value = row
   fbVerdict.value = (row.latest_feedback?.verdict as any) || 'confirmed'
   fbNote.value = row.latest_feedback?.note || ''
@@ -310,7 +428,7 @@ function openFeedback(row: any) {
 }
 
 async function onSubmitFeedback() {
-  if (!fbModalRow.value || fbSaving.value) return
+  if (!fbModalRow.value || fbSaving.value || isSnapshotDegraded.value) return
   fbSaving.value = true
   error.value = ''
   try {
@@ -322,7 +440,7 @@ async function onSubmitFeedback() {
       note: fbNote.value.trim(),
       part_model: row.part_model,
       risk_score: row.risk_score,
-      pred_fmin_p15: row.pred_next_fmin_p15,
+      pred_fmin_p15: row.pred_next_fmin_p15 ?? undefined,
       spec_low: row.spec_low,
       sync_memory: fbSyncMemory.value,
     })
@@ -549,64 +667,145 @@ onMounted(() => {
             <h2>高频荧光粉 / 胶水系统性称重偏移</h2>
             <span class="sec-meta">跨工单统计，辅助识别电子秤漂移或某款粉持续偏多/偏少</span>
           </div>
-          <table class="ml-table">
-            <thead>
-              <tr>
-                <th>物料编号</th>
-                <th>类型</th>
-                <th>涉及工单</th>
-                <th>平均偏移</th>
-                <th>超 ±1% 工单</th>
-                <th>趋势判定</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="m in (powderForecast?.material_drift || []).slice(0, 8)" :key="m.material_no">
-                <td class="mono"><strong>{{ m.material_no }}</strong></td>
-                <td>{{ m.role }}</td>
-                <td class="mono">{{ m.order_count }} 单</td>
-                <td class="mono" :class="{ 'txt-bad': Math.abs(m.mean_dev_pct) >= 1.5, 'txt-warn': Math.abs(m.mean_dev_pct) >= 0.8 && Math.abs(m.mean_dev_pct) < 1.5 }">
-                  {{ m.mean_dev_pct > 0 ? '+' : '' }}{{ m.mean_dev_pct }}%
-                </td>
-                <td class="mono">{{ m.over_1pct_count }} 单</td>
-                <td><span class="lvl-pill" :class="m.bias_label === '均值居中' ? 'low' : 'medium'">{{ m.bias_label }}</span></td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="ml-table-wrap">
+            <table class="ml-table">
+              <thead>
+                <tr>
+                  <th>物料编号</th>
+                  <th>类型</th>
+                  <th>涉及工单</th>
+                  <th>平均偏移</th>
+                  <th>超 ±1% 工单</th>
+                  <th>趋势判定</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="m in (powderForecast?.material_drift || []).slice(0, 8)" :key="m.material_no">
+                  <td class="mono"><strong>{{ m.material_no }}</strong></td>
+                  <td>{{ m.role }}</td>
+                  <td class="mono">{{ m.order_count }} 单</td>
+                  <td class="mono" :class="{ 'txt-bad': Math.abs(m.mean_dev_pct) >= 1.5, 'txt-warn': Math.abs(m.mean_dev_pct) >= 0.8 && Math.abs(m.mean_dev_pct) < 1.5 }">
+                    {{ m.mean_dev_pct > 0 ? '+' : '' }}{{ m.mean_dev_pct }}%
+                  </td>
+                  <td class="mono">{{ m.over_1pct_count }} 单</td>
+                  <td><span class="lvl-pill" :class="m.bias_label === '均值居中' ? 'low' : 'medium'">{{ m.bias_label }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div class="powder-card">
           <div class="sec-head" style="margin-bottom: 10px">
-            <h2>智能参考配方查询（全量历史检索 + ML 预测）</h2>
-            <span class="sec-meta">输入产品型号，结合芯片/支架 BOM 特征预测粉胶比与最相似真实历史配方</span>
+            <h2>智能参考配方查询（历史配方与新单估算）</h2>
+            <span class="sec-meta">已知完整型号优先返回历史同款中位数；新型号或换 BOM 请补齐芯片、支架、胶水后再估算</span>
           </div>
           <div class="rec-form">
-            <input v-model="recProductInput" type="text" class="equip-search" style="flex: 1" placeholder="输入产品型号，如 FM-TP3528WLS-455QH2-R90..." @keyup.enter="onRecommendRecipe" />
-            <button type="button" class="btn primary" :disabled="recLoading" @click="onRecommendRecipe">
-              {{ recLoading ? '预测中…' : '查询参考配方' }}
+            <input
+              v-model="recProductInput"
+              type="text"
+              class="equip-search rec-main-input"
+              placeholder="输入产品型号（必填），如 FM-TP3528WLS-455QH2-R90..."
+              @keyup.enter="onRecommendRecipe"
+            />
+            <button type="button" class="btn primary" :disabled="recLoading || !recProductInput.trim()" @click="onRecommendRecipe">
+              {{ recLoading ? '查询中…' : '查询参考配方' }}
             </button>
           </div>
+          <div class="rec-bom-grid">
+            <label class="rec-bom-field">
+              <span>芯片规格（可选）</span>
+              <input v-model="recChipInput" type="text" class="rec-bom-input" placeholder="如 F1530J-C-452-280" @keyup.enter="onRecommendRecipe" />
+            </label>
+            <label class="rec-bom-field">
+              <span>支架规格（可选）</span>
+              <input v-model="recHolderInput" type="text" class="rec-bom-input" placeholder="如 2835 PCT 方杯 0.65H" @keyup.enter="onRecommendRecipe" />
+            </label>
+            <label class="rec-bom-field">
+              <span>胶水系列/料号（可选）</span>
+              <input v-model="recGlueInput" type="text" class="rec-bom-input" placeholder="如 GE11 或 GE11B-K" @keyup.enter="onRecommendRecipe" />
+            </label>
+            <label class="rec-bom-field">
+              <span>计划产量（可选，颗）</span>
+              <input v-model="recPlanQtyInput" type="number" min="1000" step="10000" class="rec-bom-input" placeholder="默认 100000" @keyup.enter="onRecommendRecipe" />
+            </label>
+          </div>
+
+          <p v-if="recError" class="ml-banner err" style="margin-top: 8px; margin-bottom: 0">{{ recError }}</p>
+
           <div v-if="recResult" class="rec-result">
-            <div class="rec-kpis">
-              <div><span>ML 预测粉胶总比</span><strong>{{ recResult.predicted_pg_ratio_pct }}%</strong></div>
-              <div><span>ML 预测红粉占比</span><strong>{{ recResult.predicted_red_share_pct }}%</strong></div>
-              <div><span>识别系列 / 显指</span><strong>{{ recResult.query?.parsed_features?.color_series }} · {{ recResult.query?.parsed_features?.cri_code }}</strong></div>
+            <div class="rec-status-bar">
+              <span class="mc-pill" :class="recSourceClass(recResult.recommendation_source)">
+                {{ recResult.recommendation_source_label || '参考查询结果' }}
+              </span>
+              <span v-if="recResult.recommendation_source === 'history_exact'" class="rec-meta-pill">
+                同款样本 {{ recResult.exact_match_count }} 单
+              </span>
+              <span v-if="recResult.bom_mismatch_excluded_count" class="rec-meta-pill warn">
+                已排除 {{ recResult.bom_mismatch_excluded_count }} 单 BOM 不匹配配方
+              </span>
+              <span v-if="recResult.match_scope_note" class="rec-scope-txt">{{ recResult.match_scope_note }}</span>
             </div>
-            <div v-for="sim in (recResult.similar_recipes || []).slice(0, 2)" :key="sim.order_no" class="sim-card">
-              <div class="sim-head">
-                <strong>相似工单 {{ sim.order_no }}</strong>
-                <span>匹配度 {{ sim.similarity_score }} · 粉胶比 {{ sim.expected_pg_ratio_pct }}%</span>
+
+            <div v-if="recResult.recommendation_source === 'insufficient_info'" class="rec-missing-box">
+              <strong>资料不足，暂不输出估算数值</strong>
+              <p>{{ recResult.hint }}</p>
+              <ul v-if="recResult.missing_field_details?.length" class="rec-missing-list">
+                <li v-for="m in recResult.missing_field_details" :key="m.field">
+                  <b>{{ m.label }}</b>：{{ m.hint }}
+                </li>
+              </ul>
+            </div>
+
+            <div v-else class="rec-kpis">
+              <div>
+                <span>{{ recResult.recommendation_source === 'history_exact' ? '历史中位粉胶总比' : 'ML 点估计粉胶总比' }}</span>
+                <strong>{{ fmtPct(recResult.predicted_pg_ratio_pct) }}</strong>
+                <small v-if="recResult.pg_ratio_range" class="rec-kpi-sub">{{ fmtRange(recResult.pg_ratio_range) }}</small>
               </div>
-              <div class="sim-pt">{{ sim.product_type }}</div>
-              <div class="sim-items">
-                <span v-for="it in sim.recipe_items" :key="it.material_no" class="sim-chip">
-                  {{ it.material_no }}（{{ it.def_name }}）：<b>{{ it.base_num }}g</b>
-                </span>
+              <div>
+                <span>{{ recResult.recommendation_source === 'history_exact' ? '历史中位红粉占比' : 'ML 点估计红粉占比' }}</span>
+                <strong>{{ fmtPct(recResult.predicted_red_share_pct) }}</strong>
+                <small v-if="recResult.red_share_range" class="rec-kpi-sub">{{ fmtRange(recResult.red_share_range) }}</small>
+              </div>
+              <div>
+                <span>识别系列 / 显指</span>
+                <strong>{{ recResult.query?.parsed_features?.color_series || '—' }} · {{ recResult.query?.parsed_features?.cri_code || '—' }}</strong>
+                <small class="rec-kpi-sub">{{ recResult.evidence_summary }}</small>
               </div>
             </div>
+
+            <p v-if="recResult.offline_error_note" class="rec-offline-err">
+              独立离线误差说明：{{ recResult.offline_error_note }}
+            </p>
+
+            <div v-if="recResult.similar_recipes?.length" class="rec-sim-list">
+              <div class="mc-feat-title" style="margin-top: 8px">
+                {{ recResult.recommendation_source === 'history_exact' ? '命中的同款历史配方明细' : '相似历史依据（仅供参考）' }}
+              </div>
+              <div v-for="sim in recResult.similar_recipes.slice(0, 3)" :key="sim.order_no" class="sim-card">
+                <div class="sim-head">
+                  <strong>工单 {{ sim.order_no }}</strong>
+                  <span>匹配度 {{ sim.similarity_score }} · 粉胶比 {{ fmtPct(sim.expected_pg_ratio_pct) }} · 红粉 {{ fmtPct(sim.red_share_pct) }}</span>
+                </div>
+                <div class="sim-pt">{{ sim.product_type }}</div>
+                <div v-if="sim.match_reasons?.length || sim.bom_mismatches?.length" class="sim-tags">
+                  <span v-for="rs in (sim.match_reasons || [])" :key="rs" class="sim-reason">{{ rs }}</span>
+                  <span v-for="mm in (sim.bom_mismatches || [])" :key="mm" class="sim-mismatch">{{ mm }}</span>
+                </div>
+                <div class="sim-items">
+                  <span v-for="it in sim.recipe_items" :key="it.material_no" class="sim-chip">
+                    {{ it.material_no }}（{{ it.def_name }}）：<b>{{ it.base_num }}g</b>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <p v-else class="rec-note">历史库中暂无满足匹配条件的相似案例。</p>
             <p class="rec-note">{{ recResult.note }}</p>
           </div>
-          <p v-else class="rec-note" style="margin-top: 12px">点击「查询参考配方」即可按产品型号特征预测粉胶比，并调出历史最相似真实工单的官方基准配比。</p>
+          <p v-else-if="!recLoading && !recError" class="rec-note" style="margin-top: 12px">
+            输入产品型号并点击「查询参考配方」即可检索历史同款中位数；若为新型号或换 BOM，请补充芯片、支架、胶水信息后再估算。修改条件后会自动清空上次结果，避免误看陈旧数据。
+          </p>
         </div>
       </section>
     </template>
@@ -660,16 +859,35 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- 1. 实时机台过程风险预警榜（置顶：QE 进页面先看重点机台） -->
+    <!-- 1. 机台过程风险预警榜（置顶：QE 进页面先看重点机台） -->
     <section class="ml-sec">
       <div class="sec-head">
         <div>
-          <h2>实时机台风险预警榜</h2>
-          <span class="sec-meta" v-if="forecast">
-            当前监控 {{ forecast.total_machines }} 台次 · 待处理高风险 <strong>{{ forecast.active_high_risk_count ?? forecast.high_risk_count }}</strong>
-            <template v-if="forecast.dismissed_recent_count">（近期已核查消警 {{ forecast.dismissed_recent_count }}）</template>
-            · 过程漂移关注 <strong>{{ forecast.medium_risk_count }}</strong>
-          </span>
+          <div class="sec-title-row">
+            <h2>{{ isSnapshotDegraded ? '机台过程风险预警榜（历史/降级参考）' : '实时机台风险预警榜' }}</h2>
+            <span v-if="forecast?.data_status" class="status-pill" :class="dataStatusClass">
+              {{ forecast.data_status_label || forecast.data_status }}
+            </span>
+          </div>
+          <div class="sec-meta-stack" v-if="forecast">
+            <span class="sec-meta">
+              当前列表 {{ forecast.total_machines }} 台次 ·
+              <template v-if="isSnapshotDegraded">
+                历史记录高风险 <strong>{{ forecast.high_risk_count }}</strong> · 过程漂移关注 <strong>{{ forecast.medium_risk_count }}</strong>（非新鲜快照，仅供历史查看）
+              </template>
+              <template v-else>
+                待处理高风险 <strong>{{ forecast.active_high_risk_count ?? forecast.high_risk_count }}</strong>
+                <template v-if="forecast.dismissed_recent_count">（近期已核查消警 {{ forecast.dismissed_recent_count }}）</template>
+                · 过程漂移关注 <strong>{{ forecast.medium_risk_count }}</strong>
+              </template>
+            </span>
+            <span class="sec-meta time-meta">
+              快照时间：{{ fmtTime(forecast.snapshot_fetched_at) }} · 最新抽检：{{ fmtTime(forecast.latest_record_time) }}
+              <template v-if="forecast.stale_excluded_machines"> · 已排除超期旧机台 {{ forecast.stale_excluded_machines }} 台次</template>
+              <template v-if="forecast.unknown_equip_record_count"> · 跳过缺机台记录 {{ forecast.unknown_equip_record_count }} 条</template>
+              <template v-if="levelFilter === 'priority' && !isSnapshotDegraded"> · 当前筛选范围：列表内未 48h 消警的高/中风险机台</template>
+            </span>
+          </div>
           <span v-else-if="loading" class="sk-inline" aria-hidden="true"></span>
         </div>
         <div class="ml-filters">
@@ -688,10 +906,30 @@ onMounted(() => {
           </div>
           <div class="seg">
             <button type="button" :class="{ on: levelFilter === 'all' }" @click="levelFilter = 'all'">全部等级</button>
+            <button
+              v-if="!isSnapshotDegraded"
+              type="button"
+              :class="{ on: levelFilter === 'priority' }"
+              title="筛选当前展示列表中未 48h 消警的高风险与关注漂移机台"
+              @click="levelFilter = 'priority'"
+            >
+              优先核查 ({{ priorityCheckCount }})
+            </button>
             <button type="button" :class="{ on: levelFilter === 'high' }" @click="levelFilter = 'high'">高风险</button>
             <button type="button" :class="{ on: levelFilter === 'medium' }" @click="levelFilter = 'medium'">关注漂移</button>
           </div>
         </div>
+      </div>
+
+      <div v-if="isSnapshotDegraded" class="ml-banner warn-banner">
+        <span><strong>{{ forecast.data_status_label }}：</strong>{{ forecast.data_status_message }}（当前仅可查看历史，已暂停优先核查筛选与现场核查回写）</span>
+      </div>
+      <div v-if="hasMissingModel" class="ml-banner warn-banner">
+        <span>
+          <strong>缺模型提示：</strong>
+          <template v-if="!forecast.trained">尚未训练推拉力预测模型，当前列表仅展示过程漂移统计，不输出下卡预测且不可判平稳。</template>
+          <template v-else>当前有 {{ forecast.model_missing_count }} 台次对应检验项缺少预测模型，这些行仅提供过程漂移监控，不输出下卡预测且不可判平稳。</template>
+        </span>
       </div>
 
       <Transition name="ml-fade" mode="out-in">
@@ -744,11 +982,19 @@ onMounted(() => {
                 <td><strong>{{ r.equip_id }}</strong></td>
                 <td class="mono-sm" :title="r.part_model">{{ r.part_model.length > 22 ? r.part_model.slice(0, 22) + '…' : r.part_model }}</td>
                 <td>{{ r.latest_f_min }} g</td>
-                <td :title="`预期值 ${r.pred_next_fmin_p50}g；保守下界 ${r.pred_next_fmin_p15}g（安全裕量 ${r.pred_p15_margin_pct}%）`">
-                  <span>{{ r.pred_next_fmin_p50 }} g</span>
-                  <div class="p15-val" :class="{ tight: r.pred_p15_margin_pct < 12 }">
-                    下界 {{ r.pred_next_fmin_p15 }} g
-                  </div>
+                <td
+                  :title="r.model_used && r.pred_next_fmin_p15 != null ? `预期值 ${r.pred_next_fmin_p50}g；保守下界 ${r.pred_next_fmin_p15}g（安全裕量 ${r.pred_p15_margin_pct}%）` : '该检验项尚未训练预测模型，仅展示过程漂移'"
+                >
+                  <template v-if="r.model_used && r.pred_next_fmin_p50 != null && r.pred_next_fmin_p15 != null">
+                    <span>{{ r.pred_next_fmin_p50 }} g</span>
+                    <div class="p15-val" :class="{ tight: r.pred_p15_margin_pct != null && r.pred_p15_margin_pct < 12 }">
+                      下界 {{ r.pred_next_fmin_p15 }} g
+                    </div>
+                  </template>
+                  <template v-else>
+                    <span class="muted-sm">未建模</span>
+                    <div class="p15-val">仅漂移监控</div>
+                  </template>
                 </td>
                 <td>≥ {{ r.spec_low }} g</td>
                 <td>
@@ -776,7 +1022,13 @@ onMounted(() => {
                 <td>
                   <div class="row-ops">
                     <button type="button" class="ai-link" @click="askAiToInvestigate(r)">AI 排查</button>
-                    <button type="button" class="fb-link" @click="openFeedback(r)">现场核查</button>
+                    <button
+                      type="button"
+                      class="fb-link"
+                      :disabled="isSnapshotDegraded"
+                      :title="isSnapshotDegraded ? '非新鲜快照仅支持查看历史，暂不支持写入现场核查' : '记录现场核查结论'"
+                      @click="openFeedback(r)"
+                    >现场核查</button>
                     <button
                       v-if="r.latest_feedback?.verdict === 'confirmed'"
                       type="button"
@@ -839,6 +1091,9 @@ onMounted(() => {
             有效抽检 {{ summary.valid_record_count }} 卡 · 数据周期 {{ fmtTime(summary.time_start) }} 至 {{ fmtTime(summary.time_end) }} · 更新于 {{ fmtTime(summary.trained_at) }}
           </span>
         </div>
+        <div class="caliber-callout">
+          <strong>指标口径说明：</strong>「低裕量」定义为单卡最弱点相对规格下限（LSL）的裕量处于历史最低 20%，属于提前预警信号，<strong>不等于已发生的真实不良（NG/Fail）</strong>；评估同时展示精确率（报出低裕量里真正偏紧的比例）与召回率（真正低裕量被提前捕获的比例）。
+        </div>
         <div class="model-grid">
         <article v-for="card in modelCards" :key="card.check_item" class="model-card">
           <div class="mc-top">
@@ -851,20 +1106,27 @@ onMounted(() => {
             </span>
           </div>
 
-          <div class="mc-kpis">
+          <div class="mc-kpis mc-kpis-4">
             <div>
-              <strong>{{ card.metrics?.low_margin_accuracy_pct ?? '—' }}%</strong>
-              <span>低裕量预警准确率（命中精确 {{ card.metrics?.low_margin_precision_pct ?? '—' }}%）</span>
+              <strong>{{ fmtPct(card.metrics?.low_margin_precision_pct) }}</strong>
+              <span>低裕量精确率（预警命中率）</span>
             </div>
             <div>
-              <strong>±{{ card.metrics?.fmin_mape_pct ?? '—' }}%</strong>
-              <span>下卡力值预测误差（{{ card.metrics?.fmin_within_15_pct ?? '—' }}% 在 ±15% 内）</span>
+              <strong>{{ fmtPct(card.metrics?.low_margin_recall_pct) }}</strong>
+              <span>低裕量召回率（风险捕获率）</span>
             </div>
             <div>
-              <strong>{{ ((card.metrics?.p15_coverage || 0) * 100).toFixed(1) }}%</strong>
-              <span>保守下界兜底率（实测不破下界，目标 ~85%）</span>
+              <strong>{{ card.metrics?.fmin_mape_pct != null ? '±' + card.metrics.fmin_mape_pct + '%' : '—' }}</strong>
+              <span>下卡力值误差（{{ fmtPct(card.metrics?.fmin_within_15_pct) }} 在 ±15% 内）</span>
+            </div>
+            <div>
+              <strong>{{ card.metrics?.p15_coverage != null ? ((card.metrics.p15_coverage || 0) * 100).toFixed(1) + '%' : '—' }}</strong>
+              <span>保守下界兜底率（目标 ~85%）</span>
             </div>
           </div>
+          <p class="mc-caliber">
+            低裕量门槛：相对规格下限裕量 ≤ {{ card.metrics?.low_margin_threshold_pct ?? '—' }}%（早期裕量收紧预警，非真实不良率）
+          </p>
 
           <div v-if="card.feature_importances?.length" class="mc-feats">
             <div class="mc-feat-title">主要影响因素权重</div>
@@ -880,13 +1142,13 @@ onMounted(() => {
           <p class="mc-verdict">{{ card.verdict }}</p>
 
           <details class="mc-tech">
-            <summary>查看算法技术指标（AUC / R² / MAE）</summary>
+            <summary>查看算法技术指标（总体准确率 / AUC / R² / MAE）</summary>
             <div class="tech-grid">
+              <span>低裕量总体准确率：<b>{{ fmtPct(card.metrics?.low_margin_accuracy_pct) }}</b></span>
               <span>排序区分度 AUC：<b>{{ card.metrics?.low_margin_auc ?? '—' }}</b></span>
-              <span>Top20% 风险捕获率：<b>{{ card.metrics?.top20_hit_rate_pct ?? '—' }}%</b></span>
+              <span>Top20% 风险捕获率：<b>{{ fmtPct(card.metrics?.top20_hit_rate_pct) }}</b></span>
               <span>最弱点拟合 R²：<b>{{ card.metrics?.fmin_r2 }}</b>（基线 {{ card.metrics?.baseline_fmin_r2 }}）</span>
               <span>最弱点 MAE：<b>{{ card.metrics?.fmin_mae }}</b>（增益 {{ card.metrics?.fmin_mae_gain_pct >= 0 ? '+' : '' }}{{ card.metrics?.fmin_mae_gain_pct }}%）</span>
-              <span>低裕量召回率：<b>{{ card.metrics?.low_margin_recall_pct ?? '—' }}%</b></span>
             </div>
           </details>
         </article>
@@ -1045,8 +1307,11 @@ onMounted(() => {
 <style scoped>
 .ml-page {
   max-width: 1280px;
+  width: 100%;
+  box-sizing: border-box;
   margin: 0 auto;
   padding: 20px 24px 56px;
+  overflow-x: clip;
 }
 .ml-head {
   display: flex;
@@ -1061,23 +1326,50 @@ onMounted(() => {
 .ml-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .seg-main { margin-right: 4px; }
 .powder-bottom-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 16px; }
-.powder-card { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-.rec-form { display: flex; gap: 8px; margin-bottom: 12px; }
-.rec-kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
-.rec-kpis > div { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.powder-card { background: #fff; border: 1px solid var(--border, var(--line)); border-radius: 12px; padding: 16px; min-width: 0; }
+.rec-form { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.rec-main-input { flex: 1 1 220px; min-width: 0; width: auto; }
+.rec-bom-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.rec-bom-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.rec-bom-input { height: 30px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; background: #fff; color: var(--ink); width: 100%; box-sizing: border-box; }
+.rec-status-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }
+.rec-meta-pill { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: #eef2f6; color: #334155; font-weight: 600; }
+.rec-meta-pill.warn { background: #fef5e7; color: #b45309; }
+.rec-scope-txt { font-size: 11.5px; color: var(--muted); }
+.rec-missing-box { background: #fff8eb; border: 1px solid #f5d08a; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; color: #7c4a03; font-size: 12.5px; }
+.rec-missing-box strong { display: block; margin-bottom: 4px; font-size: 13px; }
+.rec-missing-box p { margin: 0 0 6px; line-height: 1.5; }
+.rec-missing-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.rec-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+.rec-kpis > div { background: #f8fafc; border: 1px solid var(--border, var(--line)); border-radius: 8px; padding: 8px 10px; min-width: 0; }
 .rec-kpis span { display: block; font-size: 11px; color: var(--muted); }
-.rec-kpis strong { display: block; font-size: 16px; color: var(--ink); margin-top: 2px; }
-.sim-card { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
-.sim-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink); }
+.rec-kpis strong { display: block; font-size: 16px; color: var(--ink); margin-top: 2px; word-break: break-word; }
+.rec-kpi-sub { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+.rec-offline-err { margin: 0 0 8px; padding: 7px 10px; border-radius: 8px; background: #f6f8fb; border: 1px solid var(--line); font-size: 11.8px; color: var(--ink); line-height: 1.45; }
+.sim-card { background: #f8fafc; border: 1px solid var(--border, var(--line)); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.sim-head { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; font-size: 12px; color: var(--ink); }
 .sim-head span { color: var(--muted); }
 .sim-pt { font-size: 11.5px; color: var(--muted); margin: 3px 0 6px; word-break: break-all; }
+.sim-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+.sim-reason { font-size: 11px; background: #e8f5ee; color: #1b7f4d; padding: 1px 7px; border-radius: 999px; }
+.sim-mismatch { font-size: 11px; background: #fdecec; color: #c0392b; padding: 1px 7px; border-radius: 999px; }
 .sim-items { display: flex; flex-wrap: wrap; gap: 6px; }
 .sim-chip { font-size: 11.5px; background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 2px 7px; color: #334155; }
 .rec-note { margin: 6px 0 0; font-size: 11.8px; color: var(--muted); line-height: 1.5; }
 .txt-bad { color: #c0392b; font-weight: 700; }
 .txt-warn { color: #b45309; font-weight: 600; }
 .muted-sm { color: var(--muted); }
-@media (max-width: 980px) { .powder-bottom-grid { grid-template-columns: 1fr; } }
+.sec-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sec-meta-stack { display: flex; flex-direction: column; gap: 2px; margin-top: 3px; }
+.time-meta { font-size: 11.8px; }
+.status-pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.status-pill.st-fresh { background: #e8f5ee; color: #1b7f4d; }
+.status-pill.st-warn { background: #fef5e7; color: #b45309; }
+.status-pill.st-bad { background: #fdecec; color: #c0392b; }
+.ml-banner.warn-banner { background: #fef5e7; color: #9a5b07; border: 1px solid #f5d08a; }
+.caliber-callout { background: #f6f8fb; border: 1px solid var(--line); border-left: 3px solid var(--brand, #163a5f); border-radius: 8px; padding: 9px 12px; font-size: 12.2px; color: var(--ink); line-height: 1.55; margin-bottom: 12px; }
+.mc-pill.warn { background: #fdecec; color: #c0392b; }
+.mc-caliber { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 .ml-banner { padding: 10px 14px; border-radius: 8px; font-size: 13px; margin: 0 0 14px; }
 .ml-banner.ok { background: #e8f5ee; color: #1b7f4d; }
 .ml-banner.err { background: #fdecec; color: #c0392b; }
@@ -1157,7 +1449,8 @@ onMounted(() => {
 .ai-link { border: 0; background: none; color: var(--brand, #163a5f); cursor: pointer; font-size: 12.5px; font-weight: 600; white-space: nowrap; padding: 0; }
 .ai-link:hover { text-decoration: underline; }
 .fb-link { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 12px; white-space: nowrap; padding: 0; }
-.fb-link:hover { color: var(--ink); text-decoration: underline; }
+.fb-link:hover:not(:disabled) { color: var(--ink); text-decoration: underline; }
+.fb-link:disabled { opacity: 0.45; cursor: not-allowed; }
 .row-ops { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .equip-search { height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; width: 156px; background: #fff; color: var(--ink); }
 .fb-chip { display: inline-block; margin-top: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
@@ -1322,4 +1615,83 @@ onMounted(() => {
 .rt-st { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
 .rt-st.ok { background: #e8f5ee; color: #1b7f4d; }
 .rt-st.err { background: #fdecec; color: #c0392b; }
+
+.mc-kpis.mc-kpis-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+/* 响应式规则置于样式表末尾，避免被后续基础规则覆盖 */
+@media (max-width: 980px) {
+  .powder-bottom-grid {
+    grid-template-columns: 1fr;
+  }
+  .rec-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .ml-page {
+    padding: 14px 12px 44px;
+  }
+  .ml-head h1 {
+    font-size: 19px;
+  }
+  .ml-actions {
+    width: 100%;
+  }
+  .ml-actions .seg-main {
+    margin-right: 0;
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .ml-actions .seg-main button {
+    padding: 6px 8px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .ml-filters {
+    width: 100%;
+  }
+  .ml-filters .seg {
+    flex-wrap: wrap;
+    max-width: 100%;
+    border-radius: 10px;
+  }
+  .equip-search {
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .roi-grid {
+    grid-template-columns: 1fr;
+  }
+  .model-grid {
+    grid-template-columns: 1fr;
+  }
+  .model-card {
+    min-width: 0;
+  }
+  .feat-row {
+    grid-template-columns: 104px 1fr 38px;
+  }
+  .powder-card {
+    padding: 12px;
+  }
+  .rec-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .rec-main-input {
+    width: 100%;
+    flex: none;
+  }
+  .rec-bom-grid {
+    grid-template-columns: 1fr;
+  }
+  .rec-kpis {
+    grid-template-columns: 1fr;
+  }
+}
 </style>

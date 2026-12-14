@@ -3,6 +3,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
+from app.core.knowledge import vectors as kb_vectors
 from app.core.knowledge.ocr import ocr_available
 from app.core.knowledge.parse import parse_pdf_to_dir
 from app.core.knowledge.pdf_fixture import (
@@ -86,7 +87,8 @@ def test_ocr_upload_search_and_delete(tmp_path):
         _cleanup(client, OCR_MARKER)
 
 
-def test_semantic_hybrid_search_and_scene_isolation():
+def test_semantic_hybrid_search_and_scene_isolation(repo_root, monkeypatch):
+    monkeypatch.setattr(kb_vectors, "model_dir", lambda: repo_root / "data" / kb_vectors.MODEL_REL)
     assert vector_index_ready(), "本地 BGE 向量索引必须可用"
     client = TestClient(app)
     _cleanup(client, SEMANTIC_MARKER, SMT_SEM_MARKER)

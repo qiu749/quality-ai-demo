@@ -29,6 +29,7 @@ from app.core.ml.process_ml import (
     run_live_ml_forecast,
     train_real_process_models,
 )
+from app.core.ml.real_dataset import sanitize_error_message
 
 router = APIRouter(tags=["ml"])
 
@@ -88,8 +89,9 @@ async def ml_forecast(
             top_k=top_k,
         )
     except Exception as exc:  # noqa: BLE001
-        return fail(f"运行机台预测与漂移预警失败：{exc}", status_code=500)
-    return ok(data, message="已完成机台过程预测与漂移预警", disclaimer=COPILOT_DISCLAIMER)
+        return fail(f"运行机台预测与漂移预警失败：{sanitize_error_message(exc)}", status_code=500)
+    msg = data.get("data_status_message") if data.get("data_status") != "fresh" else "已完成机台过程预测与漂移预警"
+    return ok(data, message=msg or "已完成机台过程预测与漂移预警", disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.get("/ml/feedback")
@@ -195,7 +197,7 @@ async def ml_train(
             created_by=actor,
         )
     except Exception as exc:  # noqa: BLE001
-        return fail(f"真实 MOM 模型训练失败：{exc}", status_code=400)
+        return fail(f"真实 MOM 模型训练失败：{sanitize_error_message(exc)}", status_code=400)
     if user.auth_enabled:
         record_audit(
             user,
@@ -297,7 +299,7 @@ class PowderRecommendRequest(BaseModel):
     holder_size: str = Field(default="", max_length=160)
     glue_family: str = Field(default="", max_length=32)
     chip_spec: str = Field(default="", max_length=120)
-    plan_qty: float = Field(default=100000.0, ge=1000.0)
+    plan_qty: float | None = Field(default=100000.0, ge=1000.0)
 
 
 @router.get("/ml/powder/status")
@@ -329,7 +331,7 @@ async def powder_ml_forecast(
             top_k=top_k,
         )
     except Exception as exc:  # noqa: BLE001
-        return fail(f"运行配粉配比异常预警失败：{exc}", status_code=500)
+        return fail(f"运行配粉配比异常预警失败：{sanitize_error_message(exc)}", status_code=500)
     return ok(data, message="已完成配粉配比异常与物料漂移扫描", disclaimer=COPILOT_DISCLAIMER)
 
 
@@ -347,7 +349,7 @@ async def powder_ml_train(
             days=req.days,
         )
     except Exception as exc:  # noqa: BLE001
-        return fail(f"配粉模型训练失败：{exc}", status_code=400)
+        return fail(f"配粉模型训练失败：{sanitize_error_message(exc)}", status_code=400)
     if user.auth_enabled:
         record_audit(
             user,
@@ -376,5 +378,12 @@ async def powder_ml_recommend(
             plan_qty=req.plan_qty,
         )
     except Exception as exc:  # noqa: BLE001
-        return fail(f"配粉参考配方推荐失败：{exc}", status_code=400)
-    return ok(data, message="已生成历史参考配方与 ML 预测配比", disclaimer=COPILOT_DISCLAIMER)
+        return fail(f"配粉参考配方推荐失败：{sanitize_error_message(exc)}", status_code=400)
+    source = data.get("recommendation_source")
+    if source == "history_exact":
+        msg = f"已精确匹配历史同款 {data.get('exact_match_count', 0)} 单并输出中位配比"
+    elif source == "insufficient_info":
+        msg = "当前型号未命中完整历史配方且缺少必要 BOM 资料，未输出估算数值"
+    else:
+        msg = "已基于 BOM 特征生成 ML 估算配比与相似历史参考"
+    return ok(data, message=msg, disclaimer=COPILOT_DISCLAIMER)

@@ -375,6 +375,8 @@ def fetch_full_powder_history(
 ) -> dict[str, Any]:
     """按月只读全量拉取配粉看板历史（支持断点续拉与增量追加），压缩保存至 powder_orders_all.jsonl。"""
     settings = get_settings()
+    if not settings.is_real:
+        raise RuntimeError("当前为模拟模式（DATA_SOURCE=mock），禁止连接真实配粉看板接口。")
     base = settings.powder_base
     now = datetime.now(SHANGHAI)
     jsonl_p = _full_jsonl_path()
@@ -622,11 +624,13 @@ def fetch_full_powder_history(
 
 def fetch_real_powder_snapshot(days: int = 35, max_orders: int = 1200) -> dict[str, Any]:
     """只读拉取近期配粉看板真实历史用量与配方明细快照；当 days >= 180 时自动走全量按月增量同步。"""
+    settings = get_settings()
+    if not settings.is_real:
+        raise RuntimeError("当前为模拟模式（DATA_SOURCE=mock），禁止连接真实配粉看板接口。")
     if days >= 180:
         meta = fetch_full_powder_history(start_ym="2023-01", resume=True)
         return load_cached_powder_snapshot() or {**meta, "orders": []}
 
-    settings = get_settings()
     base = settings.powder_base
     now = datetime.now(SHANGHAI)
     start_str = (now - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
@@ -971,7 +975,14 @@ def _analyze_order(order: dict[str, Any]) -> dict[str, Any] | None:
         remark=remark,
         prd_task_details=ptd,
     )
-    bom_holder = _parse_bom_details(ptd).get("holder_spec_bom") or (holder_size if holder_size and holder_size != "None" else "")
+    bom_parsed = _parse_bom_details(ptd)
+    bom_holder = bom_parsed.get("holder_spec_bom") or (holder_size if holder_size and holder_size != "None" else "")
+    chip_specs_bom = [
+        str(item.get("MaterialSpec") or "").strip()
+        for item in ptd
+        if isinstance(item, dict) and ("芯片" in str(item.get("MaterialName") or "") or "晶圆" in str(item.get("MaterialName") or "")) and str(item.get("MaterialSpec") or "").strip()
+    ]
+    bom_chip_spec = " / ".join(dict.fromkeys(chip_specs_bom))
 
     return {
         "order_no": order_no,
@@ -979,6 +990,7 @@ def _analyze_order(order: dict[str, Any]) -> dict[str, Any] | None:
         "material_name": material_name,
         "create_time": create_time,
         "holder_size": bom_holder,
+        "chip_spec_bom": bom_chip_spec,
         "work_center": work_center,
         "plan_qty": plan_qty,
         "recipe_versions": len(valid_recipes),
@@ -1145,7 +1157,15 @@ def _compute_material_drift(analyzed: list[dict[str, Any]]) -> list[dict[str, An
 
 def train_powder_ml_models(refresh_snapshot: bool = False, days: int = 35) -> dict[str, Any]:
     """训练配粉无监督异常检测模型 + 监督学习参考配方预测模型，并预计算检索索引实现毫秒级在线推理。"""
-    snap = fetch_real_powder_snapshot(days=days) if refresh_snapshot else (load_cached_powder_snapshot() or fetch_real_powder_snapshot(days=days))
+    settings = get_settings()
+    if not settings.is_real:
+        if refresh_snapshot:
+            raise RuntimeError("当前为模拟模式（DATA_SOURCE=mock），禁止触发真实配粉看板接口刷新。")
+        snap = load_cached_powder_snapshot()
+        if not snap:
+            raise RuntimeError("当前为模拟模式且本地暂无配粉缓存快照，未连接真实配粉看板接口。")
+    else:
+        snap = fetch_real_powder_snapshot(days=days) if refresh_snapshot else (load_cached_powder_snapshot() or fetch_real_powder_snapshot(days=days))
     raw_orders = snap.get("orders") or []
     analyzed = [x for x in (_analyze_order(o) for o in raw_orders) if x is not None]
     analyzed.sort(key=lambda r: (r.get("create_time") or "", r.get("order_no") or ""))
@@ -1234,8 +1254,27 @@ def train_powder_ml_models(refresh_snapshot: bool = False, days: int = 35) -> di
     X_all = df[POWDER_CAT_FEATURES + POWDER_NUM_FEATURES]
     X_tr, X_te = X_all.iloc[:split_idx], X_all.iloc[split_idx:]
 
+    # 严格仅基于训练集（[:split_idx]）构建同型号中位数基线与已见/未见产品切分，杜绝测试集泄漏
+    tr_products = [str(r.get("product_type") or "").strip().upper() for r in analyzed[:split_idx]]
+    te_products = [str(r.get("product_type") or "").strip().upper() for r in analyzed[split_idx:]]
+    tr_pg_by_pt: dict[str, list[float]] = {}
+    tr_red_by_pt: dict[str, list[float]] = {}
+    for pt_k, r in zip(tr_products, analyzed[:split_idx]):
+        if not pt_k:
+            continue
+        tr_pg_by_pt.setdefault(pt_k, []).append(float(r["expected_pg_ratio_pct"]))
+        tr_red_by_pt.setdefault(pt_k, []).append(float(r["expected_red_share_pct"]))
+    tr_pg_med_by_pt = {k: float(np.median(v)) for k, v in tr_pg_by_pt.items()}
+    tr_red_med_by_pt = {k: float(np.median(v)) for k, v in tr_red_by_pt.items()}
+    seen_mask = np.asarray([pt_k in tr_pg_med_by_pt for pt_k in te_products], dtype=bool)
+    unseen_mask = ~seen_mask
+    seen_cnt = int(np.sum(seen_mask))
+    unseen_cnt = int(np.sum(unseen_mask))
+
     # Target 1: Phosphor-to-Glue ratio (%)
     y_pg_tr, y_pg_te = df["y_pg_ratio"].iloc[:split_idx].to_numpy(), df["y_pg_ratio"].iloc[split_idx:].to_numpy()
+    pg_global_med = float(np.median(y_pg_tr))
+    pg_prod_base_te = np.asarray([tr_pg_med_by_pt.get(pt_k, pg_global_med) for pt_k in te_products], dtype=float)
     pg_eval_pipe = _build_reg()
     pg_eval_pipe.fit(X_tr, y_pg_tr)
     pg_pred_te = np.clip(pg_eval_pipe.predict(X_te), 0.1, 250.0)
@@ -1243,18 +1282,48 @@ def train_powder_ml_models(refresh_snapshot: bool = False, days: int = 35) -> di
     pg_mape = float(np.mean(np.abs(y_pg_te - pg_pred_te) / np.maximum(1.0, y_pg_te)) * 100.0)
     pg_within_20 = float(np.mean(np.abs(y_pg_te - pg_pred_te) / np.maximum(1.0, y_pg_te) <= 0.20) * 100.0)
     pg_r2 = float(r2_score(y_pg_te, pg_pred_te))
-    pg_base_mae = float(mean_absolute_error(y_pg_te, np.full_like(y_pg_te, float(np.median(y_pg_tr)))))
+    pg_base_mae = float(mean_absolute_error(y_pg_te, np.full_like(y_pg_te, pg_global_med)))
+    pg_prod_base_mae = float(mean_absolute_error(y_pg_te, pg_prod_base_te))
+    pg_seen_mae = round(float(mean_absolute_error(y_pg_te[seen_mask], pg_pred_te[seen_mask])), 2) if seen_cnt > 0 else None
+    pg_seen_prod_mae = round(float(mean_absolute_error(y_pg_te[seen_mask], pg_prod_base_te[seen_mask])), 2) if seen_cnt > 0 else None
+    pg_seen_mape = (
+        round(float(np.mean(np.abs(y_pg_te[seen_mask] - pg_pred_te[seen_mask]) / np.maximum(1.0, y_pg_te[seen_mask])) * 100.0), 1)
+        if seen_cnt > 0
+        else None
+    )
+    pg_unseen_mae = round(float(mean_absolute_error(y_pg_te[unseen_mask], pg_pred_te[unseen_mask])), 2) if unseen_cnt > 0 else None
+    pg_unseen_global_mae = (
+        round(float(mean_absolute_error(y_pg_te[unseen_mask], np.full(unseen_cnt, pg_global_med))), 2)
+        if unseen_cnt > 0
+        else None
+    )
+    pg_unseen_mape = (
+        round(float(np.mean(np.abs(y_pg_te[unseen_mask] - pg_pred_te[unseen_mask]) / np.maximum(1.0, y_pg_te[unseen_mask])) * 100.0), 1)
+        if unseen_cnt > 0
+        else None
+    )
     pg_full_pipe = _build_reg()
     pg_full_pipe.fit(X_all, df["y_pg_ratio"].to_numpy())
 
     # Target 2: Red phosphor share (%)
     y_red_tr, y_red_te = df["y_red_share"].iloc[:split_idx].to_numpy(), df["y_red_share"].iloc[split_idx:].to_numpy()
+    red_global_med = float(np.median(y_red_tr))
+    red_prod_base_te = np.asarray([tr_red_med_by_pt.get(pt_k, red_global_med) for pt_k in te_products], dtype=float)
     red_eval_pipe = _build_reg()
     red_eval_pipe.fit(X_tr, y_red_tr)
     red_pred_te = np.clip(red_eval_pipe.predict(X_te), 0.0, 100.0)
     red_mae = float(mean_absolute_error(y_red_te, red_pred_te))
     red_r2 = float(r2_score(y_red_te, red_pred_te))
-    red_base_mae = float(mean_absolute_error(y_red_te, np.full_like(y_red_te, float(np.median(y_red_tr)))))
+    red_base_mae = float(mean_absolute_error(y_red_te, np.full_like(y_red_te, red_global_med)))
+    red_prod_base_mae = float(mean_absolute_error(y_red_te, red_prod_base_te))
+    red_seen_mae = round(float(mean_absolute_error(y_red_te[seen_mask], red_pred_te[seen_mask])), 2) if seen_cnt > 0 else None
+    red_seen_prod_mae = round(float(mean_absolute_error(y_red_te[seen_mask], red_prod_base_te[seen_mask])), 2) if seen_cnt > 0 else None
+    red_unseen_mae = round(float(mean_absolute_error(y_red_te[unseen_mask], red_pred_te[unseen_mask])), 2) if unseen_cnt > 0 else None
+    red_unseen_global_mae = (
+        round(float(mean_absolute_error(y_red_te[unseen_mask], np.full(unseen_cnt, red_global_med))), 2)
+        if unseen_cnt > 0
+        else None
+    )
     red_full_pipe = _build_reg()
     red_full_pipe.fit(X_all, df["y_red_share"].to_numpy())
 
@@ -1282,6 +1351,7 @@ def train_powder_ml_models(refresh_snapshot: bool = False, days: int = 35) -> di
                 "material_name": r.get("material_name") or "",
                 "create_time": r["create_time"],
                 "holder_size": r["holder_size"],
+                "chip_spec_bom": r.get("chip_spec_bom") or "",
                 "total_actual_g": r["total_actual_g"],
                 "expected_pg_ratio_pct": r["expected_pg_ratio_pct"],
                 "expected_red_share_pct": r["expected_red_share_pct"],
@@ -1303,23 +1373,44 @@ def train_powder_ml_models(refresh_snapshot: bool = False, days: int = 35) -> di
         "unique_products": len({r["product_type"] for r in analyzed}),
         "n_train": int(split_idx),
         "n_test_future": int(len(df) - split_idx),
+        "test_seen_product_orders": seen_cnt,
+        "test_unseen_product_orders": unseen_cnt,
+        "eval_split_policy": "strict_time_holdout_80_20_no_test_leakage",
         "feature_count": len(POWDER_CAT_FEATURES) + len(POWDER_NUM_FEATURES),
         "recipe_models": {
             "phosphor_glue_ratio": {
                 "label": "配方粉胶总比预测（粉/胶 %）",
                 "mae_pp": round(pg_mae, 2),
                 "baseline_mae_pp": round(pg_base_mae, 2),
+                "product_median_baseline_mae_pp": round(pg_prod_base_mae, 2),
                 "mae_gain_pct": round((1.0 - pg_mae / max(pg_base_mae, 1e-6)) * 100.0, 1),
+                "mae_gain_vs_product_median_pct": round((1.0 - pg_mae / max(pg_prod_base_mae, 1e-6)) * 100.0, 1) if pg_prod_base_mae > 1e-6 else 0.0,
                 "mape_pct": round(pg_mape, 1),
                 "within_20_pct": round(pg_within_20, 1),
                 "r2": round(pg_r2, 3),
+                "seen_product_count": seen_cnt,
+                "unseen_product_count": unseen_cnt,
+                "seen_mae_pp": pg_seen_mae,
+                "seen_product_median_mae_pp": pg_seen_prod_mae,
+                "seen_mape_pct": pg_seen_mape,
+                "unseen_mae_pp": pg_unseen_mae,
+                "unseen_global_median_mae_pp": pg_unseen_global_mae,
+                "unseen_mape_pct": pg_unseen_mape,
             },
             "red_phosphor_share": {
                 "label": "红粉占总荧光粉比例预测（%）",
                 "mae_pp": round(red_mae, 2),
                 "baseline_mae_pp": round(red_base_mae, 2),
+                "product_median_baseline_mae_pp": round(red_prod_base_mae, 2),
                 "mae_gain_pct": round((1.0 - red_mae / max(red_base_mae, 1e-6)) * 100.0, 1),
+                "mae_gain_vs_product_median_pct": round((1.0 - red_mae / max(red_prod_base_mae, 1e-6)) * 100.0, 1) if red_prod_base_mae > 1e-6 else 0.0,
                 "r2": round(red_r2, 3),
+                "seen_product_count": seen_cnt,
+                "unseen_product_count": unseen_cnt,
+                "seen_mae_pp": red_seen_mae,
+                "seen_product_median_mae_pp": red_seen_prod_mae,
+                "unseen_mae_pp": red_unseen_mae,
+                "unseen_global_median_mae_pp": red_unseen_global_mae,
             },
         },
         "data_boundary": "基于真实配粉看板全量历史实称用量、芯片/支架 BOM 与官方配方基准训练；分光落 BIN / 色温实测数据暂未采集，本模块用于配粉配比防错、称重漂移预警与历史参考配方推荐，不冒充色温预测。",
@@ -1391,6 +1482,7 @@ def _load_or_build_index(bundle: dict[str, Any]) -> dict[str, Any]:
             "material_name": r.get("material_name") or "",
             "create_time": r["create_time"],
             "holder_size": r["holder_size"],
+            "chip_spec_bom": r.get("chip_spec_bom") or "",
             "total_actual_g": r["total_actual_g"],
             "expected_pg_ratio_pct": r["expected_pg_ratio_pct"],
             "expected_red_share_pct": r["expected_red_share_pct"],
@@ -1468,95 +1560,648 @@ def run_powder_ml_forecast(
     }
 
 
+_INVALID_BOM_PLACEHOLDERS = frozenset(
+    {"", "NONE", "NULL", "NAN", "NA", "<NA>", "N/A", "UNK", "UNKNOWN", "OTHER", "TBD", "TEST", "XXXX", "XXX", "ABC", "-", "—"}
+)
+
+
+def _normalize_glue_token(raw: str) -> str:
+    s = (raw or "").strip().upper()
+    if not s or s in _INVALID_BOM_PLACEHOLDERS:
+        return ""
+    return s
+
+
+def _parse_glue_family_code(raw: str) -> str:
+    """解析有效胶水系列编码（如 GE11 / GE11B-K / OE6630 / 6630）；拒绝无意义纯字母占位如 abc/unknown。"""
+    s = _normalize_glue_token(raw)
+    if not s:
+        return "OTHER"
+    gm = re.match(r"^([A-Z]{2}\d{2}|[A-Z]{2}\d{3}|\d{4})", s)
+    return gm.group(1) if gm else "OTHER"
+
+
+def _extract_holder_detail_tokens(raw: str) -> dict[str, Any]:
+    """提取支架额外关键差异特征（铜材、有无孔、镀层/尺寸码），避免不同细分支架混作同款。"""
+    s = (raw or "").strip()
+    u = s.upper()
+    metal = "红铜" if "红铜" in s else ("白铜" if "白铜" in s else ("黄铜" if "黄铜" in s else ("铝" if "铝基板" in s else "")))
+    hole = "无孔" if "无孔" in s else ("有孔" if "有孔" in s else "")
+    plating_m = re.search(r"(\d{2,3}U)\b", u)
+    paren_codes = set(re.findall(r"\(([A-Z0-9]{4,10})\)", u))
+    return {
+        "metal": metal,
+        "hole": hole,
+        "plating": plating_m.group(1) if plating_m else "",
+        "paren_codes": paren_codes,
+    }
+
+
+def _extract_explicit_wave_band(product_type: str, chip_wave_nm: float | None) -> str | None:
+    pt = (product_type or "").strip().upper()
+    m = re.search(r"-(4[3-7][0-9])", pt)
+    if m:
+        return m.group(1)
+    if chip_wave_nm is not None and math.isfinite(float(chip_wave_nm)):
+        return str(int(round(float(chip_wave_nm))))
+    return None
+
+
+def _compute_value_range(vals: list[float], *, basis: str) -> dict[str, Any]:
+    arr = np.asarray(vals, dtype=float)
+    lo = round(float(np.min(arr)), 2)
+    hi = round(float(np.max(arr)), 2)
+    return {
+        "min": lo,
+        "p25": round(float(np.percentile(arr, 25)), 2),
+        "median": round(float(np.median(arr)), 2),
+        "p75": round(float(np.percentile(arr, 75)), 2),
+        "max": hi,
+        "span": round(hi - lo, 2),
+        "basis": basis,
+    }
+
+
+def _record_bom_compatibility(
+    r: dict[str, Any],
+    *,
+    holder_in: str,
+    glue_in: str,
+    chip_in: str,
+    q_feats: dict[str, Any],
+    q_chip_bom: dict[str, Any],
+) -> tuple[bool, list[str], list[str]]:
+    """严格校验历史配方记录是否与查询传入的可选 BOM 条件（胶水/支架/芯片）兼容，避免混用不匹配配方。"""
+    rf = r.get("features") or {}
+    matched: list[str] = []
+    mismatches: list[str] = []
+
+    g_raw = (glue_in or "").strip()
+    if g_raw:
+        g_token = _normalize_glue_token(g_raw)
+        if not g_token:
+            mismatches.append(f"胶水输入无效（{g_raw}）")
+        else:
+            rec_glue_fam = str(rf.get("glue_family") or "OTHER").upper()
+            rec_glue_mats = [
+                str(it.get("material_no") or "").strip().upper()
+                for it in (r.get("primary_recipe") or [])
+                if _is_glue(str(it.get("material_no") or ""), str(it.get("type_name") or ""), str(it.get("def_name") or ""))
+            ]
+            q_glue_fam = _parse_glue_family_code(g_token)
+            # 若用户输入了完整胶水料号（比系列前缀更具体，如 GE11B-Z），必须精确匹配历史配方中的实际胶水料号，禁止同系列不同完整胶号混作同款
+            is_full_glue_code = bool(q_glue_fam != "OTHER" and len(g_token) > len(q_glue_fam))
+            if is_full_glue_code:
+                glue_ok = g_token in rec_glue_mats
+            elif q_glue_fam != "OTHER":
+                glue_ok = (rec_glue_fam == q_glue_fam) or any(m.startswith(q_glue_fam) for m in rec_glue_mats)
+            else:
+                glue_ok = g_token in rec_glue_mats
+
+            if glue_ok:
+                matched.append(f"同胶水 {g_token if is_full_glue_code else rec_glue_fam}")
+            else:
+                rec_g_disp = "、".join(rec_glue_mats[:2]) if rec_glue_mats else (rec_glue_fam if rec_glue_fam != "OTHER" else "未知")
+                mismatches.append(f"胶水不匹配（历史 {rec_g_disp} ≠ 查询 {g_raw}）")
+
+    h_clean = (holder_in or "").strip()
+    if h_clean:
+        h_upper = h_clean.upper()
+        if h_upper in _INVALID_BOM_PLACEHOLDERS:
+            mismatches.append(f"支架输入无效（{h_clean}）")
+        else:
+            rh_raw = str(r.get("holder_size") or "").strip()
+            rh_upper = rh_raw.upper()
+            q_h_feats = parse_product_and_holder("", holder_size=h_clean)
+            q_mat = q_h_feats["holder_mat"]
+            q_cup = q_h_feats["cup_shape"]
+            q_ht = q_h_feats["cup_height_mm"]
+            q_pkg = q_h_feats["pkg_size"]
+            q_det = _extract_holder_detail_tokens(h_clean)
+            r_det = _extract_holder_detail_tokens(rh_raw)
+            has_struct = any(x not in ("OTHER", None) for x in (q_mat, q_cup, q_ht, q_pkg))
+            r_mat = rf.get("holder_mat", "OTHER")
+            r_cup = rf.get("cup_shape", "OTHER")
+            r_ht = rf.get("cup_height_mm")
+            r_pkg = rf.get("pkg_size", "OTHER")
+
+            holder_ok = True
+            if not rh_upper and r_mat == "OTHER" and r_cup == "OTHER" and r_ht is None:
+                holder_ok = False
+            elif has_struct:
+                if q_mat != "OTHER" and r_mat != q_mat:
+                    holder_ok = False
+                if q_cup != "OTHER" and r_cup != q_cup:
+                    holder_ok = False
+                if q_ht is not None and (r_ht is None or abs(float(r_ht) - float(q_ht)) > 0.05):
+                    holder_ok = False
+                if q_pkg != "OTHER" and r_pkg != "OTHER" and r_pkg != q_pkg:
+                    holder_ok = False
+                if q_det["metal"] and r_det["metal"] and q_det["metal"] != r_det["metal"]:
+                    holder_ok = False
+                if q_det["hole"] and r_det["hole"] and q_det["hole"] != r_det["hole"]:
+                    holder_ok = False
+                if q_det["plating"] and r_det["plating"] and q_det["plating"] != r_det["plating"]:
+                    holder_ok = False
+                if q_det["paren_codes"] and r_det["paren_codes"] and not (q_det["paren_codes"] <= r_det["paren_codes"]):
+                    holder_ok = False
+            else:
+                holder_ok = bool(rh_upper and (h_upper in rh_upper or rh_upper in h_upper))
+
+            if holder_ok:
+                matched.append("支架规格兼容")
+            else:
+                mismatches.append(f"支架不匹配（历史 {rh_raw or '未登记'} ≠ 查询 {h_clean}）")
+
+    c_clean = (chip_in or "").strip()
+    if c_clean:
+        c_upper = c_clean.upper()
+        if c_upper in _INVALID_BOM_PLACEHOLDERS:
+            mismatches.append(f"芯片输入无效（{c_clean}）")
+        else:
+            r_c_size = str(rf.get("chip_size") or "UNK").upper()
+            r_c_series = str(rf.get("chip_series") or "UNK").upper()
+            r_c_wave = rf.get("chip_wave_nm")
+            r_c_power = rf.get("chip_power_bin")
+            r_c_raw = str(r.get("chip_spec_bom") or "").strip().upper()
+
+            q_c_size = str(q_chip_bom.get("chip_size") or "UNK").upper()
+            q_c_series = str(q_chip_bom.get("chip_series") or "UNK").upper()
+            q_c_wave = q_chip_bom.get("chip_wave_nm")
+            q_c_power = q_chip_bom.get("chip_power_bin")
+
+            chip_has_rec_info = any(x not in ("UNK", "", None) for x in (r_c_size, r_c_series, r_c_wave, r_c_power, r_c_raw))
+            chip_ok = True
+            if not chip_has_rec_info:
+                chip_ok = False
+            else:
+                if q_c_size != "UNK" and r_c_size != q_c_size:
+                    chip_ok = False
+                if q_c_series != "UNK" and r_c_series != "UNK" and r_c_series != q_c_series and q_c_series not in r_c_raw:
+                    chip_ok = False
+                if q_c_wave is not None:
+                    if r_c_wave is None or abs(float(r_c_wave) - float(q_c_wave)) > 3.0:
+                        chip_ok = False
+                if q_c_power is not None:
+                    if r_c_power is None or abs(float(r_c_power) - float(q_c_power)) > max(15.0, float(q_c_power) * 0.08):
+                        chip_ok = False
+                if q_c_size == "UNK" and q_c_series == "UNK" and q_c_wave is None and q_c_power is None:
+                    chip_ok = bool(r_c_raw and (c_upper in r_c_raw or r_c_raw in c_upper))
+
+            if chip_ok:
+                matched.append("芯片规格兼容")
+            else:
+                rec_c_disp = r_c_raw or (f"{r_c_series}/{r_c_size}" if r_c_series != "UNK" or r_c_size != "UNK" else "未登记")
+                mismatches.append(f"芯片不匹配（历史 {rec_c_disp} ≠ 查询 {c_clean}）")
+
+    return len(mismatches) == 0, matched, mismatches
+
+
+def _check_ml_bom_sufficiency(
+    *,
+    holder_in: str,
+    glue_in: str,
+    chip_in: str,
+    q_feats: dict[str, Any],
+    q_chip_bom: dict[str, Any],
+) -> list[dict[str, str]]:
+    """新型号或 BOM 变更走 ML 估算前，严格校验芯片(可解析尺寸或波段)、支架(可解析结构)、胶水(有效系列编码)。
+    绝不用字符串长度兜底，拒绝 unknown/xxxx/abc 等无效占位。
+    """
+    missing: list[dict[str, str]] = []
+
+    c_clean = (chip_in or "").strip()
+    c_upper = c_clean.upper()
+    chip_ok = bool(
+        c_clean
+        and c_upper not in _INVALID_BOM_PLACEHOLDERS
+        and (
+            q_chip_bom.get("chip_size") not in ("UNK", None, "")
+            or q_chip_bom.get("chip_wave_nm") is not None
+        )
+    )
+    if not chip_ok:
+        missing.append(
+            {
+                "field": "chip_spec",
+                "label": "芯片规格（需含可解析尺寸或主波段）",
+                "hint": "请填写含芯片尺寸(4位)或主波段(430-479nm)的规格，如 F1530J-C-452-280",
+            }
+        )
+
+    h_clean = (holder_in or "").strip()
+    h_upper = h_clean.upper()
+    q_h_feats = parse_product_and_holder("", holder_size=h_clean) if h_clean else {}
+    holder_ok = bool(
+        h_clean
+        and h_upper not in _INVALID_BOM_PLACEHOLDERS
+        and (
+            q_h_feats.get("holder_mat") not in ("OTHER", None, "")
+            or q_h_feats.get("cup_shape") not in ("OTHER", None, "")
+            or q_h_feats.get("cup_height_mm") is not None
+        )
+    )
+    if not holder_ok:
+        missing.append(
+            {
+                "field": "holder_size",
+                "label": "支架结构（需含材质/杯型/杯深之一）",
+                "hint": "请填写可解析的支架材质(PCT/EMC/PPA/陶瓷)、杯型(方杯/圆杯)或杯深(如 0.65H)",
+            }
+        )
+
+    g_fam = _parse_glue_family_code(glue_in)
+    glue_ok = g_fam != "OTHER"
+    if not glue_ok:
+        missing.append(
+            {
+                "field": "glue_family",
+                "label": "胶水系列（需有效胶水编码）",
+                "hint": "请填写有效胶水系列或料号，如 GE11 / GE11B-K / OE6630",
+            }
+        )
+
+    return missing
+
+
+def _format_similar_entry(
+    r: dict[str, Any],
+    *,
+    similarity_score: float,
+    match_reasons: list[str],
+    bom_mismatches: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "similarity_score": round(min(100.0, similarity_score), 1),
+        "order_no": r["order_no"],
+        "create_time": r.get("create_time") or "",
+        "product_type": r["product_type"],
+        "material_name": r.get("material_name") or "",
+        "holder_size": r.get("holder_size") or "",
+        "chip_spec_bom": r.get("chip_spec_bom") or "",
+        "glue_family": (r.get("features") or {}).get("glue_family") or "OTHER",
+        "expected_pg_ratio_pct": r["expected_pg_ratio_pct"],
+        "red_share_pct": r["expected_red_share_pct"],
+        "recipe_items": r.get("primary_recipe") or [],
+        "match_reasons": match_reasons,
+        "bom_mismatches": bom_mismatches or [],
+    }
+
+
 def recommend_powder_recipe(
     *,
     product_type: str,
     holder_size: str = "",
     glue_family: str = "",
-    plan_qty: float = 100000.0,
+    plan_qty: float | None = 100000.0,
     chip_spec: str = "",
 ) -> dict[str, Any]:
-    """根据产品型号/支架/胶水/芯片规格，输出 ML 预测粉胶总比、红粉占比及全量历史 Top-3 最相似真实配方。"""
+    """智能参考配方查询：
+    1) 完整型号精确匹配时优先采用历史同款粉胶总比与红粉占比中位数，返回样本量、离散区间与提示；
+       传入 BOM 条件（芯片/支架/胶水）时严格校验兼容性，避免混用不匹配历史配方；
+    2) 新型号或 BOM 变更时，仅在芯片、支架、胶水资料足够时才输出 ML 估算；
+       资料不足时明确返回缺项与 null 数值，并仅附带真实满足门槛的相似历史依据（绝不编造相似案例）。
+    """
     if not _bundle_path().is_file():
         train_powder_ml_models(refresh_snapshot=False)
     bundle = _load_joblib_cached(_bundle_path())
     idx = _load_or_build_index(bundle)
     recipe_library: list[dict[str, Any]] = idx["recipe_library"]
+    model_metrics = (bundle.get("summary") or {}).get("recipe_models")
 
+    pt_raw = (product_type or "").strip()
+    pt_u = pt_raw.upper()
+    holder_in = (holder_size or "").strip()
+    glue_in = (glue_family or "").strip()
+    chip_in = (chip_spec or "").strip()
+    plan_qty_val = float(plan_qty) if (plan_qty is not None and float(plan_qty) > 0) else 100000.0
+    has_bom_filter = bool(holder_in or glue_in or chip_in)
+
+    q_chip_bom = _parse_bom_details([{"MaterialName": "蓝光芯片", "MaterialSpec": chip_in}]) if chip_in else {
+        "chip_size": "UNK",
+        "chip_series": "UNK",
+        "chip_wave_nm": None,
+        "chip_power_bin": None,
+        "chip_bin_count": 0,
+        "holder_spec_bom": "",
+    }
     feats = parse_product_and_holder(
-        product_type,
-        holder_size=holder_size,
-        glue_codes=[glue_family] if glue_family else [],
-        plan_qty=plan_qty,
+        pt_raw,
+        holder_size=holder_in,
+        glue_codes=[glue_in] if glue_in else [],
+        plan_qty=plan_qty_val,
         phosphor_count=2,
-        chip_spec=chip_spec,
+        chip_spec=chip_in,
     )
-    X_q = pd.DataFrame([feats])[POWDER_CAT_FEATURES + POWDER_NUM_FEATURES]
-    for nc in POWDER_NUM_FEATURES:
-        X_q[nc] = pd.to_numeric(X_q[nc], errors="coerce")
-    pred_pg = float(np.clip(bundle["pg_pipe"].predict(X_q)[0], 0.5, 220.0))
-    pred_red = float(np.clip(bundle["red_pipe"].predict(X_q)[0], 0.0, 100.0))
+    query_payload = {
+        "product_type": pt_raw,
+        "holder_size": holder_in,
+        "glue_family": glue_in,
+        "chip_spec": chip_in,
+        "plan_qty": plan_qty_val,
+        "parsed_features": feats,
+    }
 
-    pt_u = (product_type or "").strip().upper()
-    scored_hist = []
+    # 1. 完整型号精确匹配（recipe_library 已按最新工单优先排列）
+    exact_all = [r for r in recipe_library if pt_u and str(r.get("product_type") or "").strip().upper() == pt_u]
+    exact_matched: list[tuple[dict[str, Any], list[str]]] = []
+    exact_mismatched: list[tuple[dict[str, Any], list[str]]] = []
+    for r in exact_all:
+        if not has_bom_filter:
+            exact_matched.append((r, ["完整型号精确匹配"]))
+        else:
+            ok_bom, bom_reasons, bom_mm = _record_bom_compatibility(
+                r,
+                holder_in=holder_in,
+                glue_in=glue_in,
+                chip_in=chip_in,
+                q_feats=feats,
+                q_chip_bom=q_chip_bom,
+            )
+            if ok_bom:
+                exact_matched.append((r, ["完整型号精确匹配", *bom_reasons]))
+            else:
+                exact_mismatched.append((r, bom_mm))
+
+    # 分支 A：完整型号精确命中（且在提供 BOM 条件时与 BOM 兼容） -> 优先采用历史同款中位数
+    if exact_matched:
+        matched_recs = [r for r, _ in exact_matched]
+        pg_vals = [float(r["expected_pg_ratio_pct"]) for r in matched_recs]
+        red_vals = [float(r["expected_red_share_pct"]) for r in matched_recs]
+        pg_range = _compute_value_range(pg_vals, basis="history_exact")
+        red_range = _compute_value_range(red_vals, basis="history_exact")
+        med_pg = pg_range["median"]
+        med_red = red_range["median"]
+
+        matched_fields = ["product_type"]
+        matched_labels = ["产品型号"]
+        unverified_bom_fields: list[str] = []
+        unverified_labels: list[str] = []
+        for f_key, f_val, f_lbl in (
+            ("chip_spec", chip_in, "芯片规格"),
+            ("holder_size", holder_in, "支架规格"),
+            ("glue_family", glue_in, "胶水系列"),
+        ):
+            if f_val:
+                matched_fields.append(f_key)
+                matched_labels.append(f_lbl)
+            else:
+                unverified_bom_fields.append(f_key)
+                unverified_labels.append(f_lbl)
+        match_scope_note = f"仅按已输入字段匹配（{'、'.join(matched_labels)}）"
+        if unverified_labels:
+            match_scope_note += f"；未输入未校验：{'、'.join(unverified_labels)}"
+
+        similar_recipes = [
+            _format_similar_entry(r, similarity_score=100.0 if has_bom_filter else 99.0, match_reasons=reasons)
+            for r, reasons in exact_matched[:3]
+        ]
+
+        hint_parts = [
+            f"已精确匹配历史同款工单 {len(matched_recs)} 单（{match_scope_note}），"
+            f"优先采用历史配方中位数（粉胶总比分布 {pg_range['min']}%–{pg_range['max']}%，红粉占比分布 {red_range['min']}%–{red_range['max']}%）。"
+        ]
+        if exact_mismatched:
+            hint_parts.append(f"已自动排除 {len(exact_mismatched)} 单同型号但 BOM 条件不匹配的历史配方，避免混用。")
+        if pg_range["span"] >= 5.0 or red_range["span"] >= 5.0:
+            hint_parts.append("历史同款配比存在一定离散区间，投产前请核对当前芯片波段/亮度档及支架批次。")
+        elif unverified_labels:
+            hint_parts.append(f"若本次涉及换{'/'.join(unverified_labels)}，请补充对应条件再查询，避免误沿用旧配方。")
+
+        hint_text = "".join(hint_parts)
+        return {
+            "query": query_payload,
+            "recommendation_source": "history_exact",
+            "recommendation_source_label": "历史同款中位数（BOM 匹配）" if has_bom_filter else "历史同款中位数",
+            "is_sufficient": True,
+            "predicted_pg_ratio_pct": med_pg,
+            "predicted_red_share_pct": med_red,
+            "exact_match_count": len(matched_recs),
+            "total_same_model_count": len(exact_all),
+            "bom_filter_applied": has_bom_filter,
+            "bom_mismatch_excluded_count": len(exact_mismatched),
+            "matched_fields": matched_fields,
+            "unverified_bom_fields": unverified_bom_fields,
+            "match_scope_note": match_scope_note,
+            "pg_ratio_range": pg_range,
+            "red_share_range": red_range,
+            "offline_error_note": None,
+            "missing_fields": [],
+            "missing_field_details": [],
+            "evidence_summary": f"基于 {len(matched_recs)} 单同款历史正式配方中位数（{match_scope_note}）",
+            "hint": hint_text,
+            "model_metrics": model_metrics,
+            "similar_recipes": similar_recipes,
+            "searched_history_orders": len(recipe_library),
+            "note": f"{hint_text} 因分光实测尚未采集，最终色坐标仍需首件点胶分光确认。",
+        }
+
+    # 分支 B / C：新型号或同型号 BOM 变更 -> 先检索真实相似历史依据（绝不编造无关案例）
+    q_wave_explicit = _extract_explicit_wave_band(pt_raw, q_chip_bom.get("chip_wave_nm"))
+    scored_hist: list[tuple[float, bool, dict[str, Any], list[str], list[str]]] = []
+
+    for r, bom_mm in exact_mismatched[:3]:
+        scored_hist.append(
+            (
+                68.0,
+                False,
+                r,
+                ["同型号历史配方（BOM 不同，未直接沿用）"],
+                bom_mm,
+            )
+        )
+
+    exact_order_nos = {r["order_no"] for r, _ in exact_mismatched}
     for r in recipe_library:
-        sim = 0.0
-        rp = r["product_type"].upper()
-        rf = r["features"]
-        if pt_u and pt_u == rp:
-            sim += 100.0
-        elif pt_u and (pt_u in rp or rp in pt_u):
-            sim += 60.0
-        if rf["prod_prefix"] == feats["prod_prefix"]:
-            sim += 18.0
-        if rf["pkg_size"] == feats["pkg_size"] and feats["pkg_size"] != "OTHER":
-            sim += 14.0
-        if rf["color_series"] == feats["color_series"] and feats["color_series"] != "OTHER":
-            sim += 18.0
-        if rf["cri_code"] == feats["cri_code"] and feats["cri_code"] != "OTHER":
-            sim += 14.0
-        if rf["wave_band"] == feats["wave_band"]:
-            sim += 10.0
-        if glue_family and rf["glue_family"] == feats["glue_family"]:
-            sim += 12.0
-        if feats["chip_size"] != "UNK" and rf["chip_size"] == feats["chip_size"]:
-            sim += 10.0
-        if feats["cup_shape"] != "OTHER" and rf["cup_shape"] == feats["cup_shape"]:
-            sim += 8.0
-        if sim >= 20.0:
-            scored_hist.append((sim, r))
-    if not scored_hist:
-        scored_hist = [(10.0, r) for r in recipe_library[:30]]
-    scored_hist.sort(key=lambda x: (x[0], x[1].get("create_time") or ""), reverse=True)
-
-    seen_pt: set[str] = set()
-    similar_recipes = []
-    for sim, r in scored_hist:
-        if r["product_type"] in seen_pt and len(seen_pt) >= 1 and sim < 95:
+        if r["order_no"] in exact_order_nos:
             continue
-        seen_pt.add(r["product_type"])
+        rp = str(r.get("product_type") or "").strip().upper()
+        rf = r.get("features") or {}
+        sim = 0.0
+        reasons: list[str] = []
+        matched_attrs = 0
+
+        if pt_u and rp and pt_u != rp and (pt_u in rp or rp in pt_u):
+            sim += 36.0
+            reasons.append("型号主干高度相近")
+            matched_attrs += 1
+        if feats["prod_prefix"] not in ("UNK", "") and rf.get("prod_prefix") == feats["prod_prefix"]:
+            sim += 16.0
+            reasons.append(f"同系列 {feats['prod_prefix']}")
+            matched_attrs += 1
+        if feats["pkg_size"] != "OTHER" and rf.get("pkg_size") == feats["pkg_size"]:
+            sim += 16.0
+            reasons.append(f"同封装 {feats['pkg_size']}")
+            matched_attrs += 1
+        if feats["color_series"] != "OTHER" and rf.get("color_series") == feats["color_series"]:
+            sim += 18.0
+            reasons.append(f"同色系 {feats['color_series']}")
+            matched_attrs += 1
+        if feats["cri_code"] != "OTHER" and rf.get("cri_code") == feats["cri_code"]:
+            sim += 14.0
+            reasons.append(f"同显指 {feats['cri_code']}")
+            matched_attrs += 1
+        if q_wave_explicit:
+            r_wave_explicit = _extract_explicit_wave_band(rp, rf.get("chip_wave_nm"))
+            if r_wave_explicit and r_wave_explicit == q_wave_explicit:
+                sim += 10.0
+                reasons.append(f"同主波段 {q_wave_explicit}nm")
+                matched_attrs += 1
+
+        bom_ok = True
+        bom_mm: list[str] = []
+        if has_bom_filter:
+            bom_ok, bom_reasons, bom_mm = _record_bom_compatibility(
+                r,
+                holder_in=holder_in,
+                glue_in=glue_in,
+                chip_in=chip_in,
+                q_feats=feats,
+                q_chip_bom=q_chip_bom,
+            )
+            if bom_reasons:
+                sim += 10.0 * len(bom_reasons)
+                reasons.extend(bom_reasons)
+                matched_attrs += len(bom_reasons)
+            if bom_mm:
+                sim -= 12.0 * len(bom_mm)
+
+        # 严格门槛：至少 2 个真实匹配维度且得分 >= 30，绝不拿无关记录充数
+        if matched_attrs >= 2 and sim >= 30.0:
+            scored_hist.append((sim, bom_ok, r, reasons, bom_mm))
+
+    scored_hist.sort(key=lambda x: (1 if x[1] else 0, x[0], x[2].get("create_time") or ""), reverse=True)
+    seen_pt: set[str] = set()
+    similar_recipes: list[dict[str, Any]] = []
+    for sim, _bom_ok, r, reasons, bom_mm in scored_hist:
+        pt_k = str(r.get("product_type") or "")
+        if pt_k in seen_pt and len(seen_pt) >= 1:
+            continue
+        seen_pt.add(pt_k)
         similar_recipes.append(
-            {
-                "similarity_score": round(min(99.0, sim), 1),
-                "order_no": r["order_no"],
-                "create_time": r.get("create_time") or "",
-                "product_type": r["product_type"],
-                "material_name": r.get("material_name") or "",
-                "holder_size": r["holder_size"],
-                "expected_pg_ratio_pct": r["expected_pg_ratio_pct"],
-                "red_share_pct": r["expected_red_share_pct"],
-                "recipe_items": r["primary_recipe"],
-            }
+            _format_similar_entry(
+                r,
+                similarity_score=max(30.0, min(95.0, sim)),
+                match_reasons=reasons,
+                bom_mismatches=bom_mm,
+            )
         )
         if len(similar_recipes) >= 3:
             break
 
+    missing_details = _check_ml_bom_sufficiency(
+        holder_in=holder_in,
+        glue_in=glue_in,
+        chip_in=chip_in,
+        q_feats=feats,
+        q_chip_bom=q_chip_bom,
+    )
+
+    # 分支 C：缺少必要 BOM 信息 -> 不硬算 ML 数值，返回明确缺项与 null 数值
+    if missing_details:
+        missing_fields = [m["field"] for m in missing_details]
+        missing_labels = [m["label"] for m in missing_details]
+        if exact_mismatched:
+            hint_text = (
+                f"历史库存在 {len(exact_mismatched)} 单同型号配方，但与当前 BOM 条件不匹配（已避免混用）。"
+                f"如需按变更后 BOM 做 ML 估算，请补充：{'、'.join(missing_labels)}。"
+            )
+        else:
+            hint_text = (
+                f"未命中历史同款配方，当前缺少 {'、'.join(missing_labels)}，暂不输出 ML 估算数值。"
+                "请补充完整芯片、支架、胶水信息后再估算。"
+            )
+        if not similar_recipes:
+            hint_text += " 历史库中暂无满足匹配门槛的相似案例。"
+
+        return {
+            "query": query_payload,
+            "recommendation_source": "insufficient_info",
+            "recommendation_source_label": "资料不足（待补充 BOM）",
+            "is_sufficient": False,
+            "predicted_pg_ratio_pct": None,
+            "predicted_red_share_pct": None,
+            "exact_match_count": 0,
+            "total_same_model_count": len(exact_all),
+            "bom_filter_applied": has_bom_filter,
+            "bom_mismatch_excluded_count": len(exact_mismatched),
+            "pg_ratio_range": None,
+            "red_share_range": None,
+            "offline_error_note": None,
+            "missing_fields": missing_fields,
+            "missing_field_details": missing_details,
+            "evidence_summary": (
+                f"找到 {len(similar_recipes)} 条相似历史依据（仅供参考，未用于数值估算）"
+                if similar_recipes
+                else "历史库无满足门槛的相似案例，等待补充 BOM 后估算"
+            ),
+            "hint": hint_text,
+            "model_metrics": model_metrics,
+            "similar_recipes": similar_recipes,
+            "searched_history_orders": len(recipe_library),
+            "note": hint_text,
+        }
+
+    # 分支 B：新型号或 BOM 变更且芯片/支架/胶水资料齐全 -> 仅输出 ML 点估计与独立的离线误差说明（不拼凑误差区间）
+    X_q = pd.DataFrame([feats])[POWDER_CAT_FEATURES + POWDER_NUM_FEATURES]
+    for nc in POWDER_NUM_FEATURES:
+        X_q[nc] = pd.to_numeric(X_q[nc], errors="coerce")
+    pred_pg = round(float(np.clip(bundle["pg_pipe"].predict(X_q)[0], 0.5, 220.0)), 2)
+    pred_red = round(float(np.clip(bundle["red_pipe"].predict(X_q)[0], 0.0, 100.0)), 2)
+
+    pg_m = (model_metrics or {}).get("phosphor_glue_ratio") or {}
+    red_m = (model_metrics or {}).get("red_phosphor_share") or {}
+    err_parts: list[str] = []
+    if pg_m.get("unseen_mae_pp") is not None:
+        err_parts.append(f"离线未见型号盲测（n={pg_m.get('unseen_product_count', 0)}）粉胶比 MAE {pg_m['unseen_mae_pp']} 个百分点")
+    elif pg_m.get("mae_pp") is not None:
+        err_parts.append(f"离线全量盲测粉胶比 MAE {pg_m['mae_pp']} 个百分点")
+    if red_m.get("unseen_mae_pp") is not None:
+        err_parts.append(f"红粉占比 MAE {red_m['unseen_mae_pp']} 个百分点")
+    elif red_m.get("mae_pp") is not None:
+        err_parts.append(f"红粉占比 MAE {red_m['mae_pp']} 个百分点")
+    offline_error_note = "；".join(err_parts) if err_parts else "当前模型未附带离线留出集误差统计。"
+
+    if exact_mismatched:
+        hint_text = (
+            f"同型号历史配方（{len(exact_mismatched)} 单）与当前 BOM 不匹配，已切换至 ML 模型按新 BOM 给出点估计。"
+            f"独立离线误差参考：{offline_error_note}"
+        )
+    else:
+        hint_text = (
+            f"未命中历史同款配方，已结合芯片/支架/胶水 BOM 给出 ML 初配点估计。"
+            f"独立离线误差参考：{offline_error_note}"
+        )
+    if not similar_recipes:
+        hint_text += " 历史库中暂无满足匹配门槛的相似案例，请务必首件小样打样确认。"
+
     return {
-        "query": {"product_type": product_type, "holder_size": holder_size, "glue_family": glue_family, "chip_spec": chip_spec, "parsed_features": feats},
-        "predicted_pg_ratio_pct": round(pred_pg, 2),
-        "predicted_red_share_pct": round(pred_red, 2),
-        "model_metrics": (bundle.get("summary") or {}).get("recipe_models"),
+        "query": query_payload,
+        "recommendation_source": "ml_estimate",
+        "recommendation_source_label": "ML 模型估算（BOM 变更）" if exact_mismatched else "ML 模型估算（新型号）",
+        "is_sufficient": True,
+        "predicted_pg_ratio_pct": pred_pg,
+        "predicted_red_share_pct": pred_red,
+        "exact_match_count": 0,
+        "total_same_model_count": len(exact_all),
+        "bom_filter_applied": has_bom_filter,
+        "bom_mismatch_excluded_count": len(exact_mismatched),
+        "matched_fields": ["product_type", "chip_spec", "holder_size", "glue_family"],
+        "unverified_bom_fields": [],
+        "match_scope_note": "按完整 BOM 条件（芯片、支架、胶水）进行 ML 点估计",
+        "pg_ratio_range": None,
+        "red_share_range": None,
+        "offline_error_note": offline_error_note,
+        "missing_fields": [],
+        "missing_field_details": [],
+        "evidence_summary": (
+            f"基于芯片/支架/胶水 BOM 的 ML 点估计，附 {len(similar_recipes)} 条相似历史依据"
+            if similar_recipes
+            else "基于芯片/支架/胶水 BOM 的 ML 点估计（暂无满足门槛的相似历史案例）"
+        ),
+        "hint": hint_text,
+        "model_metrics": model_metrics,
         "similar_recipes": similar_recipes,
         "searched_history_orders": len(recipe_library),
-        "note": "预测基于全量历史已投产配方与芯片/支架 BOM 特征训练的梯度提升模型，供新单打样初配与配比防错参考；因分光实测尚未采集，最终色坐标仍需首件点胶分光确认。",
+        "note": f"{hint_text} 因分光实测尚未采集，最终色坐标仍需首件点胶分光确认。",
     }

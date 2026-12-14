@@ -151,6 +151,7 @@ export async function trainPowderMLModels(payload: { refresh_snapshot?: boolean;
 
 export async function recommendPowderRecipe(payload: {
   product_type: string
+  chip_spec?: string
   holder_size?: string
   glue_family?: string
   plan_qty?: number

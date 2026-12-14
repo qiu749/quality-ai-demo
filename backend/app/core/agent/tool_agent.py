@@ -131,6 +131,22 @@ ML_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "可选：按产品型号筛选或推荐参考配方。",
                     },
+                    "chip_spec": {
+                        "type": "string",
+                        "description": "可选（推荐模式）：芯片规格，如 F1530J-C-452-280。",
+                    },
+                    "holder_size": {
+                        "type": "string",
+                        "description": "可选（推荐模式）：支架规格，如 2835 PCT 方杯 0.65H。",
+                    },
+                    "glue_family": {
+                        "type": "string",
+                        "description": "可选（推荐模式）：胶水系列或完整胶号，如 GE11 或 GE11B-K。",
+                    },
+                    "plan_qty": {
+                        "type": "number",
+                        "description": "可选（推荐模式）：计划产量（颗）。",
+                    },
                     "top_k": {
                         "type": "integer",
                         "description": "返回的高风险工单条数，默认 8。",
@@ -1426,9 +1442,10 @@ def run_tool_calling_agent(
             },
         )
         try:
-            from app.core.ml.process_ml import run_live_ml_forecast
+            from app.core.ml.process_ml import run_live_ml_forecast, summarize_ml_forecast_status
 
             fc = run_live_ml_forecast(check_item=req_item, equip_id=req_equip, top_k=req_top)
+            st = summarize_ml_forecast_status(fc)
             recs = fc.get("records") or []
             compact_models = {}
             for k, v in ((fc.get("summary") or {}).get("models") or {}).items():
@@ -1437,9 +1454,23 @@ def run_tool_calling_agent(
                     "metrics": v.get("metrics"),
                     "verdict": v.get("verdict"),
                 }
+            note_txt = (
+                "若记录附带 latest_feedback，请在分析中结合现场核查结论说明。"
+                if st["can_ingest_as_new_risk"]
+                else f"注意：当前快照状态为「{st['data_status_label']}」（{st['data_status_message'] or '非新鲜有效数据'}），仅作参考，禁止将过期历史告警作为当前新增风险入账。"
+            )
             outcome = {
-                "ok": True,
-                "trained": fc.get("trained"),
+                "ok": st["available"],
+                "trained": st["trained"],
+                "model_available": st["model_available"],
+                "data_status": st["data_status"],
+                "data_status_label": st["data_status_label"],
+                "data_status_message": st["data_status_message"],
+                "is_stale": st["is_stale"],
+                "can_ingest_as_new_risk": st["can_ingest_as_new_risk"],
+                "snapshot_fetched_at": fc.get("snapshot_fetched_at"),
+                "latest_record_time": fc.get("latest_record_time"),
+                "stale_excluded_machines": int(fc.get("stale_excluded_machines") or 0),
                 "equip_filter": req_equip,
                 "total_machines": fc.get("total_machines"),
                 "high_risk_count": fc.get("high_risk_count"),
@@ -1448,12 +1479,14 @@ def run_tool_calling_agent(
                 "dismissed_recent_count": fc.get("dismissed_recent_count"),
                 "top_alerts": recs,
                 "model_eval": compact_models,
-                "note": "若记录附带 latest_feedback，请在分析中结合现场核查结论说明。",
+                "note": note_txt,
             }
             if req_equip:
                 results_map["predict_quality_ml_focused"] = outcome
             results_map["predict_quality_ml"] = outcome
-            if req_equip:
+            if st["data_status"] != "fresh":
+                msg = st["data_status_message"] or f"过程预测状态：{st['data_status_label']}"
+            elif req_equip:
                 msg = (
                     f"定点查询机台 {req_equip} 命中 {len(recs)} 项检测记录"
                     if recs
@@ -1461,12 +1494,25 @@ def run_tool_calling_agent(
                 )
             else:
                 msg = f"监控 {fc.get('total_machines', 0)} 台次，高风险预警 {fc.get('active_high_risk_count', fc.get('high_risk_count', 0))} 台（近期已核查消警 {fc.get('dismissed_recent_count', 0)} 台）、关注漂移 {fc.get('medium_risk_count', 0)} 台"
-            avail = True
+            avail = st["available"]
+            data_quality = st["data_quality"]
+            gaps = st["gaps"]
             sample_size = fc.get("total_machines")
         except Exception as exc:  # noqa: BLE001
-            outcome = {"ok": False, "message": f"机器学习预测调用失败：{exc}"}
+            from app.core.ml.real_dataset import sanitize_error_message
+
+            safe_err = sanitize_error_message(exc)
+            outcome = {
+                "ok": False,
+                "data_status": "unavailable",
+                "is_stale": False,
+                "can_ingest_as_new_risk": False,
+                "message": f"机器学习预测调用失败：{safe_err}",
+            }
             msg = outcome["message"]
             avail = False
+            data_quality = "unavailable"
+            gaps = [msg]
             sample_size = 0
         duration_ms = int((time.monotonic() - t0) * 1000)
         calls.append(
@@ -1480,10 +1526,10 @@ def run_tool_calling_agent(
                 "source": "real_ml",
                 "source_label": "真实 MOM 预测与漂移模型",
                 "sample_size": sample_size,
-                "data_quality": "ok" if avail else "unavailable",
+                "data_quality": data_quality,
                 "available": avail,
                 "message": msg,
-                "gaps": [],
+                "gaps": gaps,
                 "duration_ms": duration_ms,
                 "result": outcome,
             }
@@ -1524,11 +1570,37 @@ def run_tool_calling_agent(
         try:
             from app.core.ml.powder_ml import recommend_powder_recipe, run_powder_ml_forecast
 
+            gaps: list[str] = []
+            data_quality = "ok"
             if mode == "recommend" and req_prod:
-                rec = recommend_powder_recipe(product_type=req_prod)
+                rec = recommend_powder_recipe(
+                    product_type=req_prod,
+                    holder_size=str(raw_args.get("holder_size") or ""),
+                    glue_family=str(raw_args.get("glue_family") or ""),
+                    chip_spec=str(raw_args.get("chip_spec") or ""),
+                    plan_qty=raw_args.get("plan_qty"),
+                )
                 outcome = {"ok": True, "mode": "recommend", **rec}
-                msg = f"已生成型号 {req_prod} 参考配比（预测粉胶总比 {rec.get('predicted_pg_ratio_pct')}%）"
-                sample_size = len(rec.get("similar_recipes") or [])
+                pg_val = rec.get("predicted_pg_ratio_pct")
+                red_val = rec.get("predicted_red_share_pct")
+                src = rec.get("recommendation_source")
+                if src == "insufficient_info" or pg_val is None:
+                    missing_labels = [
+                        str(d.get("label") or d.get("field") or "")
+                        for d in (rec.get("missing_field_details") or [])
+                        if d.get("label") or d.get("field")
+                    ] or [str(x) for x in (rec.get("missing_fields") or [])]
+                    miss_txt = "、".join(missing_labels) if missing_labels else "芯片/支架/胶水"
+                    msg = f"型号 {req_prod} 缺少必要 BOM 信息（{miss_txt}），暂不输出数值估算"
+                    data_quality = "insufficient"
+                    gaps = [rec.get("hint") or msg]
+                elif src == "history_exact":
+                    red_part = f"，红粉占比 {red_val}%" if red_val is not None else ""
+                    msg = f"型号 {req_prod} 命中历史同款 {rec.get('exact_match_count', 0)} 单（粉胶总比中位数 {pg_val}%{red_part}）"
+                else:
+                    red_part = f"，红粉占比 {red_val}%" if red_val is not None else ""
+                    msg = f"已基于 BOM 特征生成型号 {req_prod} ML 点估计（粉胶总比 {pg_val}%{red_part}）"
+                sample_size = rec.get("exact_match_count") or len(rec.get("similar_recipes") or [])
             else:
                 fc = run_powder_ml_forecast(order_no=req_order, product_type=req_prod, top_k=req_top)
                 outcome = {
@@ -1548,9 +1620,14 @@ def run_tool_calling_agent(
             results_map["predict_powder_ml"] = outcome
             avail = True
         except Exception as exc:  # noqa: BLE001
-            outcome = {"ok": False, "message": f"配粉 ML 调用失败：{exc}"}
+            from app.core.ml.real_dataset import sanitize_error_message
+
+            safe_err = sanitize_error_message(exc)
+            outcome = {"ok": False, "message": f"配粉 ML 调用失败：{safe_err}"}
             msg = outcome["message"]
             avail = False
+            data_quality = "unavailable"
+            gaps = [msg]
             sample_size = 0
         duration_ms = int((time.monotonic() - t0) * 1000)
         calls.append(
@@ -1564,10 +1641,10 @@ def run_tool_calling_agent(
                 "source": "real_powder_ml",
                 "source_label": "真实配粉看板 ML 模型",
                 "sample_size": sample_size,
-                "data_quality": "ok" if avail else "unavailable",
+                "data_quality": data_quality,
                 "available": avail,
                 "message": msg,
-                "gaps": [],
+                "gaps": gaps,
                 "duration_ms": duration_ms,
                 "result": outcome,
             }
@@ -2022,8 +2099,13 @@ def run_tool_calling_agent(
         "thread_id": thread_id,
     }
     state["risks"] = _build_risks(state)
-    # 若本次调用了 predict_quality_ml 且未产生对应风险条目（或定向查单机），把 ML 检出的高风险/漂移机台直接装配为聚焦风险项
-    if ml_outcome and ml_outcome.get("ok") and (ml_outcome.get("top_alerts") or []):
+    # 若本次调用了 predict_quality_ml 且快照新鲜有效（不可将过期历史快照作为新增风险入账），把 ML 检出机台装配为聚焦风险项
+    if (
+        ml_outcome
+        and ml_outcome.get("ok")
+        and ml_outcome.get("can_ingest_as_new_risk")
+        and (ml_outcome.get("top_alerts") or [])
+    ):
         ml_alerts = list(ml_outcome.get("top_alerts") or [])
         equip_f = (ml_outcome.get("equip_filter") or "").strip().lower()
         ml_risks: list[dict[str, Any]] = []
@@ -2031,6 +2113,14 @@ def run_tool_calling_agent(
             lvl = al.get("risk_level") or "medium"
             sev = "high" if lvl == "high" else ("medium" if lvl == "medium" else "low")
             sigs = [str(s) for s in (al.get("signals") or []) if s]
+            p50_v = al.get("pred_next_fmin_p50")
+            p15_v = al.get("pred_next_fmin_p15")
+            pred_disp = f"{p50_v} / {p15_v} g" if (p50_v is not None and p15_v is not None) else "未建模（仅漂移监控）"
+            fallback_ev = (
+                f"下卡保守下界 {p15_v}g（LSL {al.get('spec_low')}g）"
+                if p15_v is not None
+                else f"最近最弱点 {al.get('latest_f_min')}g（LSL {al.get('spec_low')}g）"
+            )
             ml_risks.append(
                 {
                     "title": f"{al.get('equip_id')}（{al.get('check_item')}）{al.get('risk_level_label') or '过程漂移风险'}",
@@ -2041,11 +2131,11 @@ def run_tool_calling_agent(
                     "severity": sev,
                     "severity_label": {"high": "高", "medium": "中", "low": "低"}.get(sev, "中"),
                     "rule_label": "过程预测与漂移预警",
-                    "evidence": "；".join(sigs[:2]) if sigs else f"下卡保守下界 {al.get('pred_next_fmin_p15')}g（LSL {al.get('spec_low')}g）",
+                    "evidence": "；".join(sigs[:2]) if sigs else fallback_ev,
                     "evidence_points": [
                         {"label": "风险评分", "value": f"{al.get('risk_score')} 分"},
                         {"label": "最近实测最低值", "value": f"{al.get('latest_f_min')} g"},
-                        {"label": "下卡预测 / 保守下界", "value": f"{al.get('pred_next_fmin_p50')} / {al.get('pred_next_fmin_p15')} g"},
+                        {"label": "下卡预测 / 保守下界", "value": pred_disp},
                         {"label": "规格下限 (LSL)", "value": f"≥ {al.get('spec_low')} g"},
                         {"label": "过程累计偏移", "value": f"{al.get('cusum_lower')}σ"},
                     ],
@@ -2108,6 +2198,18 @@ def run_tool_calling_agent(
     state["model_note"] = "由大模型根据本次提问动态选择工具、组织报告章节并撰写结论；所有数值、风险信号与图表均来自确定性工具实测计算。"
 
     report = _build_report(state)
+    if ml_outcome and not ml_outcome.get("can_ingest_as_new_risk"):
+        ml_lim = (
+            ml_outcome.get("data_status_message")
+            or ml_outcome.get("message")
+            or "过程预测快照非新鲜有效状态，历史告警未计入新增风险。"
+        )
+        lims = list(report.get("limitations") or [])
+        if ml_lim not in lims:
+            lims.append(ml_lim)
+            report["limitations"] = lims
+            if isinstance(report.get("conclusion"), dict):
+                report["conclusion"]["limitations"] = lims
     formal_title = llm_title or _formal_fallback_title(norm_scenario, task)
     if isinstance(report.get("header"), dict):
         report["header"]["name"] = formal_title
@@ -2143,8 +2245,8 @@ def run_tool_calling_agent(
                 "items": [
                     {"key": "risk_score", "label": "综合风险评分", "value": f"{top.get('risk_score')} 分", "kind": "text"},
                     {"key": "latest_f_min", "label": "最近实测最低值", "value": f"{top.get('latest_f_min')} g", "kind": "text"},
-                    {"key": "pred_p50", "label": "下卡预测力值", "value": f"{top.get('pred_next_fmin_p50')} g", "kind": "text"},
-                    {"key": "pred_p15", "label": "保守下界", "value": f"{top.get('pred_next_fmin_p15')} g", "kind": "text"},
+                    {"key": "pred_p50", "label": "下卡预测力值", "value": f"{top.get('pred_next_fmin_p50')} g" if top.get("pred_next_fmin_p50") is not None else "未建模", "kind": "text"},
+                    {"key": "pred_p15", "label": "保守下界", "value": f"{top.get('pred_next_fmin_p15')} g" if top.get("pred_next_fmin_p15") is not None else "未建模", "kind": "text"},
                     {"key": "spec_low", "label": "规格下限 (LSL)", "value": f"≥ {top.get('spec_low')} g", "kind": "text"},
                     {"key": "cusum", "label": "过程累计偏移", "value": f"{top.get('cusum_lower')}σ", "kind": "text"},
                 ]

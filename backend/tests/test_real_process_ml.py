@@ -24,9 +24,10 @@ from app.core.ml.real_dataset import (
 from app.main import app
 
 
-def _make_realistic_records(n_per_item: int = 120) -> list[dict[str, Any]]:
+def _make_realistic_records(n_per_item: int = 120, *, anchor_end: datetime | None = None) -> list[dict[str, Any]]:
     rng = np.random.default_rng(42)
-    base_ts = datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc)
+    end_ts = (anchor_end or datetime.now(timezone.utc)) - timedelta(hours=1)
+    base_ts = end_ts - timedelta(hours=(n_per_item - 1) * 1.5)
     records: list[dict[str, Any]] = []
     specs = {
         "WP100g": (10.5, 6.0, "HA6(Ф25μm)-1000m"),
@@ -186,7 +187,14 @@ def test_train_forecast_and_ml_api_end_to_end(tmp_path: Path, monkeypatch: pytes
 
     # 验证 HTTP API /api/ml/status 与 /api/ml/forecast
     real_dataset.snapshot_path().write_text(
-        __import__("json").dumps({"records": recs, "fetched_at": "2026-12-02T00:00:00Z"}),
+        __import__("json").dumps(
+            {
+                "records": recs,
+                "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "complete": True,
+                "partial": False,
+            }
+        ),
         encoding="utf-8",
     )
     client = TestClient(app)
@@ -358,3 +366,374 @@ def test_dynamic_report_markdown_parser_preserves_sections_and_tables():
     assert "建议措施" not in parsed["body_markdown"]
     assert _formal_fallback_title("led", "请排查机台 G02022474 的 BS250G 异常") == "G02022474（BS250G）专项排查报告"
     assert _formal_fallback_title("led", "为机台 G02022474（BS250G）生成标准 8D 异常报告初稿") == "G02022474（BS250G） 8D 异常报告初稿"
+
+
+def test_missing_machine_fallback_and_unknown_equip_isolation():
+    import pandas as pd
+
+    for bad_m in (None, float("nan"), np.nan, pd.NA, "", "   ", "nan", "None", "<NA>"):
+        assert normalize_primary_equip(bad_m, " , nan, G20#，G13#, ") == "G20#"
+        assert normalize_primary_equip(bad_m, None) == "UNKNOWN"
+        assert normalize_primary_equip(bad_m, pd.NA) == "UNKNOWN"
+
+    now = datetime.now(timezone.utc)
+    recs = []
+    # 6 条无法辨识机台的记录 + 6 条通过 produce_desc 回退到 G20# 的记录
+    for i in range(6):
+        ts = (now - timedelta(hours=12 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recs.append(
+            {
+                "id": f"unk-{i}",
+                "check_time": ts,
+                "check_item": "BS5KG",
+                "force": 500.0 + i * 20.0,
+                "force_values": [480.0 + i * 20.0, 520.0 + i * 20.0],
+                "min_ok_value": 200.0,
+                "test_standard": "200",
+                "result": "Pass,Pass",
+                "part_model": "FM-4012WS-A",
+                "machine_name": pd.NA if i % 2 == 0 else float("nan"),
+                "produce_desc": None if i % 2 == 0 else "nan, ,",
+            }
+        )
+        recs.append(
+            {
+                "id": f"fb-{i}",
+                "check_time": ts,
+                "check_item": "BS5KG",
+                "force": 600.0 + i * 10.0,
+                "force_values": [580.0 + i * 10.0, 620.0 + i * 10.0],
+                "min_ok_value": 200.0,
+                "test_standard": "200",
+                "result": "Pass,Pass",
+                "part_model": "FM-4012WS-A",
+                "machine_name": pd.NA if i % 2 == 0 else "",
+                "produce_desc": " , G20#, G13#,",
+            }
+        )
+
+    df = build_feature_frame(recs)
+    unk = df[df["equip_id"] == "UNKNOWN"]
+    assert len(unk) == 6
+    assert (unk["equip_known"] == False).all()  # noqa: E712
+    # 未知机台不得混成同一台计算任何 eq_* 历史或漂移特征
+    for col in ("eq_prev_force", "eq_r5_force", "eq_r5_std", "eq_ewma_f_min", "eq_hours_since_prev"):
+        assert unk[col].isna().all(), f"{col} 不应为未知机台计算跨记录历史特征"
+
+    known = df[df["equip_id"] == "G20#"].sort_values("ts").reset_index(drop=True)
+    assert len(known) == 6
+    assert known["equip_known"].all()
+    assert known.loc[1, "eq_prev_force"] == pytest.approx(known.loc[0, "force_val"])
+
+    fc = process_ml.run_live_ml_forecast(records=recs, check_item="BS5KG", top_k=10)
+    assert fc["unknown_equip_record_count"] == 6
+    assert all(r["equip_id"] != "UNKNOWN" for r in fc["records"])
+    assert [r["equip_id"] for r in fc["records"]] == ["G20#"]
+    # 无训练模型时不能把原始实测值伪装成预测输出，也不能标成“过程平稳”
+    assert fc["records"][0]["model_used"] is False
+    assert fc["records"][0]["pred_next_fmin_p50"] is None
+    assert fc["records"][0]["pred_next_fmin_p15"] is None
+    assert "过程平稳" not in fc["records"][0]["risk_level_label"]
+    assert fc["can_judge_calm"] is False
+
+
+def test_process_ml_freshness_guards_and_scheduler_no_false_calm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    from app.core import scheduler
+    from app.db import copilot as conv_store
+
+    mode = {"source": "mock"}
+
+    def _fake_settings() -> Settings:
+        return Settings(
+            data_source=mode["source"],
+            data_dir=tmp_path,
+            models_dir=tmp_path / "models",
+            prediction_db=tmp_path / "pred.sqlite",
+            auth_mode="off",
+        )
+
+    for target in (
+        "app.config.get_settings",
+        "app.db.predictions.get_settings",
+        "app.core.ml.real_dataset.get_settings",
+        "app.core.ml.process_ml.get_settings",
+        "app.core.auth.get_settings",
+    ):
+        monkeypatch.setattr(target, _fake_settings)
+
+    # 1) 模拟模式无缓存：绝不打真实接口
+    real_fetch_called = {"n": 0}
+
+    def _forbid_fetch(*args, **kwargs):
+        real_fetch_called["n"] += 1
+        raise AssertionError("模拟模式绝不可调用真实 MOM 刷新接口")
+
+    monkeypatch.setattr(process_ml, "fetch_real_mom_snapshot", _forbid_fetch)
+    fc_empty = process_ml.run_live_ml_forecast(top_k=10)
+    assert fc_empty["data_status"] == "no_valid_data"
+    assert fc_empty["can_judge_calm"] is False
+    assert real_fetch_called["n"] == 0
+
+    # 训练模型供后续边界验证
+    fresh_recs = _make_realistic_records(90)
+    process_ml.train_real_process_models(records=fresh_recs)
+
+    # 2) 模拟模式过期缓存：返回过期状态，不打真实接口，且调度器不可判平稳跳过
+    stale_time = (datetime.now(timezone.utc) - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_recs = _make_realistic_records(90, anchor_end=datetime.now(timezone.utc) - timedelta(hours=72))
+    real_dataset.snapshot_path().write_text(
+        json.dumps({"records": stale_recs, "fetched_at": stale_time, "complete": True}),
+        encoding="utf-8",
+    )
+    fc_stale_mock = process_ml.run_live_ml_forecast(top_k=10)
+    assert fc_stale_mock["data_status"] == "stale"
+    assert fc_stale_mock["is_stale"] is True
+    assert fc_stale_mock["can_judge_calm"] is False
+    assert fc_stale_mock["can_ingest_as_new_risk"] is False
+    assert real_fetch_called["n"] == 0
+
+    captured_jobs: list[dict[str, Any]] = []
+    monkeypatch.setattr("app.core.agent.jobs.start_job", lambda req, on_complete=None: captured_jobs.append(req) or {"job_id": f"j-{len(captured_jobs)}", "status": "running"})
+
+    t_stale = conv_store.create_scheduled_task(
+        {"name": "过期不跳过", "scenario": "led", "instruction": "常规巡检", "ml_radar_trigger": True, "ml_min_risk_score": 95.0}
+    )
+    res_stale = scheduler.execute_task(t_stale["id"], reason="manual")
+    assert res_stale["job"] is not None
+    assert res_stale["ml_radar"]["fallback"] is True
+    assert res_stale["ml_radar"]["data_status"] == "stale"
+    with scheduler._RUN_GUARD:
+        scheduler._RUNNING_TASKS.discard(t_stale["id"])
+
+    # 3) 未来时间超时钟容差 -> incomplete（不可当作新鲜/平稳）
+    future_time = (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    real_dataset.snapshot_path().write_text(
+        json.dumps({"records": fresh_recs, "fetched_at": future_time, "complete": True}),
+        encoding="utf-8",
+    )
+    fc_future = process_ml.run_live_ml_forecast(top_k=10)
+    assert fc_future["data_status"] == "incomplete"
+    assert fc_future["can_judge_calm"] is False
+
+    # 4) 全局最新一条不能掩盖旧机台：单机超期从当前告警排除并明确计数
+    mixed_recs = [r for r in fresh_recs if not (r["check_item"] == "WP100g" and r["machine_name"] == "EQ-04")]
+    old_eq4 = [r for r in stale_recs if r["check_item"] == "WP100g" and r["machine_name"] == "EQ-04"]
+    fc_mixed = process_ml.run_live_ml_forecast(records=mixed_recs + old_eq4, check_item="WP100g", top_k=10)
+    assert fc_mixed["stale_excluded_machines"] == 1
+    assert all(r["equip_id"] != "EQ-04" for r in fc_mixed["records"])
+
+    # 5) 指定机台过滤无结果 -> 不可判平稳
+    fc_no_hit = process_ml.run_live_ml_forecast(records=fresh_recs, equip_id="NO-SUCH-EQ", top_k=10)
+    assert fc_no_hit["total_machines"] == 0
+    assert fc_no_hit["can_judge_calm"] is False
+
+    # 6) 真实模式过期 -> 尝试只读刷新；刷新失败返回脱敏错误 + 过期历史数据
+    mode["source"] = "real"
+    real_dataset.snapshot_path().write_text(
+        json.dumps({"records": stale_recs, "fetched_at": stale_time, "complete": True}),
+        encoding="utf-8",
+    )
+
+    def _fail_real_fetch(*args, **kwargs):
+        raise RuntimeError("GET http://192.0.2.1:8080/mock-upstream/pull-force failed Authorization: Bearer secret-token-123")
+
+    monkeypatch.setattr(process_ml, "fetch_real_mom_snapshot", _fail_real_fetch)
+    fc_real_fail = process_ml.run_live_ml_forecast(top_k=10)
+    assert fc_real_fail["data_status"] == "stale"
+    assert fc_real_fail["refresh_attempted"] is True
+    assert fc_real_fail["refresh_succeeded"] is False
+    assert "192.0.2.1" not in (fc_real_fail["refresh_error"] or "")
+    assert "secret-token-123" not in (fc_real_fail["refresh_error"] or "")
+    assert len(fc_real_fail["records"]) > 0
+
+    # 6b) sanitize_error_message 对 Authorization/Bearer、带引号 JSON 密钥、Cookie 一律返回通用安全提示，不透传任何秘密
+    for raw_err, secret_needle in (
+        ("Authorization: Bearer eyJhbGciOi.fake-jwt-payload", "fake-jwt-payload"),
+        ('{"password": "my-quoted-password-99", "code": 401}', "my-quoted-password-99"),
+        ("Set-Cookie: qai_session=sess-secret-888; HttpOnly", "sess-secret-888"),
+        ('{"api_key": "sk-test-777"}', "sk-test-777"),
+    ):
+        safe_msg = real_dataset.sanitize_error_message(RuntimeError(raw_err))
+        assert secret_needle not in safe_msg
+        assert "敏感明细" in safe_msg
+
+    # 7) 真实模式刷新若某工序中断/空，不覆盖已有完整缓存
+    complete_marker = {"records": fresh_recs, "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "complete": True}
+    real_dataset.snapshot_path().write_text(json.dumps(complete_marker), encoding="utf-8")
+
+    class _PartialProv:
+        source = "real"
+        source_label = "真实 MOM（只读）"
+
+        def list_pull_force(self, *, process_type, current=1, size=100):
+            from types import SimpleNamespace
+
+            if process_type == 1:
+                return SimpleNamespace(connected=True, total=3, records=fresh_recs[:3], message="ok")
+            return SimpleNamespace(connected=False, total=0, records=[], message="http://192.0.2.1:8080/mock-upstream timeout")
+
+    partial_res = real_dataset.fetch_real_mom_snapshot(pages_per_process=1, pb_pages=1, provider=_PartialProv(), save_cache=True)
+    assert partial_res["complete"] is False
+    assert "PB" in partial_res["missing_processes"]
+    assert partial_res["cache_preserved"] is True
+    # 完整缓存未被覆盖
+    saved_after = real_dataset.load_cached_snapshot()
+    assert saved_after is not None and len(saved_after["records"]) == len(fresh_recs)
+
+    # 8) 真实工序数据不完整时禁止训练覆盖旧模型
+    monkeypatch.setattr(process_ml, "fetch_real_mom_snapshot", real_dataset.fetch_real_mom_snapshot)
+    with pytest.raises(RuntimeError, match="不完整"):
+        process_ml.train_real_process_models(refresh_snapshot=True, pages_per_process=1, provider=_PartialProv())
+
+    # 9) 仅重训部分检验项时，未参与本次训练的旧 artifact（如 BS5KG）不得冒充已训练模型；
+    #    且当 summary 带有 training_run_id 时，缺失 training_run_id 的旧 artifact 也必须拒绝（仅旧摘要无 run_id 时兼容）
+    only_wp_recs = [r for r in fresh_recs if r["check_item"] == "WP100g"]
+    partial_summary = process_ml.train_real_process_models(records=only_wp_recs)
+    assert "WP100g" in partial_summary["models"]
+    assert "BS5KG" in partial_summary["skipped"]
+    assert process_ml._load_artifact("BS5KG", summary=partial_summary) is None
+
+    import joblib
+
+    legacy_wp = dict(joblib.load(process_ml._artifact_path("WP100g")))
+    legacy_wp.pop("training_run_id", None)
+    joblib.dump(legacy_wp, process_ml._artifact_path("WP100g"))
+    assert process_ml._load_artifact("WP100g", summary=partial_summary) is None
+    legacy_summary = {k: v for k, v in partial_summary.items() if k != "training_run_id"}
+    assert process_ml._load_artifact("WP100g", summary=legacy_summary) is not None
+
+    # 恢复带 run_id 的 WP100g artifact 继续校验部分缺模型预测行为
+    legacy_wp["training_run_id"] = partial_summary["training_run_id"]
+    joblib.dump(legacy_wp, process_ml._artifact_path("WP100g"))
+    fc_partial_model = process_ml.run_live_ml_forecast(records=fresh_recs, top_k=20)
+    bs5_rows = [r for r in fc_partial_model["records"] if r["check_item"] == "BS5KG"]
+    assert bs5_rows and all(r["model_used"] is False and r["pred_next_fmin_p50"] is None for r in bs5_rows)
+    assert fc_partial_model["can_judge_calm"] is False
+
+
+def test_patrol_and_tool_agent_block_stale_risks_and_no_none_percent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    from app.config import get_settings
+    from app.core.agent.patrol import run_patrol_workflow
+    from app.core.agent.tool_agent import run_tool_calling_agent
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("DATA_SOURCE", "mock")
+    monkeypatch.setenv("AUTH_MODE", "off")
+    monkeypatch.setenv("MOCK_MOM_DB", str(data_dir / "mock_mom.sqlite"))
+    monkeypatch.setenv("PREDICTION_DB", str(data_dir / "predictions.sqlite"))
+    monkeypatch.setenv("MODELS_DIR", str(data_dir / "models"))
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(data_dir / "artifacts"))
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_BASE_URL", "http://192.0.2.1:9999/mock-llm/v1")
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+    get_settings.cache_clear()
+
+    from scripts.init_mock_mom import main as init_main
+    import sys
+
+    old_argv = sys.argv
+    sys.argv = ["init_mock_mom", "--pull-n", "60", "--seed", "42"]
+    try:
+        init_main()
+    finally:
+        sys.argv = old_argv
+
+    stale_fc = {
+        "trained": True,
+        "model_available": True,
+        "data_status": "stale",
+        "data_status_label": "历史快照已过期",
+        "data_status_message": "历史快照已过期（距今 72 小时），不可作为新增风险入账",
+        "is_stale": True,
+        "can_ingest_as_new_risk": False,
+        "snapshot_fetched_at": "2026-12-01T00:00:00Z",
+        "total_machines": 1,
+        "high_risk_count": 1,
+        "active_high_risk_count": 1,
+        "medium_risk_count": 0,
+        "dismissed_recent_count": 0,
+        "records": [
+            {
+                "equip_id": "STALE-EQ-99",
+                "check_item": "WP100g",
+                "part_model": "LED-X",
+                "sample_count": 10,
+                "latest_f_min": 5.1,
+                "spec_low": 6.0,
+                "pred_next_fmin_p50": 5.2,
+                "pred_next_fmin_p15": 4.9,
+                "risk_score": 88.0,
+                "risk_level": "high",
+                "risk_level_label": "高风险预警",
+                "cusum_lower": 4.2,
+                "signals": ["历史过期测试告警"],
+                "is_recent_dismissed": False,
+            }
+        ],
+    }
+    monkeypatch.setattr("app.core.ml.process_ml.run_live_ml_forecast", lambda **kwargs: stale_fc)
+
+    # 1) patrol.py：过期快照绝不能把 STALE-EQ-99 写入 risks
+    monkeypatch.setenv("LLM_API_KEY", "")
+    get_settings.cache_clear()
+    patrol_res = run_patrol_workflow(scenario="led", task="每日巡检", thread_id="th-stale-patrol")
+    assert not any(r.get("object") == "STALE-EQ-99" for r in patrol_res["risks"])
+    ml_call = next(c for c in patrol_res["tool_calls"] if c["tool"] == "predict_quality_ml")
+    assert ml_call["data_quality"] == "stale"
+
+    # 2) tool_agent.py：过期 ML 不入账为 risks；缺 BOM 配粉查询消息不出现 None%
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        "app.core.ml.powder_ml.recommend_powder_recipe",
+        lambda **kwargs: {
+            "recommendation_source": "insufficient_info",
+            "recommendation_source_label": "资料不足（待补充 BOM）",
+            "is_sufficient": False,
+            "predicted_pg_ratio_pct": None,
+            "predicted_red_share_pct": None,
+            "missing_fields": ["chip_spec", "holder_size", "glue_family"],
+            "missing_field_details": [{"field": "chip_spec", "label": "芯片规格", "hint": "..."}],
+            "similar_recipes": [],
+            "hint": "缺少芯片规格、支架结构、胶水系列，暂不估算",
+        },
+    )
+    step = {"n": 0}
+
+    def _fake_turn(**kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            return {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "predict_quality_ml", "arguments": "{}"}},
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "predict_powder_ml",
+                            "arguments": json.dumps({"mode": "recommend", "product_type": "NEW-UNKNOWN-999"}),
+                        },
+                    },
+                ],
+            }
+        return {
+            "content": "报告标题：过期快照与缺资料降级说明\n\n## 核心定性\n- 过程快照已过期未计入新增风险；配粉缺 BOM 暂不估算。\n\n## 建议措施\n- 刷新快照并补充 BOM。",
+            "finish_reason": "stop",
+            "tool_calls": [],
+        }
+
+    monkeypatch.setattr("app.core.agent.tool_agent.chat_completion_turn", _fake_turn)
+    ta_res = run_tool_calling_agent(scenario="led", task="排查高风险并查新型号配粉", thread_id="th-stale-ta")
+    assert not any(r.get("object") == "STALE-EQ-99" for r in ta_res["risks"])
+    powder_call = next(c for c in ta_res["tool_calls"] if c["tool"] == "predict_powder_ml")
+    assert "None%" not in (powder_call.get("message") or "")
+    assert "缺少" in (powder_call.get("message") or "")
+    get_settings.cache_clear()
