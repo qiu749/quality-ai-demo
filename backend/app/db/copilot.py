@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from app.db.engine import add_missing_columns as _engine_add_cols
@@ -1220,6 +1220,184 @@ def risk_overview() -> dict[str, Any]:
             "tracking_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE status = 'tracking'"),
             "high_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE severity = 'high'"),
             "closed_count": count("SELECT COUNT(*) AS n FROM risk_events WHERE status = 'closed'"),
+        }
+    finally:
+        conn.close()
+
+
+_DASHBOARD_SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
+_DASHBOARD_SEVERITY_ORDER_SQL = (
+    "CASE LOWER(COALESCE(severity, '')) "
+    "WHEN 'high' THEN 3 "
+    "WHEN 'medium' THEN 2 "
+    "WHEN 'low' THEN 1 "
+    "ELSE 0 END"
+)
+
+
+def _dashboard_risk(row: dict[str, Any]) -> dict[str, Any]:
+    from app.timeutil import SHANGHAI, parse_utc, to_shanghai_iso
+
+    item = _public_risk(row)
+    item["first_seen_at_shanghai"] = to_shanghai_iso(item.get("first_seen_at"))
+    item["last_seen_at_shanghai"] = to_shanghai_iso(item.get("last_seen_at"))
+    dt_first = parse_utc(item.get("first_seen_at"))
+    item["first_seen_day"] = dt_first.astimezone(SHANGHAI).strftime("%Y-%m-%d") if dt_first else None
+    return item
+
+
+def risk_dashboard(
+    scenario: str,
+    *,
+    day: str | None = None,
+    priority_limit: int = 8,
+    day_limit: int = 20,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    from app.timeutil import SHANGHAI, parse_utc, to_shanghai_iso, to_utc_z
+
+    norm_scenario = (scenario or "").strip().lower()
+    p_limit = max(1, min(int(priority_limit or 8), 50))
+    d_limit = max(1, min(int(day_limit or 20), 100))
+
+    now_utc = parse_utc(now) if now is not None else datetime.now(timezone.utc)
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    now_sh = now_utc.astimezone(SHANGHAI)
+    today_sh = now_sh.date()
+    start_date_sh = today_sh - timedelta(days=29)
+    trend_dates = [start_date_sh + timedelta(days=offset) for offset in range(30)]
+    trend_counts: dict[date, int] = {d: 0 for d in trend_dates}
+
+    selected_day_str: str | None = None
+    target_day: date | None = None
+    if day:
+        target_day = date.fromisoformat(day)
+        selected_day_str = target_day.isoformat()
+
+    conn = connect()
+    try:
+        _ensure(conn)
+        agg = conn.execute(
+            """SELECT
+                   COUNT(*) AS total_count,
+                   SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                   SUM(CASE WHEN status = 'tracking' THEN 1 ELSE 0 END) AS tracking_count,
+                   SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed_count,
+                   SUM(CASE WHEN COALESCE(status, '') != 'closed' THEN 1 ELSE 0 END) AS open_count,
+                   SUM(CASE WHEN COALESCE(status, '') != 'closed' AND LOWER(COALESCE(severity, '')) = 'high' THEN 1 ELSE 0 END) AS open_high_count
+               FROM risk_events
+               WHERE scenario = ?""",
+            (norm_scenario,),
+        ).fetchone()
+
+        total_count = int(agg["total_count"] or 0) if agg else 0
+        pending_count = int(agg["pending_count"] or 0) if agg else 0
+        tracking_count = int(agg["tracking_count"] or 0) if agg else 0
+        closed_count = int(agg["closed_count"] or 0) if agg else 0
+        open_count = int(agg["open_count"] or 0) if agg else 0
+        open_high_count = int(agg["open_high_count"] or 0) if agg else 0
+
+        trend_lower_bound = (
+            (start_date_sh - timedelta(days=1)).isoformat()
+            if start_date_sh > date.min
+            else date.min.isoformat()
+        )
+        ts_rows = conn.execute(
+            "SELECT first_seen_at FROM risk_events WHERE scenario = ? AND first_seen_at >= ?",
+            (norm_scenario, trend_lower_bound),
+        ).fetchall()
+        for row in ts_rows:
+            dt_utc = parse_utc(row["first_seen_at"])
+            if dt_utc is None:
+                continue
+            d_sh = dt_utc.astimezone(SHANGHAI).date()
+            if d_sh in trend_counts:
+                trend_counts[d_sh] += 1
+
+        daily_trend = [
+            {
+                "date": d.isoformat(),
+                "label": d.strftime("%m-%d"),
+                "count": trend_counts[d],
+            }
+            for d in trend_dates
+        ]
+        today_new_count = trend_counts[today_sh]
+        trend_7d_total = sum(item["count"] for item in daily_trend[-7:])
+        trend_30d_total = sum(item["count"] for item in daily_trend)
+
+        priority_rows = conn.execute(
+            f"""SELECT * FROM risk_events
+                WHERE scenario = ? AND COALESCE(status, '') != 'closed'
+                ORDER BY {_DASHBOARD_SEVERITY_ORDER_SQL} DESC, last_seen_at DESC, first_seen_at DESC, id ASC
+                LIMIT ?""",
+            (norm_scenario, p_limit),
+        ).fetchall()
+        priority_events = [_dashboard_risk(dict(r)) for r in priority_rows]
+
+        day_events: list[dict[str, Any]] = []
+        day_total = 0
+        if target_day is not None:
+            day_lo = (target_day - timedelta(days=1)).isoformat() if target_day > date.min else date.min.isoformat()
+            if target_day <= date.max - timedelta(days=2):
+                day_hi = (target_day + timedelta(days=2)).isoformat()
+                cand_rows = conn.execute(
+                    f"""SELECT * FROM risk_events
+                        WHERE scenario = ? AND first_seen_at >= ? AND first_seen_at < ?
+                        ORDER BY {_DASHBOARD_SEVERITY_ORDER_SQL} DESC, first_seen_at DESC, last_seen_at DESC, id ASC""",
+                    (norm_scenario, day_lo, day_hi),
+                ).fetchall()
+            else:
+                cand_rows = conn.execute(
+                    f"""SELECT * FROM risk_events
+                        WHERE scenario = ? AND first_seen_at >= ?
+                        ORDER BY {_DASHBOARD_SEVERITY_ORDER_SQL} DESC, first_seen_at DESC, last_seen_at DESC, id ASC""",
+                    (norm_scenario, day_lo),
+                ).fetchall()
+            matched_rows: list[tuple[int, float, float, str, dict[str, Any]]] = []
+            for row in cand_rows:
+                row_dict = dict(row)
+                dt_first = parse_utc(row_dict.get("first_seen_at"))
+                if dt_first is None or dt_first.astimezone(SHANGHAI).date() != target_day:
+                    continue
+                dt_last = parse_utc(row_dict.get("last_seen_at")) or dt_first
+                sev_rank = _DASHBOARD_SEVERITY_RANK.get(str(row_dict.get("severity") or "").lower(), 0)
+                matched_rows.append(
+                    (-sev_rank, -dt_first.timestamp(), -dt_last.timestamp(), str(row_dict.get("id") or ""), row_dict)
+                )
+            matched_rows.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+            day_total = len(matched_rows)
+            day_events = [_dashboard_risk(entry[4]) for entry in matched_rows[:d_limit]]
+
+        return {
+            "scenario": norm_scenario,
+            "scenario_label": _SCENARIO_LABEL.get(norm_scenario, norm_scenario),
+            "timezone": "Asia/Shanghai",
+            "today": today_sh.isoformat(),
+            "generated_at": to_utc_z(now_utc),
+            "generated_at_shanghai": to_shanghai_iso(now_utc),
+            "summary": {
+                "today_new_count": today_new_count,
+                "pending_count": pending_count,
+                "tracking_count": tracking_count,
+                "open_high_count": open_high_count,
+                "open_count": open_count,
+                "closed_count": closed_count,
+                "total_count": total_count,
+                "trend_7d_total": trend_7d_total,
+                "trend_30d_total": trend_30d_total,
+            },
+            "priority_events": priority_events,
+            "priority_total": open_count,
+            "priority_limit": p_limit,
+            "priority_has_more": open_count > len(priority_events),
+            "daily_trend": daily_trend,
+            "selected_day": selected_day_str,
+            "day_events": day_events,
+            "day_total": day_total,
+            "day_limit": d_limit,
+            "day_has_more": day_total > len(day_events),
         }
     finally:
         conn.close()

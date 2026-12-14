@@ -9,22 +9,28 @@ import {
   compactConversation,
   getAnalysisJob,
   getConversationContext,
+  getRiskDashboard,
   listSkills,
   respondAnalysisJob,
   retryAnalysisJob,
+  type RiskDashboardData,
+  type RiskDashboardEvent,
+  type RiskDashboardSummary,
 } from '../api/client'
 import HitlPrompt from '../components/HitlPrompt.vue'
 import ReportRenderer from '../components/report/ReportRenderer.vue'
 import ToolActivity from '../components/ToolActivity.vue'
 import LoadingState from '../components/ui/LoadingState.vue'
+import RiskTrendPanel from '../components/workbench/RiskTrendPanel.vue'
+import { authEnabled, authenticated, authLoaded, canAccessScenario, hasPerm } from '../stores/auth'
 import { registerPageCommands } from '../stores/commands'
 import {
   currentScene,
+  healthState,
   pendingWorkbenchAction,
   refreshWorkspacePulse,
   setPageBreadcrumb,
   setRunningAnalysis,
-  workspacePulse,
 } from '../stores/context'
 import {
   commitDraftIfNeeded,
@@ -38,7 +44,7 @@ import {
   pendingPrompt,
   refreshConversations,
 } from '../stores/session'
-import { showToast } from '../stores/undo'
+import { scheduleUndoable, showToast } from '../stores/undo'
 
 type RangeKey = '24h' | '7d' | 'custom'
 type JobStatus = '' | 'queued' | 'running' | 'waiting_input' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
@@ -106,6 +112,8 @@ const activeJobId = ref('')
 const activePolls = new Map<string, number>()
 const activeStreams = new Map<string, EventSource>()
 const threadWrapRef = ref<HTMLElement | null>(null)
+const landingScrollRef = ref<HTMLElement | null>(null)
+const landingComposerRef = ref<HTMLElement | null>(null)
 const landingTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const followTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const route = useRoute()
@@ -117,6 +125,173 @@ const turnsCache = new Map<string, Turn[]>()
 const jobOwners = new Map<string, { sessionId: string; turnId: string }>()
 const showScrollBottom = ref(false)
 const slashActiveIdx = ref(0)
+
+// Workbench dashboard state (landing view)
+type DashboardStatus = 'loading' | 'ready' | 'forbidden' | 'error'
+type KpiKey = 'today_new_count' | 'pending_count' | 'tracking_count' | 'open_high_count'
+
+const dashboardStatus = ref<DashboardStatus>('loading')
+const dashboardData = ref<RiskDashboardData | null>(null)
+const dashboardError = ref('')
+const dashboardRefreshing = ref(false)
+const selectedDay = ref<string | null>(null)
+const dayEvents = ref<RiskDashboardEvent[]>([])
+const dayTotal = ref(0)
+const dayHasMore = ref(false)
+const dayLoading = ref(false)
+const dayError = ref('')
+const lastAutoFilledPrompt = ref('')
+const appendedRiskSnippet = ref('')
+const composerHighlighted = ref(false)
+const changedKpis = ref<Partial<Record<KpiKey, boolean>>>({})
+
+let dashboardReqSeq = 0
+let dashboardAbort: AbortController | null = null
+let dayReqSeq = 0
+let dayAbort: AbortController | null = null
+let nextRequestEpoch = 0
+let latestAppliedEpoch = 0
+let latestDayAppliedEpoch = 0
+let composerHighlightTimer: number | null = null
+let kpiHighlightTimer: number | null = null
+
+const canAccessLed = computed(() => canAccessScenario('led'))
+const canAccessSmt = computed(() => canAccessScenario('smt'))
+const canReadRisks = computed(() => hasPerm('risk:read'))
+
+const shanghaiDateLabel = computed(() => {
+  const raw = dashboardData.value?.today
+  try {
+    const dt = raw ? new Date(`${raw}T12:00:00+08:00`) : new Date()
+    const parts = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      weekday: 'short',
+    }).formatToParts(dt)
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || ''
+    return `${get('year')}年${get('month')}月${get('day')}日 · ${get('weekday')}`
+  } catch {
+    return raw || ''
+  }
+})
+
+const updatedTimeLabel = computed(() => {
+  const sh = dashboardData.value?.generated_at_shanghai || ''
+  if (sh.length >= 19) return `更新于 ${sh.slice(11, 19)}`
+  if (sh.length >= 16) return `更新于 ${sh.slice(11, 16)}`
+  return ''
+})
+
+const summaryMetrics = computed<RiskDashboardSummary>(() => {
+  return (
+    dashboardData.value?.summary || {
+      today_new_count: 0,
+      pending_count: 0,
+      tracking_count: 0,
+      open_high_count: 0,
+      open_count: 0,
+      closed_count: 0,
+      total_count: 0,
+      trend_7d_total: 0,
+      trend_30d_total: 0,
+    }
+  )
+})
+
+const priorityEvents = computed<RiskDashboardEvent[]>(() => dashboardData.value?.priority_events || [])
+const topPriorityRisk = computed<RiskDashboardEvent | null>(() => priorityEvents.value[0] || null)
+
+const activeFocusRisk = computed<RiskDashboardEvent | null>(() => {
+  const ctxId = investigationContext.value?.riskId
+  if (ctxId && (!investigationContext.value?.scenario || investigationContext.value.scenario === scene.value)) {
+    const hit =
+      priorityEvents.value.find((e) => e.id === ctxId) ||
+      dayEvents.value.find((e) => e.id === ctxId)
+    if (hit) return hit
+  }
+  return topPriorityRisk.value
+})
+
+interface DynamicSuggestion {
+  id: string
+  label: string
+  prompt: string
+  risk?: RiskDashboardEvent
+}
+
+const dynamicSuggestions = computed<DynamicSuggestion[]>(() => {
+  const risk = activeFocusRisk.value
+  if (dashboardStatus.value === 'ready' && risk) {
+    const obj = risk.object_display && risk.object_display !== '—' ? risk.object_display : ''
+    const checkItem = risk.check_item && risk.check_item !== risk.title ? risk.check_item : ''
+    const subject = obj || risk.title
+    const shortTitle = risk.title.length > 18 ? `${risk.title.slice(0, 18)}…` : risk.title
+    const list: DynamicSuggestion[] = []
+    if (obj && checkItem) {
+      list.push({
+        id: `dyn-margin-${risk.id}`,
+        label: `核查 ${obj} ${checkItem} 波动与裕量`,
+        prompt: `请围绕风险「${risk.title}」，重点核查对象 ${obj} 的 ${checkItem} 近期波动、离群分布及规格裕量。`,
+        risk,
+      })
+    } else {
+      list.push({
+        id: `dyn-trend-${risk.id}`,
+        label: `核查「${subject.length > 14 ? subject.slice(0, 14) + '…' : subject}」近期趋势`,
+        prompt: `请围绕风险「${risk.title}」${obj ? `（对象：${obj}）` : ''}，核查近期数据趋势、异常集中时段及样本覆盖情况。`,
+        risk,
+      })
+    }
+    list.push({
+      id: `dyn-compare-${risk.id}`,
+      label: obj ? `对比 ${obj} 与同类对象差异` : '对比同类设备与批次表现',
+      prompt: `请对比${obj ? `对象 ${obj}` : `风险「${risk.title}」涉及对象`}与同类机台/批次的质量表现，判断是否为局部工艺或设备偏移。`,
+      risk,
+    })
+    list.push({
+      id: `dyn-sop-${risk.id}`,
+      label: `对照 SOP 排查「${shortTitle}」`,
+      prompt: `请结合工艺知识库与历史案例，针对风险「${risk.title}」${obj ? `（对象：${obj}）` : ''}给出待验证原因与现场核查清单。`,
+      risk,
+    })
+    return list
+  }
+  if (scene.value === 'smt') {
+    return [
+      {
+        id: 'empty-smt-scan',
+        label: '扫描近 24 小时 SMT 潜在漂移',
+        prompt: '扫描近 24 小时 SMT 产线焊接检验记录，检查是否存在虚焊、桥连或偏位聚集趋势。',
+      },
+      {
+        id: 'empty-smt-line',
+        label: '横向对比各贴片产线合格率',
+        prompt: '按产线与设备横向对比近期 SMT 检验合格率及主要不良占比。',
+      },
+    ]
+  }
+  return [
+    {
+      id: 'empty-led-scan',
+      label: '扫描近 7 天拉力/推力规格裕量',
+      prompt: '扫描近 7 天 LED 封装拉力与推力检验数据，识别接近规格下限或波动放大的潜在风险。',
+    },
+    {
+      id: 'empty-led-equip',
+      label: '横向对比焊线/固晶机台表现',
+      prompt: '按机台与产品型号横向对比近 7 天拉力、推力均值与离散度。',
+    },
+  ]
+})
+
+const hasUnsyncedRiskPrompt = computed(() => {
+  const ctxPrompt = String(investigationContext.value?.prompt || '').trim()
+  if (!ctxPrompt) return false
+  const cur = input.value.trim()
+  return cur.length > 0 && cur !== ctxPrompt && !cur.includes(ctxPrompt)
+})
 
 const started = computed(() => turns.value.length > 0)
 const lastAssistant = computed(() => [...turns.value].reverse().find((t) => t.role === 'assistant'))
@@ -188,8 +363,9 @@ const slashCommands = computed<SlashCmd[]>(() => {
       label: '场景：LED 封装',
       desc: '切换至 LED 封装质量数据与近 7 天窗口',
       run: () => {
-        onScene('led')
-        showToast({ message: '已切换至 LED 封装场景', duration: 2000 })
+        if (onScene('led')) {
+          showToast({ message: '已切换至 LED 封装场景', duration: 2000 })
+        }
       },
     },
     {
@@ -198,8 +374,9 @@ const slashCommands = computed<SlashCmd[]>(() => {
       label: '场景：SMT 演示',
       desc: '切换至 SMT 演示数据与近 24 小时窗口',
       run: () => {
-        onScene('smt')
-        showToast({ message: '已切换至 SMT 演示场景', duration: 2000 })
+        if (onScene('smt')) {
+          showToast({ message: '已切换至 SMT 演示场景', duration: 2000 })
+        }
       },
     },
   ]
@@ -530,10 +707,482 @@ function applyCustom(): boolean {
   return true
 }
 
-function onScene(next: 'led' | 'smt') {
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function isAbortError(err: any): boolean {
+  return err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError'
+}
+
+function hasManualDraft(): boolean {
+  const cur = input.value.trim()
+  if (!cur) return false
+  return cur !== lastAutoFilledPrompt.value.trim()
+}
+
+function stripAppendedSnippetFromInput() {
+  const snippet = appendedRiskSnippet.value.trim()
+  appendedRiskSnippet.value = ''
+  if (!snippet || !input.value) return
+  if (input.value.includes(`\n${snippet}`)) {
+    input.value = input.value.replace(`\n${snippet}`, '').trimEnd()
+  } else if (input.value.includes(`${snippet}\n`)) {
+    input.value = input.value.replace(`${snippet}\n`, '').trimStart()
+  } else if (input.value.trim() === snippet) {
+    input.value = ''
+  } else if (input.value.includes(snippet)) {
+    input.value = input.value.replace(snippet, '').trim()
+  }
+}
+
+function enrichTaskWithInvestigationContext(rawText: string): string {
+  const text = rawText.trim()
+  const ctx = investigationContext.value
+  if (!text || !ctx || (!ctx.riskId && !ctx.riskTitle)) return text
+  if (ctx.scenario && ctx.scenario !== scene.value) return text
+  const riskId = ctx.riskId ? String(ctx.riskId).trim() : ''
+  if (riskId && text.includes(riskId)) return text
+  const title = ctx.riskTitle ? String(ctx.riskTitle).trim() : ''
+  const obj = ctx.object && ctx.object !== '—' && ctx.object !== title ? String(ctx.object).trim() : ''
+  const parts: string[] = []
+  if (title) parts.push(`关联风险：${title}`)
+  if (obj) parts.push(`对象：${obj}`)
+  if (riskId) parts.push(`风险编号：${riskId}`)
+  if (!parts.length) return text
+  return `${text}\n（${parts.join('；')}）`
+}
+
+function validateBeforeSend(rawText: string): boolean {
+  const text = rawText.trim()
+  if (!text || analyzing.value || sending.value) return false
+  if (rangeKey.value === 'custom' && !applyCustom()) {
+    rangeOpen.value = true
+    return false
+  }
+  return true
+}
+
+function triggerComposerHighlight() {
+  if (composerHighlightTimer != null) {
+    window.clearTimeout(composerHighlightTimer)
+    composerHighlightTimer = null
+  }
+  composerHighlighted.value = true
+  composerHighlightTimer = window.setTimeout(() => {
+    composerHighlighted.value = false
+    composerHighlightTimer = null
+  }, 680)
+}
+
+function scrollComposerIntoViewIfNeeded() {
+  const composerEl = landingComposerRef.value
+  const scrollEl = landingScrollRef.value
+  if (!composerEl || !scrollEl) return
+  const cRect = composerEl.getBoundingClientRect()
+  const sRect = scrollEl.getBoundingClientRect()
+  const fullyVisible = cRect.top >= sRect.top + 8 && cRect.bottom <= sRect.bottom - 8
+  if (!fullyVisible) {
+    composerEl.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'nearest',
+    })
+  }
+}
+
+function highlightChangedKpis(prev: RiskDashboardSummary, next: RiskDashboardSummary) {
+  const keys: KpiKey[] = ['today_new_count', 'pending_count', 'tracking_count', 'open_high_count']
+  const diff: Partial<Record<KpiKey, boolean>> = {}
+  let anyChanged = false
+  for (const k of keys) {
+    if (Number(prev[k] ?? 0) !== Number(next[k] ?? 0)) {
+      diff[k] = true
+      anyChanged = true
+    }
+  }
+  if (!anyChanged) return
+  if (kpiHighlightTimer != null) {
+    window.clearTimeout(kpiHighlightTimer)
+    kpiHighlightTimer = null
+  }
+  changedKpis.value = diff
+  kpiHighlightTimer = window.setTimeout(() => {
+    changedKpis.value = {}
+    kpiHighlightTimer = null
+  }, 640)
+}
+
+function clearTrendDay() {
+  dayReqSeq += 1
+  latestDayAppliedEpoch = 0
+  if (dayAbort) {
+    dayAbort.abort()
+    dayAbort = null
+  }
+  selectedDay.value = null
+  dayEvents.value = []
+  dayTotal.value = 0
+  dayHasMore.value = false
+  dayLoading.value = false
+  dayError.value = ''
+}
+
+function applyDashboardSnapshot(nextData: RiskDashboardData, targetScene: 'led' | 'smt', reqEpoch: number) {
+  if (reqEpoch < latestAppliedEpoch) return
+  latestAppliedEpoch = reqEpoch
+  if (dashboardData.value?.scenario === targetScene && dashboardData.value.summary) {
+    highlightChangedKpis(dashboardData.value.summary, nextData.summary)
+  }
+  dashboardData.value = nextData
+  dashboardStatus.value = 'ready'
+}
+
+async function loadDashboard(isManualRefresh = false) {
+  const targetScene = scene.value
+  const seq = ++dashboardReqSeq
+  const reqEpoch = ++nextRequestEpoch
+  if (dashboardAbort) {
+    dashboardAbort.abort()
+    dashboardAbort = null
+  }
+
+  if (!canReadRisks.value || !canAccessScenario(targetScene)) {
+    clearTrendDay()
+    dashboardData.value = null
+    dashboardStatus.value = 'forbidden'
+    dashboardError.value = !canReadRisks.value
+      ? '当前角色缺少风险看板只读权限（risk:read）'
+      : `当前账号未获授权访问「${targetScene === 'smt' ? 'SMT 演示' : 'LED 封装'}」场景`
+    dashboardRefreshing.value = false
+    return
+  }
+
+  const sameScene = dashboardData.value?.scenario === targetScene
+  const keepDay = sameScene ? selectedDay.value : null
+  const daySeqSnapshot = dayReqSeq
+  if (!sameScene) {
+    clearTrendDay()
+    latestAppliedEpoch = 0
+    dashboardData.value = null
+    dashboardStatus.value = 'loading'
+    dashboardRefreshing.value = false
+  } else if (!dashboardData.value) {
+    dashboardStatus.value = 'loading'
+    dashboardRefreshing.value = false
+  } else {
+    dashboardRefreshing.value = true
+  }
+  dashboardError.value = ''
+
+  const controller = new AbortController()
+  dashboardAbort = controller
+
+  try {
+    const res = await getRiskDashboard(
+      {
+        scenario: targetScene,
+        day: keepDay || undefined,
+        priority_limit: 8,
+        day_limit: 20,
+      },
+      controller.signal,
+    )
+    if (seq !== dashboardReqSeq || targetScene !== scene.value) return
+    if (!res.ok || !res.data) {
+      const msg = res.message || '无法加载风险工作台数据'
+      if (!sameScene || !dashboardData.value) {
+        dashboardStatus.value = 'error'
+        dashboardError.value = msg
+      } else {
+        showToast({ message: msg, tone: 'danger' })
+      }
+      return
+    }
+    applyDashboardSnapshot(res.data, targetScene, reqEpoch)
+    if (
+      keepDay &&
+      res.data.selected_day === keepDay &&
+      selectedDay.value === keepDay &&
+      daySeqSnapshot === dayReqSeq &&
+      reqEpoch >= latestDayAppliedEpoch
+    ) {
+      latestDayAppliedEpoch = reqEpoch
+      dayEvents.value = res.data.day_events || []
+      dayTotal.value = Number(res.data.day_total || 0)
+      dayHasMore.value = Boolean(res.data.day_has_more)
+      dayError.value = ''
+      dayLoading.value = false
+    }
+    if (isManualRefresh) {
+      refreshWorkspacePulse(true).catch(() => {})
+    }
+  } catch (e: any) {
+    if (isAbortError(e)) {
+      if (seq === dashboardReqSeq && targetScene === scene.value && dashboardStatus.value === 'loading') {
+        dashboardStatus.value = dashboardData.value ? 'ready' : 'error'
+        if (!dashboardData.value) dashboardError.value = '请求已取消，请重试'
+      }
+      return
+    }
+    if (seq !== dashboardReqSeq || targetScene !== scene.value) return
+    const status = e?.response?.status
+    if (status === 403) {
+      clearTrendDay()
+      dashboardData.value = null
+      dashboardStatus.value = 'forbidden'
+      dashboardError.value = e?.response?.data?.detail || e?.response?.data?.message || '当前账号无权查看该场景风险看板'
+      return
+    }
+    dashboardStatus.value = 'error'
+    dashboardError.value =
+      e?.response?.data?.message ||
+      e?.message ||
+      (healthState.ready && !healthState.connected ? '后端服务当前未连接，请恢复连接后重试' : '无法加载风险工作台数据，请稍后重试')
+  } finally {
+    if (dashboardAbort === controller) {
+      dashboardAbort = null
+    }
+    if (seq === dashboardReqSeq) {
+      dashboardRefreshing.value = false
+    }
+  }
+}
+
+async function selectTrendDay(dayStr: string) {
+  const targetScene = scene.value
+  if (!canReadRisks.value || !canAccessScenario(targetScene)) {
+    clearTrendDay()
+    dashboardData.value = null
+    dashboardStatus.value = 'forbidden'
+    dashboardError.value = !canReadRisks.value
+      ? '当前角色缺少风险看板只读权限（risk:read）'
+      : `当前账号未获授权访问「${targetScene === 'smt' ? 'SMT 演示' : 'LED 封装'}」场景`
+    return
+  }
+  const seq = ++dayReqSeq
+  const reqEpoch = ++nextRequestEpoch
+  latestDayAppliedEpoch = 0
+  if (dayAbort) {
+    dayAbort.abort()
+    dayAbort = null
+  }
+  selectedDay.value = dayStr
+  dayEvents.value = []
+  dayTotal.value = 0
+  dayHasMore.value = false
+  dayError.value = ''
+  dayLoading.value = true
+
+  const controller = new AbortController()
+  dayAbort = controller
+
+  try {
+    const res = await getRiskDashboard(
+      {
+        scenario: targetScene,
+        day: dayStr,
+        priority_limit: 8,
+        day_limit: 20,
+      },
+      controller.signal,
+    )
+    if (seq !== dayReqSeq || targetScene !== scene.value || selectedDay.value !== dayStr) return
+    if (!res.ok || !res.data) {
+      dayError.value = res.message || '无法加载当日新增事件'
+      return
+    }
+    if (reqEpoch >= latestDayAppliedEpoch) {
+      latestDayAppliedEpoch = reqEpoch
+      dayEvents.value = res.data.day_events || []
+      dayTotal.value = Number(res.data.day_total || 0)
+      dayHasMore.value = Boolean(res.data.day_has_more)
+      dayError.value = ''
+    }
+    applyDashboardSnapshot(res.data, targetScene, reqEpoch)
+  } catch (e: any) {
+    if (isAbortError(e)) {
+      if (seq === dayReqSeq && targetScene === scene.value && selectedDay.value === dayStr) {
+        dayError.value = '加载已取消，请重试'
+      }
+      return
+    }
+    if (seq !== dayReqSeq || targetScene !== scene.value || selectedDay.value !== dayStr) return
+    if (e?.response?.status === 403) {
+      clearTrendDay()
+      dashboardData.value = null
+      dashboardStatus.value = 'forbidden'
+      dashboardError.value =
+        e?.response?.data?.detail || e?.response?.data?.message || '当前账号无权查看该场景风险看板'
+      return
+    }
+    dayError.value = e?.response?.data?.message || e?.message || '无法加载当日新增事件'
+  } finally {
+    if (dayAbort === controller) {
+      dayAbort = null
+    }
+    if (seq === dayReqSeq) {
+      dayLoading.value = false
+    }
+  }
+}
+
+function retrySelectedDay() {
+  if (selectedDay.value) {
+    selectTrendDay(selectedDay.value)
+  }
+}
+
+function buildRiskPrompt(item: RiskDashboardEvent): string {
+  const obj = item.object_display && item.object_display !== '—' ? item.object_display : ''
+  return [
+    `请排查风险「${item.title}」。`,
+    obj ? `涉及对象：${obj}。` : '',
+    item.check_item && item.check_item !== item.title ? `测量项目：${item.check_item}。` : '',
+    item.evidence ? `已有线索：${item.evidence}` : '',
+    item.id ? `（风险编号 ${item.id}）` : '',
+  ]
+    .filter(Boolean)
+    .join('')
+}
+
+function associateRiskForAi(item: RiskDashboardEvent, customPrompt?: string) {
+  stripAppendedSnippetFromInput()
+  const prompt = (customPrompt || buildRiskPrompt(item)).trim()
+  const obj = item.object_display && item.object_display !== '—' ? item.object_display : ''
+  const keepManual = hasManualDraft()
+  investigationContext.value = {
+    riskId: item.id,
+    riskTitle: item.title,
+    object: obj,
+    severityLabel: item.severity_label || '',
+    scenario: scene.value,
+    prompt,
+  }
+  if (!keepManual) {
+    input.value = prompt
+    lastAutoFilledPrompt.value = prompt
+    appendedRiskSnippet.value = ''
+  } else {
+    showToast({
+      message: `已关联风险「${item.title}」，保留当前草稿并在发送时附带该风险`,
+      duration: 2600,
+    })
+  }
+  triggerComposerHighlight()
+  nextTick(() => {
+    landingTextareaRef.value?.focus({ preventScroll: true })
+    scrollComposerIntoViewIfNeeded()
+  })
+}
+
+function applyAttachedRiskPrompt() {
+  const ctxPrompt = String(investigationContext.value?.prompt || '').trim()
+  if (!ctxPrompt) return
+  if (!hasManualDraft()) {
+    input.value = ctxPrompt
+    lastAutoFilledPrompt.value = ctxPrompt
+    appendedRiskSnippet.value = ''
+  } else {
+    const prevInput = input.value
+    const prevSnippet = appendedRiskSnippet.value
+    const cur = prevInput.trim()
+    if (!cur.includes(ctxPrompt)) {
+      input.value = `${prevInput.trimEnd()}\n${ctxPrompt}`
+      appendedRiskSnippet.value = ctxPrompt
+      scheduleUndoable({
+        message: '已将建议问题追加到草稿末尾',
+        duration: 4200,
+        onUndo: () => {
+          input.value = prevInput
+          appendedRiskSnippet.value = prevSnippet
+        },
+      })
+    }
+  }
+  triggerComposerHighlight()
+  nextTick(() => {
+    landingTextareaRef.value?.focus({ preventScroll: true })
+  })
+}
+
+function applyDynamicSuggestion(item?: DynamicSuggestion) {
+  if (!item) return
+  if (item.risk) {
+    associateRiskForAi(item.risk, item.prompt)
+    return
+  }
+  if (!hasManualDraft()) {
+    input.value = item.prompt
+    lastAutoFilledPrompt.value = item.prompt
+    appendedRiskSnippet.value = ''
+  } else {
+    showToast({ message: '已保留当前手写草稿，清空后可填入建议问题', duration: 2200 })
+  }
+  triggerComposerHighlight()
+  nextTick(() => {
+    landingTextareaRef.value?.focus({ preventScroll: true })
+    scrollComposerIntoViewIfNeeded()
+  })
+}
+
+function openRiskDetail(item: RiskDashboardEvent) {
+  if (!item?.id) return
+  router.push(`/risks/${item.id}`)
+}
+
+function formatPriorityTime(item: RiskDashboardEvent): string {
+  const sh = item.last_seen_at_shanghai || item.first_seen_at_shanghai || ''
+  if (sh.length >= 16) return sh.slice(5, 16)
+  return ''
+}
+
+function severityTone(sev?: string): string {
+  const s = (sev || '').toLowerCase()
+  if (s === 'high') return 'is-high'
+  if (s === 'medium') return 'is-medium'
+  return 'is-low'
+}
+
+function onKpiTodayClick() {
+  const today = dashboardData.value?.today
+  if (!today || dashboardStatus.value !== 'ready') return
+  if (selectedDay.value === today) clearTrendDay()
+  else selectTrendDay(today)
+}
+
+function onScene(next: 'led' | 'smt'): boolean {
+  if (next === scene.value) return true
+  if (!canAccessScenario(next)) {
+    showToast({
+      message: `当前账号未获授权访问「${next === 'smt' ? 'SMT 演示' : 'LED 封装'}」场景`,
+      tone: 'danger',
+    })
+    return false
+  }
+  if (investigationContext.value && investigationContext.value.scenario !== next) {
+    investigationContext.value = null
+  }
+  if (!hasManualDraft() && lastAutoFilledPrompt.value) {
+    input.value = ''
+    lastAutoFilledPrompt.value = ''
+  }
+  stripAppendedSnippetFromInput()
   scene.value = next
   currentScene.value = next
+  if (selectedSkill.value) {
+    const valid = availableSkills.value.some(
+      (s) => s.name === selectedSkill.value && (s.scenario === next || s.scenario === 'general'),
+    )
+    if (!valid) selectedSkill.value = ''
+  }
   applyPreset(next === 'smt' ? '24h' : '7d')
+  latestAppliedEpoch = 0
+  clearTrendDay()
+  if (!started.value) {
+    loadDashboard()
+  }
+  return true
 }
 
 function rangeLabel() {
@@ -920,24 +1569,47 @@ async function startAnalysis(task: string, followUp = false) {
 }
 
 function submitLanding() {
-  const text = input.value.trim()
-  if (!text) return
+  const raw = input.value.trim()
+  if (!validateBeforeSend(raw)) return
+  const finalTask = enrichTaskWithInvestigationContext(raw)
   input.value = ''
-  startAnalysis(text)
+  lastAutoFilledPrompt.value = ''
+  appendedRiskSnippet.value = ''
+  startAnalysis(finalTask)
 }
 
 function submitFollow() {
-  const text = draft.value.trim()
-  if (!text) return
+  const raw = draft.value.trim()
+  if (!validateBeforeSend(raw)) return
+  const finalTask = enrichTaskWithInvestigationContext(raw)
   draft.value = ''
-  startAnalysis(text, true)
+  startAnalysis(finalTask, true)
 }
 
 function handleSuggestionClick(task: string, ev?: MouseEvent) {
   // Shift+Click prefills into composer for editing; normal click executes intent immediately
   if (ev?.shiftKey) {
-    input.value = task
-    nextTick(() => landingTextareaRef.value?.focus())
+    if (!hasManualDraft()) {
+      input.value = task
+      lastAutoFilledPrompt.value = task
+      appendedRiskSnippet.value = ''
+    } else {
+      const prevInput = input.value
+      const prevSnippet = appendedRiskSnippet.value
+      if (!prevInput.includes(task)) {
+        input.value = `${prevInput.trimEnd()}\n${task}`
+        appendedRiskSnippet.value = task
+        scheduleUndoable({
+          message: '已将快捷问题追加到草稿末尾',
+          duration: 4200,
+          onUndo: () => {
+            input.value = prevInput
+            appendedRiskSnippet.value = prevSnippet
+          },
+        })
+      }
+    }
+    nextTick(() => landingTextareaRef.value?.focus({ preventScroll: true }))
     return
   }
   startAnalysis(task)
@@ -1154,15 +1826,34 @@ async function restoreFromQuery(id?: string) {
 
 function clearInvestigationContext() {
   investigationContext.value = null
+  if (!hasManualDraft() && lastAutoFilledPrompt.value) {
+    input.value = ''
+    lastAutoFilledPrompt.value = ''
+  }
+  stripAppendedSnippetFromInput()
 }
 
 function applyPendingPrompt() {
   if (!pendingPrompt.value) return
-  if (started.value) draft.value = pendingPrompt.value
-  else input.value = pendingPrompt.value
+  const incoming = pendingPrompt.value
   pendingPrompt.value = ''
+  const ctxScene = investigationContext.value?.scenario
+  if (!started.value && (ctxScene === 'led' || ctxScene === 'smt') && canAccessScenario(ctxScene)) {
+    scene.value = ctxScene
+    currentScene.value = ctxScene
+    applyPreset(ctxScene === 'smt' ? '24h' : '7d')
+  }
+  if (started.value) {
+    draft.value = incoming
+  } else if (!hasManualDraft()) {
+    input.value = incoming
+    lastAutoFilledPrompt.value = incoming
+    appendedRiskSnippet.value = ''
+  } else {
+    showToast({ message: '已关联风险，保留当前手写草稿', duration: 2400 })
+  }
   nextTick(() => {
-    ;(started.value ? followTextareaRef.value : landingTextareaRef.value)?.focus()
+    ;(started.value ? followTextareaRef.value : landingTextareaRef.value)?.focus({ preventScroll: true })
   })
 }
 
@@ -1238,9 +1929,43 @@ watch(pendingWorkbenchAction, (val) => {
   if (val) consumePendingWorkbenchAction()
 })
 
+watch(started, (isStarted, wasStarted) => {
+  if (!isStarted && wasStarted) {
+    loadDashboard()
+  }
+})
+
+watch(
+  () => [authLoaded.value, authEnabled.value, authenticated.value],
+  ([loaded, enabled, authed]) => {
+    if (!loaded || (enabled && !authed)) return
+    if (!canAccessScenario(scene.value)) {
+      if (canAccessLed.value) {
+        scene.value = 'led'
+        currentScene.value = 'led'
+      } else if (canAccessSmt.value) {
+        scene.value = 'smt'
+        currentScene.value = 'smt'
+      }
+    }
+    if (!started.value && dashboardStatus.value !== 'ready') {
+      loadDashboard()
+    }
+  },
+)
+
 let unregisterCommands: (() => void) | null = null
 
 onMounted(async () => {
+  if (!canAccessScenario(scene.value)) {
+    if (canAccessLed.value) {
+      scene.value = 'led'
+      currentScene.value = 'led'
+    } else if (canAccessSmt.value) {
+      scene.value = 'smt'
+      currentScene.value = 'smt'
+    }
+  }
   applyPreset(scene.value === 'smt' ? '24h' : '7d')
   document.addEventListener('click', onDocClick)
   loadSkillsList()
@@ -1265,7 +1990,12 @@ onMounted(async () => {
         group: 'context' as const,
         keywords: ['scene', 'led', 'smt', '场景'],
         run: () => {
-          onScene(scene.value === 'led' ? 'smt' : 'led')
+          const next = scene.value === 'led' ? 'smt' : 'led'
+          if (!canAccessScenario(next)) {
+            showToast({ message: '当前账号未获授权访问目标场景', tone: 'danger' })
+            return
+          }
+          onScene(next)
           showToast({ message: `已切换至 ${scene.value === 'led' ? 'LED 封装' : 'SMT 演示'}` })
         },
       },
@@ -1316,12 +2046,19 @@ onMounted(async () => {
   else enterDraft(scene.value)
   applyPendingPrompt()
   consumePendingWorkbenchAction()
+  if (!started.value) {
+    loadDashboard()
+  }
 })
 
 onBeforeUnmount(() => {
   unregisterCommands?.()
   stopTracking()
   document.removeEventListener('click', onDocClick)
+  if (dashboardAbort) dashboardAbort.abort()
+  if (dayAbort) dayAbort.abort()
+  if (composerHighlightTimer != null) window.clearTimeout(composerHighlightTimer)
+  if (kpiHighlightTimer != null) window.clearTimeout(kpiHighlightTimer)
 })
 </script>
 
@@ -1334,171 +2071,581 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <section v-else-if="!started" class="home-landing" data-qa="landing">
-      <!-- Context-aware live operational pulse -->
-      <div v-if="workspacePulse.loaded && (workspacePulse.pendingRisks > 0 || workspacePulse.enabledSchedules > 0)" class="landing-pulse">
-        <button
-          v-if="workspacePulse.pendingRisks > 0"
-          type="button"
-          class="pulse-chip is-warn"
-          @click="startAnalysis('排查当前待确认的质量风险，按严重程度给出核查优先级')"
-        >
-          <i class="pulse-dot"></i>
-          <span>{{ workspacePulse.pendingRisks }} 项待确认风险</span>
-          <span class="pulse-cta">一键排查 →</span>
-        </button>
-        <button
-          v-if="workspacePulse.enabledSchedules > 0"
-          type="button"
-          class="pulse-chip"
-          @click="router.push('/schedules')"
-        >
-          <span>{{ workspacePulse.enabledSchedules }} 项自动巡检运行中</span>
-        </button>
-      </div>
-
-      <h1>质量分析助手</h1>
-      <p class="lede">
-        基于 MOM 生产质量数据，发现异常、调查问题并识别潜在风险。
-      </p>
-
-      <div class="composer" :class="{ 'is-plan': planMode }">
-        <!-- Context attachment chip when coming from a Risk -->
-        <div v-if="investigationContext?.riskTitle || investigationContext?.riskId" class="ctx-attach-bar">
-          <span>正在围绕风险「{{ investigationContext.riskTitle || investigationContext.riskId }}」继续调查</span>
-          <button type="button" @click="clearInvestigationContext" aria-label="清除关联上下文">×</button>
-        </div>
-
-        <!-- Inline "/" Slash Command Menu -->
-        <div v-if="slashMenuVisible" class="slash-menu" role="listbox" data-qa="slash-menu">
-          <div class="slash-head">快捷指令 · 输入筛选，回车执行</div>
-          <button
-            v-for="(item, idx) in filteredSlashCommands"
-            :key="item.id"
-            type="button"
-            class="slash-item"
-            :class="{ 'is-active': slashActiveIdx === idx }"
-            @mouseenter="slashActiveIdx = idx"
-            @mousedown.prevent="runSlashCommand(item)"
-          >
-            <code class="slash-cmd">{{ item.cmd }}</code>
-            <span class="slash-label">{{ item.label }}</span>
-            <span class="slash-desc">{{ item.desc }}</span>
-          </button>
-        </div>
-
-        <textarea
-          ref="landingTextareaRef"
-          v-model="input"
-          rows="3"
-          data-qa="landing-input"
-          data-hotkey-search
-          :placeholder="scene === 'smt' ? '描述 SMT 产线质量问题，或输入 / 调出快捷指令…' : '描述你想了解的质量问题，例如：近一周拉力是否在接近规格下限？（输入 / 调出指令）'"
-          @keydown="(e) => onComposerKeydown(e, false)"
-        />
-
-        <!-- Self-explanatory active mode / intent hint strip -->
-        <div v-if="planMode || smartIntentHint" class="composer-hint-strip">
-          <span v-if="planMode" class="mode-explain">
-            <strong>规划模式已开启</strong> · 将先输出排查计划卡片，确认后再执行数据工具
-          </span>
-          <span v-else-if="smartIntentHint" class="intent-nudge">
-            <span>{{ smartIntentHint.label }}</span>
-            <button type="button" @click="smartIntentHint.run()">{{ smartIntentHint.actionLabel }}</button>
-          </span>
-        </div>
-
-        <div class="composer-bar">
-          <div class="seg" aria-label="业务场景">
-            <button type="button" :class="{ on: scene === 'led' }" title="LED 封装产线（拉力、推力、固晶/焊线）" @click="onScene('led')">LED</button>
-            <button type="button" :class="{ on: scene === 'smt' }" title="SMT 贴片与回流焊演示产线" @click="onScene('smt')">SMT 演示</button>
+    <section
+      v-else-if="!started"
+      ref="landingScrollRef"
+      class="home-landing wb-landing"
+      data-qa="landing"
+    >
+      <div class="wb-shell">
+        <!-- 1. Workbench Header Row -->
+        <header class="wb-header wb-enter-once" style="--wb-delay: 0ms" data-qa="workbench-header">
+          <div class="wb-header-left">
+            <h1 class="wb-title">质量工作台</h1>
+            <span class="wb-date tabular" data-qa="workbench-date">{{ shanghaiDateLabel }}</span>
           </div>
-          <div class="range-wrap" style="position: relative">
-            <button class="menu-chip" type="button" data-qa="range-chip" @click.stop="rangeOpen = !rangeOpen; skillOpen = false">
-              {{ rangeLabel() }}
+          <div class="wb-header-right">
+            <div
+              class="wb-scene-seg"
+              :class="{ 'is-smt': scene === 'smt' }"
+              role="group"
+              aria-label="业务场景切换"
+            >
+              <span class="wb-scene-thumb" aria-hidden="true" />
+              <button
+                type="button"
+                :class="{ on: scene === 'led' }"
+                :disabled="!canAccessLed"
+                :aria-pressed="scene === 'led'"
+                :title="canAccessLed ? 'LED 封装产线（拉力、推力、固晶/焊线）' : '当前账号未获授权访问 LED 封装场景'"
+                data-qa="workbench-scene-led"
+                @click="onScene('led')"
+              >LED 封装</button>
+              <button
+                type="button"
+                :class="{ on: scene === 'smt' }"
+                :disabled="!canAccessSmt"
+                :aria-pressed="scene === 'smt'"
+                :title="canAccessSmt ? 'SMT 贴片与回流焊演示产线' : '当前账号未获授权访问 SMT 演示场景'"
+                data-qa="workbench-scene-smt"
+                @click="onScene('smt')"
+              >SMT 演示</button>
+            </div>
+            <span v-if="updatedTimeLabel" class="wb-updated tabular" data-qa="workbench-updated-at">
+              {{ updatedTimeLabel }}
+            </span>
+            <button
+              type="button"
+              class="wb-refresh-btn"
+              :class="{ 'is-busy': dashboardRefreshing }"
+              :disabled="dashboardRefreshing || dashboardStatus === 'loading'"
+              data-qa="workbench-refresh"
+              aria-label="刷新风险看板"
+              @click="loadDashboard(true)"
+            >
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 3.5v3h-3" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>{{ dashboardRefreshing ? '刷新中' : '刷新' }}</span>
             </button>
-            <div class="popover" v-if="rangeOpen" @click.stop>
-              <button type="button" :class="{ on: rangeKey === '24h' }" @click="applyPreset('24h')">
-                <strong>近 24 小时</strong>
-                <span class="pop-sub">适合班次波动与突发异常排查</span>
-              </button>
-              <button type="button" :class="{ on: rangeKey === '7d' }" @click="applyPreset('7d')">
-                <strong>近 7 天</strong>
-                <span class="pop-sub">适合观察趋势漂移与机台对比</span>
-              </button>
-              <button type="button" :class="{ on: rangeKey === 'custom' }" @click="applyPreset('custom', true)">
-                <strong>自定义时间</strong>
-                <span class="pop-sub">精确指定起止时间段</span>
-              </button>
-              <div class="custom-dates" v-if="rangeKey === 'custom'">
-                <label>开始<input type="datetime-local" v-model="customStart" @change="applyCustom" /></label>
-                <label>结束<input type="datetime-local" v-model="customEnd" @change="applyCustom" /></label>
-                <p v-if="rangeError" class="range-error">{{ rangeError }}</p>
-              </div>
+          </div>
+        </header>
+
+        <!-- 2. Explicit Forbidden / Unavailable States (distinct from loading & empty) -->
+        <section
+          v-if="dashboardStatus === 'forbidden'"
+          class="wb-state-panel is-forbidden wb-enter-once"
+          style="--wb-delay: 30ms"
+          data-qa="dashboard-forbidden"
+          role="status"
+        >
+          <div class="wb-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="4" y="9" width="12" height="8" rx="2" />
+              <path d="M7 9V6.5a3 3 0 0 1 6 0V9" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div class="wb-state-body">
+            <h2>无当前场景风险看板权限</h2>
+            <p>{{ dashboardError || '当前账号暂未获授权查看该场景的风险事件与趋势数据。' }}</p>
+            <div class="wb-state-actions">
+              <button
+                v-if="scene === 'smt' && canAccessLed"
+                type="button"
+                class="wb-action-btn"
+                @click="onScene('led')"
+              >切换至 LED 封装</button>
+              <button
+                v-else-if="scene === 'led' && canAccessSmt"
+                type="button"
+                class="wb-action-btn"
+                @click="onScene('smt')"
+              >切换至 SMT 演示</button>
             </div>
           </div>
-          <div class="skill-wrap" style="position: relative">
-            <button
-              class="menu-chip"
-              type="button"
-              data-qa="skill-chip"
-              @click.stop="skillOpen = !skillOpen; rangeOpen = false"
-            >
-              {{ selectedSkillLabel }}
-            </button>
-            <div class="popover" v-if="skillOpen" style="min-width: 248px" @click.stop>
-              <button type="button" :class="{ on: !selectedSkill }" @click="selectedSkill = ''; skillOpen = false">
-                <strong>自动匹配技能</strong>
-                <span class="pop-sub">按提问意图自动加载合适 SOP</span>
+        </section>
+
+        <section
+          v-else-if="dashboardStatus === 'error'"
+          class="wb-state-panel is-error wb-enter-once"
+          style="--wb-delay: 30ms"
+          data-qa="dashboard-error"
+          role="alert"
+        >
+          <div class="wb-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <circle cx="10" cy="10" r="7.5" />
+              <path d="M10 6.5v4.2M10 13.5h.01" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div class="wb-state-body">
+            <h2>风险看板暂不可用</h2>
+            <p>{{ dashboardError || '无法读取当前场景风险统计，请检查服务状态后重试。' }}</p>
+            <div class="wb-state-actions">
+              <button type="button" class="wb-action-btn" @click="loadDashboard(true)">重新加载</button>
+              <button type="button" class="wb-text-action" @click="router.push('/risks')">前往风险事件页</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. Unified Horizontal KPI Strip + 60/40 Main Grid (Loading or Ready) -->
+        <template v-else>
+          <section
+            class="wb-kpi-strip wb-enter-once"
+            style="--wb-delay: 30ms"
+            data-qa="workbench-kpis"
+            aria-label="当前场景风险指标"
+          >
+            <template v-if="dashboardStatus === 'loading'">
+              <div class="wb-kpi-cell" v-for="i in 4" :key="i" data-qa="dashboard-loading">
+                <span class="wb-sk wb-sk-label"></span>
+                <span class="wb-sk wb-sk-num"></span>
+              </div>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="wb-kpi-cell is-clickable"
+                :class="{
+                  'is-updated': changedKpis.today_new_count,
+                  'is-active': !!selectedDay && selectedDay === dashboardData?.today,
+                }"
+                data-qa="kpi-today-new"
+                title="点击筛选或取消查看今日新增风险"
+                @click="onKpiTodayClick"
+              >
+                <span class="wb-kpi-label">今日新增</span>
+                <strong class="wb-kpi-value tabular">{{ summaryMetrics.today_new_count }}</strong>
               </button>
               <button
-                v-for="sk in sceneSkills"
-                :key="sk.name"
                 type="button"
-                :class="{ on: selectedSkill === sk.name }"
-                @click="selectedSkill = sk.name; skillOpen = false"
+                class="wb-kpi-cell is-clickable"
+                :class="{ 'is-updated': changedKpis.pending_count }"
+                data-qa="kpi-pending"
+                title="前往风险事件查看待确认项"
+                @click="router.push('/risks')"
               >
-                <strong>{{ sk.title }}</strong>
-                <span v-if="sk.description" class="pop-sub">{{ sk.description }}</span>
+                <span class="wb-kpi-label">待确认</span>
+                <strong
+                  class="wb-kpi-value tabular"
+                  :class="{ 'is-warn': summaryMetrics.pending_count > 0 }"
+                >{{ summaryMetrics.pending_count }}</strong>
               </button>
-              <button type="button" style="color: var(--accent-2); border-top: 1px solid var(--line); margin-top: 4px; padding-top: 6px" @click="skillOpen = false; router.push('/skills')">
-                管理 / 安装技能…
+              <button
+                type="button"
+                class="wb-kpi-cell is-clickable"
+                :class="{ 'is-updated': changedKpis.tracking_count }"
+                data-qa="kpi-tracking"
+                title="前往风险事件查看跟踪中项"
+                @click="router.push('/risks')"
+              >
+                <span class="wb-kpi-label">跟踪中</span>
+                <strong class="wb-kpi-value tabular">{{ summaryMetrics.tracking_count }}</strong>
+              </button>
+              <button
+                type="button"
+                class="wb-kpi-cell is-clickable"
+                :class="{ 'is-updated': changedKpis.open_high_count }"
+                data-qa="kpi-open-high"
+                title="前往风险事件查看未关闭高风险"
+                @click="router.push('/risks')"
+              >
+                <span class="wb-kpi-label">未关闭高风险</span>
+                <strong
+                  class="wb-kpi-value tabular"
+                  :class="{ 'is-danger': summaryMetrics.open_high_count > 0 }"
+                >{{ summaryMetrics.open_high_count }}</strong>
+              </button>
+            </template>
+          </section>
+
+          <div
+            class="wb-main-grid wb-enter-once"
+            style="--wb-delay: 60ms"
+            data-qa="workbench-main-grid"
+          >
+            <!-- Left ~60%: Priority Open Risks -->
+            <section class="wb-priority-panel" data-qa="priority-panel" aria-label="优先处理风险">
+              <div class="wb-panel-head">
+                <div class="wb-panel-title-group">
+                  <h2 class="wb-panel-title">优先处理</h2>
+                  <span
+                    v-if="dashboardStatus === 'ready'"
+                    class="wb-panel-meta tabular"
+                    data-qa="priority-total-note"
+                  >
+                    <template v-if="dashboardData?.priority_has_more">
+                      显示前 {{ priorityEvents.length }} / 共 {{ dashboardData.priority_total }} 项未关闭
+                    </template>
+                    <template v-else-if="(dashboardData?.priority_total || 0) > 0">
+                      共 {{ dashboardData?.priority_total }} 项未关闭
+                    </template>
+                    <template v-else>0 项未关闭</template>
+                  </span>
+                </div>
+                <button type="button" class="wb-text-action" @click="router.push('/risks')">
+                  全部风险 →
+                </button>
+              </div>
+
+              <div v-if="dashboardStatus === 'loading'" class="wb-priority-skeleton">
+                <div class="wb-sk-row" v-for="i in 4" :key="i">
+                  <div class="wb-sk-col">
+                    <span class="wb-sk wb-sk-title" :style="{ width: `${52 + (i * 11) % 34}%` }"></span>
+                    <span class="wb-sk wb-sk-meta" :style="{ width: `${36 + (i * 9) % 24}%` }"></span>
+                  </div>
+                  <span class="wb-sk wb-sk-btn"></span>
+                </div>
+              </div>
+
+              <div v-else-if="!priorityEvents.length" class="wb-empty-panel" data-qa="dashboard-empty">
+                <p class="wb-empty-title">当前暂无未关闭风险</p>
+                <p class="wb-empty-desc">
+                  <template v-if="summaryMetrics.closed_count > 0">
+                    历史已关闭 {{ summaryMetrics.closed_count }} 项，可继续开展日常巡检或过程趋势核查。
+                  </template>
+                  <template v-else>
+                    暂无已归集的风险事件，可通过下方 AI 质量分析扫描潜在漂移或配置自动巡检。
+                  </template>
+                </p>
+                <div class="wb-empty-links">
+                  <button
+                    type="button"
+                    class="wb-text-action"
+                    @click="applyDynamicSuggestion(dynamicSuggestions[0])"
+                  >发起风险扫描</button>
+                  <button type="button" class="wb-text-action" @click="router.push('/schedules')">
+                    配置自动巡检
+                  </button>
+                  <button type="button" class="wb-text-action" @click="router.push('/risks')">
+                    查看历史台账
+                  </button>
+                  <button
+                    v-if="scene === 'led'"
+                    type="button"
+                    class="wb-text-action"
+                    @click="router.push('/pull-force')"
+                  >ML 预测预警</button>
+                </div>
+              </div>
+
+              <ul v-else class="wb-priority-list" data-qa="priority-list">
+                <li
+                  v-for="item in priorityEvents"
+                  :key="item.id"
+                  class="wb-priority-row"
+                  :class="{ 'is-selected': investigationContext?.riskId === item.id }"
+                  data-qa="priority-item"
+                >
+                  <div class="wb-row-main">
+                    <div class="wb-row-title-line">
+                      <span class="wb-sev-dot" :class="severityTone(item.severity)" aria-hidden="true" />
+                      <span class="wb-row-title" :title="item.title">{{ item.title }}</span>
+                    </div>
+                    <div class="wb-row-meta">
+                      <span class="wb-row-sev" :class="severityTone(item.severity)">
+                        {{ item.severity_label ? `${item.severity_label}风险` : '风险' }}
+                      </span>
+                      <span class="wb-meta-dot" aria-hidden="true">·</span>
+                      <span>{{ item.status_label || item.status }}</span>
+                      <template v-if="item.object_display && item.object_display !== '—'">
+                        <span class="wb-meta-dot" aria-hidden="true">·</span>
+                        <span class="wb-row-obj" :title="item.object_display">{{ item.object_display }}</span>
+                      </template>
+                      <template v-if="formatPriorityTime(item)">
+                        <span class="wb-meta-dot" aria-hidden="true">·</span>
+                        <span class="tabular" :title="item.last_seen_at_shanghai || ''">{{ formatPriorityTime(item) }}</span>
+                      </template>
+                      <template v-if="(item.occurrence_count || 0) > 1">
+                        <span class="wb-meta-dot" aria-hidden="true">·</span>
+                        <span class="tabular">累计 {{ item.occurrence_count }} 次</span>
+                      </template>
+                    </div>
+                  </div>
+                  <div class="wb-row-actions">
+                    <button
+                      type="button"
+                      class="wb-text-action"
+                      data-qa="priority-detail-btn"
+                      @click="openRiskDetail(item)"
+                    >详情</button>
+                    <button
+                      type="button"
+                      class="wb-text-action is-primary"
+                      data-qa="priority-ai-btn"
+                      @click="associateRiskForAi(item)"
+                    >AI 排查</button>
+                  </div>
+                </li>
+              </ul>
+            </section>
+
+            <!-- Right ~40%: New Risk Trend & Day Drilldown -->
+            <div v-if="dashboardStatus === 'loading'" class="wb-trend-skeleton">
+              <div class="wb-panel-head">
+                <span class="wb-sk wb-sk-title" style="width: 110px"></span>
+                <span class="wb-sk wb-sk-btn" style="width: 96px"></span>
+              </div>
+              <div class="wb-sk-chart"></div>
+            </div>
+            <RiskTrendPanel
+              v-else
+              :daily-trend="dashboardData?.daily_trend || []"
+              :today="dashboardData?.today || ''"
+              :selected-day="selectedDay"
+              :day-events="dayEvents"
+              :day-total="dayTotal"
+              :day-has-more="dayHasMore"
+              :day-loading="dayLoading"
+              :day-error="dayError"
+              @select-day="selectTrendDay"
+              @clear-day="clearTrendDay"
+              @retry-day="retrySelectedDay"
+              @open-detail="openRiskDetail"
+              @investigate="associateRiskForAi"
+              @open-all-risks="router.push('/risks')"
+            />
+          </div>
+        </template>
+
+        <!-- 4. Focal Spotlight & First-Screen Editable AI Analysis Composer -->
+        <section
+          class="wb-ai-panel wb-enter-once"
+          style="--wb-delay: 90ms"
+          data-qa="workbench-ai-panel"
+          aria-label="AI 质量分析"
+        >
+          <div class="wb-focus-bar" data-qa="workbench-focus-line">
+            <div class="wb-focus-copy">
+              <span
+                class="wb-focus-dot"
+                :class="
+                  dashboardStatus === 'ready' && topPriorityRisk
+                    ? severityTone(topPriorityRisk.severity)
+                    : 'is-neutral'
+                "
+                aria-hidden="true"
+              />
+              <template v-if="dashboardStatus === 'loading'">
+                <span class="wb-focus-label">当前重点</span>
+                <span class="wb-focus-text is-muted">正在同步风险态势…</span>
+              </template>
+              <template v-else-if="dashboardStatus === 'forbidden'">
+                <span class="wb-focus-label">当前重点</span>
+                <span class="wb-focus-text is-muted">当前场景无风险看板查看权限，请联系管理员调整授权。</span>
+              </template>
+              <template v-else-if="dashboardStatus === 'error'">
+                <span class="wb-focus-label">当前重点</span>
+                <span class="wb-focus-text is-muted">风险看板数据暂不可用，可重试加载或在下方直接提问。</span>
+              </template>
+              <template v-else-if="topPriorityRisk">
+                <span class="wb-focus-label">首要风险</span>
+                <span class="wb-focus-text">
+                  <strong :class="severityTone(topPriorityRisk.severity)">{{ topPriorityRisk.severity_label || '高' }}风险</strong>
+                  「{{ topPriorityRisk.title }}」<template v-if="topPriorityRisk.object_display && topPriorityRisk.object_display !== '—'">· {{ topPriorityRisk.object_display }}</template>（{{ topPriorityRisk.status_label || topPriorityRisk.status }}）
+                </span>
+              </template>
+              <template v-else>
+                <span class="wb-focus-label">当前态势</span>
+                <span class="wb-focus-text is-muted">无未关闭风险，可直接发起过程巡检或质量趋势查询。</span>
+              </template>
+            </div>
+            <button
+              v-if="dashboardStatus === 'ready' && topPriorityRisk && investigationContext?.riskId !== topPriorityRisk.id"
+              type="button"
+              class="wb-text-action is-primary wb-focus-cta"
+              @click="associateRiskForAi(topPriorityRisk)"
+            >带入排查 →</button>
+          </div>
+
+          <div
+            v-if="dynamicSuggestions.length"
+            class="wb-dyn-row"
+            data-qa="dynamic-suggestions"
+          >
+            <span class="wb-dyn-prefix">{{ activeFocusRisk ? '建议排查' : '建议切入' }}</span>
+            <button
+              v-for="item in dynamicSuggestions"
+              :key="item.id"
+              type="button"
+              class="wb-dyn-chip"
+              data-qa="dynamic-suggestion"
+              title="点击填入下方输入框，可编辑后由你发送"
+              @click="applyDynamicSuggestion(item)"
+            >{{ item.label }}</button>
+          </div>
+
+          <div
+            ref="landingComposerRef"
+            class="composer wb-composer"
+            :class="{ 'is-plan': planMode, 'is-highlighted': composerHighlighted }"
+          >
+            <!-- Context attachment chip with smooth entry & explicit detach -->
+            <Transition name="wb-ctx-slide">
+              <div
+                v-if="investigationContext?.riskTitle || investigationContext?.riskId"
+                class="ctx-attach-bar wb-ctx-bar"
+                data-qa="risk-context-bar"
+              >
+                <div class="wb-ctx-info">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <path d="M8.5 11.5l3-3M7 13l-1.5 1.5a2.12 2.12 0 0 1-3-3L4 10m9-3l1.5-1.5a2.12 2.12 0 1 1 3 3L16 10" stroke-linecap="round" />
+                  </svg>
+                  <span class="wb-ctx-text">
+                    已关联风险：「{{ investigationContext.riskTitle || investigationContext.riskId }}」<template v-if="investigationContext.object"> · {{ investigationContext.object }}</template>
+                  </span>
+                </div>
+                <div class="wb-ctx-actions">
+                  <button
+                    v-if="hasUnsyncedRiskPrompt"
+                    type="button"
+                    class="wb-ctx-apply"
+                    data-qa="apply-risk-prompt"
+                    @click="applyAttachedRiskPrompt"
+                  >{{ hasManualDraft() ? '追加建议问题' : '填入建议问题' }}</button>
+                  <button
+                    type="button"
+                    class="wb-ctx-clear"
+                    data-qa="clear-risk-context"
+                    @click="clearInvestigationContext"
+                  >解除关联</button>
+                </div>
+              </div>
+            </Transition>
+
+            <!-- Inline "/" Slash Command Menu -->
+            <div v-if="slashMenuVisible" class="slash-menu" role="listbox" data-qa="slash-menu">
+              <div class="slash-head">快捷指令 · 输入筛选，回车执行</div>
+              <button
+                v-for="(item, idx) in filteredSlashCommands"
+                :key="item.id"
+                type="button"
+                class="slash-item"
+                :class="{ 'is-active': slashActiveIdx === idx }"
+                @mouseenter="slashActiveIdx = idx"
+                @mousedown.prevent="runSlashCommand(item)"
+              >
+                <code class="slash-cmd">{{ item.cmd }}</code>
+                <span class="slash-label">{{ item.label }}</span>
+                <span class="slash-desc">{{ item.desc }}</span>
+              </button>
+            </div>
+
+            <textarea
+              ref="landingTextareaRef"
+              v-model="input"
+              rows="2"
+              data-qa="landing-input"
+              data-hotkey-search
+              :placeholder="scene === 'smt' ? '输入 SMT 质量分析问题，或输入 / 调出快捷指令…' : '输入质量分析或风险排查问题，例如：核查近 7 天拉力规格裕量（输入 / 调出指令）'"
+              @keydown="(e) => onComposerKeydown(e, false)"
+            />
+
+            <!-- Self-explanatory active mode / intent hint strip -->
+            <div v-if="planMode || smartIntentHint" class="composer-hint-strip">
+              <span v-if="planMode" class="mode-explain">
+                <strong>规划模式已开启</strong> · 将先输出排查计划卡片，确认后再执行数据工具
+              </span>
+              <span v-else-if="smartIntentHint" class="intent-nudge">
+                <span>{{ smartIntentHint.label }}</span>
+                <button type="button" @click="smartIntentHint.run()">{{ smartIntentHint.actionLabel }}</button>
+              </span>
+            </div>
+
+            <div class="composer-bar">
+              <div class="range-wrap" style="position: relative">
+                <button class="menu-chip" type="button" data-qa="range-chip" @click.stop="rangeOpen = !rangeOpen; skillOpen = false">
+                  {{ rangeLabel() }}
+                </button>
+                <div class="popover" v-if="rangeOpen" @click.stop>
+                  <button type="button" :class="{ on: rangeKey === '24h' }" @click="applyPreset('24h')">
+                    <strong>近 24 小时</strong>
+                    <span class="pop-sub">适合班次波动与突发异常排查</span>
+                  </button>
+                  <button type="button" :class="{ on: rangeKey === '7d' }" @click="applyPreset('7d')">
+                    <strong>近 7 天</strong>
+                    <span class="pop-sub">适合观察趋势漂移与机台对比</span>
+                  </button>
+                  <button type="button" :class="{ on: rangeKey === 'custom' }" @click="applyPreset('custom', true)">
+                    <strong>自定义时间</strong>
+                    <span class="pop-sub">精确指定起止时间段</span>
+                  </button>
+                  <div class="custom-dates" v-if="rangeKey === 'custom'">
+                    <label>开始<input type="datetime-local" v-model="customStart" @change="applyCustom" /></label>
+                    <label>结束<input type="datetime-local" v-model="customEnd" @change="applyCustom" /></label>
+                    <p v-if="rangeError" class="range-error">{{ rangeError }}</p>
+                  </div>
+                </div>
+              </div>
+              <div class="skill-wrap" style="position: relative">
+                <button
+                  class="menu-chip"
+                  type="button"
+                  data-qa="skill-chip"
+                  @click.stop="skillOpen = !skillOpen; rangeOpen = false"
+                >
+                  {{ selectedSkillLabel }}
+                </button>
+                <div class="popover" v-if="skillOpen" style="min-width: 248px" @click.stop>
+                  <button type="button" :class="{ on: !selectedSkill }" @click="selectedSkill = ''; skillOpen = false">
+                    <strong>自动匹配技能</strong>
+                    <span class="pop-sub">按提问意图自动加载合适 SOP</span>
+                  </button>
+                  <button
+                    v-for="sk in sceneSkills"
+                    :key="sk.name"
+                    type="button"
+                    :class="{ on: selectedSkill === sk.name }"
+                    @click="selectedSkill = sk.name; skillOpen = false"
+                  >
+                    <strong>{{ sk.title }}</strong>
+                    <span v-if="sk.description" class="pop-sub">{{ sk.description }}</span>
+                  </button>
+                  <button type="button" style="color: var(--accent-2); border-top: 1px solid var(--line); margin-top: 4px; padding-top: 6px" @click="skillOpen = false; router.push('/skills')">
+                    管理 / 安装技能…
+                  </button>
+                </div>
+              </div>
+              <button
+                class="menu-chip plan-toggle"
+                :class="{ on: planMode }"
+                type="button"
+                data-qa="plan-mode-toggle"
+                :title="planMode ? '已开启规划模式：先输出排查计划卡片，确认后再执行' : '开启规划模式：先审批排查计划，再逐步执行'"
+                @click="planMode = !planMode"
+              >
+                {{ planMode ? '规划模式：开' : '规划模式' }}
+              </button>
+              <span class="spacer"></span>
+              <span class="composer-kbd-hint"><kbd>/</kbd> 指令 · <kbd>↵</kbd> 发送</span>
+              <button
+                class="send"
+                type="button"
+                data-qa="landing-send"
+                :disabled="!input.trim() || sending"
+                @click="submitLanding"
+                aria-label="开始分析"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
           </div>
-          <button
-            class="menu-chip plan-toggle"
-            :class="{ on: planMode }"
-            type="button"
-            data-qa="plan-mode-toggle"
-            :title="planMode ? '已开启规划模式：先输出排查计划卡片，确认后再执行' : '开启规划模式：先审批排查计划，再逐步执行'"
-            @click="planMode = !planMode"
-          >
-            {{ planMode ? '规划模式：开' : '规划模式' }}
-          </button>
-          <span class="spacer"></span>
-          <span class="composer-kbd-hint"><kbd>/</kbd> 指令 · <kbd>↵</kbd> 发送</span>
-          <button class="send" type="button" :disabled="!input.trim()" @click="submitLanding" aria-label="开始分析">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-        </div>
-      </div>
 
-      <div class="suggest">
-        <button
-          v-for="item in activeSuggestions"
-          :key="item.task"
-          type="button"
-          data-qa="suggestion"
-          title="点击直接分析；按住 Shift 点击可先填入输入框编辑"
-          @click="handleSuggestionClick(item.task, $event)"
-        >
-          <div class="suggest-head">
-            <strong>{{ item.task }}</strong>
-            <em class="suggest-tag">{{ item.tag }}</em>
+          <div class="wb-quick-strip" aria-label="常用分析问题">
+            <button
+              v-for="item in activeSuggestions"
+              :key="item.task"
+              type="button"
+              class="wb-quick-item"
+              data-qa="suggestion"
+              :title="`${item.hint}（点击直接分析；按住 Shift 点击可先填入输入框编辑）`"
+              @click="handleSuggestionClick(item.task, $event)"
+            >
+              <span class="wb-quick-title">{{ item.task }}</span>
+              <span class="wb-quick-hint">{{ item.hint }}</span>
+            </button>
           </div>
-          <span>{{ item.hint }}</span>
-        </button>
+        </section>
       </div>
     </section>
 
@@ -1738,3 +2885,967 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* Workbench landing overrides: completely isolated from legacy centered .home-landing styles */
+.home-landing.wb-landing {
+  display: block;
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: 14px 24px 24px;
+  background: #f3f6fa;
+  overflow-y: auto;
+  overflow-x: hidden;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.wb-shell {
+  width: 100%;
+  max-width: 1360px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* One-time subtle section entrance (240ms --ease-out, never replayed on refresh) */
+@keyframes wb-section-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.wb-enter-once {
+  animation: wb-section-in 240ms var(--ease-out) both;
+  animation-delay: var(--wb-delay, 0ms);
+}
+
+/* 1. Header Row */
+.wb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 36px;
+  flex-wrap: wrap;
+}
+.wb-header-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.home-landing.wb-landing .wb-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: #152238;
+  text-align: left;
+  line-height: 1.3;
+}
+.wb-date {
+  font-size: 12.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+.wb-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Single LED/SMT sliding segmented control (180ms --ease-out) */
+.wb-scene-seg {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: #e7edf5;
+  border-radius: 8px;
+  padding: 2px;
+  isolation: isolate;
+}
+.wb-scene-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  transform: translateX(0);
+  transition: transform 180ms var(--ease-out);
+  z-index: 0;
+  pointer-events: none;
+}
+.wb-scene-seg.is-smt .wb-scene-thumb {
+  transform: translateX(100%);
+}
+.wb-scene-seg button {
+  position: relative;
+  z-index: 1;
+  border: 0;
+  background: transparent;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #5c6b80;
+  white-space: nowrap;
+  transition: color 180ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-scene-seg button:hover:not(:disabled) {
+  color: #152238;
+}
+.wb-scene-seg button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.wb-scene-seg button.on {
+  color: #163a5f;
+  font-weight: 600;
+}
+.wb-scene-seg button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.wb-scene-seg button:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: 1px;
+}
+
+.wb-updated {
+  font-size: 12px;
+  color: #7b8aa0;
+  white-space: nowrap;
+}
+.wb-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #1b4675;
+  font-size: 12.5px;
+  font-weight: 550;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-refresh-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.wb-refresh-btn:hover:not(:disabled) {
+  background: #edf4fb;
+  color: #123152;
+}
+.wb-refresh-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.wb-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.wb-refresh-btn:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: 2px;
+}
+.wb-refresh-btn.is-busy svg {
+  animation: wb-spin 0.8s linear infinite;
+}
+@keyframes wb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 2. Forbidden / Error State Panels */
+.wb-state-panel {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 18px 20px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.wb-state-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: #eef2f7;
+  color: #5c6b80;
+}
+.wb-state-panel.is-error .wb-state-icon {
+  background: #fef2f2;
+  color: #c03221;
+}
+.wb-state-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.wb-state-body h2 {
+  margin: 0 0 4px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #152238;
+}
+.wb-state-body p {
+  margin: 0;
+  font-size: 13px;
+  color: #5c6b80;
+  line-height: 1.55;
+}
+.wb-state-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.wb-action-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: #163a5f;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 550;
+  transition: background-color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-action-btn:hover {
+  background: #1e4d7a;
+}
+.wb-action-btn:active {
+  transform: scale(0.98);
+}
+
+/* 3. Unified Horizontal KPI Strip (shared surface, hairline separators, tabular alignment) */
+.wb-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: #ffffff;
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+.wb-kpi-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  padding: 12px 18px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  min-height: 58px;
+  transition: background-color 120ms var(--ease-out);
+}
+.wb-kpi-cell + .wb-kpi-cell::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  background: #e7edf4;
+}
+.wb-kpi-cell.is-clickable:hover {
+  background: #f7faff;
+}
+.wb-kpi-cell.is-clickable:active {
+  background: #eff5fc;
+}
+.wb-kpi-cell.is-clickable:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: -2px;
+}
+.wb-kpi-cell.is-active {
+  background: #f0f5fc;
+}
+.wb-kpi-cell.is-updated {
+  animation: wb-kpi-flash 640ms var(--ease-out);
+}
+@keyframes wb-kpi-flash {
+  0% {
+    background: #e4effb;
+  }
+  100% {
+    background: transparent;
+  }
+}
+.wb-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+  line-height: 1.25;
+}
+.wb-kpi-value {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: #152238;
+  line-height: 1.15;
+}
+.wb-kpi-value.is-warn {
+  color: #c26a11;
+}
+.wb-kpi-value.is-danger {
+  color: #c03221;
+}
+
+/* 4. Main 60/40 Workspace Grid */
+.wb-main-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.wb-priority-panel,
+.wb-trend-skeleton {
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 16px 18px;
+  min-width: 0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.wb-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.wb-panel-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wb-panel-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #152238;
+  letter-spacing: -0.01em;
+}
+.wb-panel-meta {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.wb-text-action {
+  border: 0;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: #1b4675;
+  white-space: nowrap;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-text-action:hover {
+  background: #edf4fb;
+  color: #123152;
+}
+.wb-text-action:active {
+  transform: scale(0.97);
+}
+.wb-text-action:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: 1px;
+}
+.wb-text-action.is-primary {
+  font-weight: 600;
+}
+
+/* Priority List: event title first, muted secondary metadata, no tag spam */
+.wb-priority-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 224px;
+  overflow-y: auto;
+}
+.wb-priority-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 6px;
+  border-top: 1px solid #eef2f7;
+  border-radius: 6px;
+  transition: background-color 120ms var(--ease-out);
+}
+.wb-priority-row:first-child {
+  border-top: 0;
+  padding-top: 5px;
+}
+.wb-priority-row:hover {
+  background: #f6f9fc;
+}
+.wb-priority-row.is-selected {
+  background: #eef4fb;
+}
+.wb-row-main {
+  min-width: 0;
+  flex: 1;
+}
+.wb-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wb-sev-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #94a3b8;
+}
+.wb-sev-dot.is-high {
+  background: #c03221;
+}
+.wb-sev-dot.is-medium {
+  background: #c26a11;
+}
+.wb-row-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #152238;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  padding-left: 14px;
+  font-size: 12px;
+  color: #64748b;
+  flex-wrap: wrap;
+}
+.wb-row-sev.is-high {
+  color: #c03221;
+  font-weight: 550;
+}
+.wb-row-sev.is-medium {
+  color: #c26a11;
+  font-weight: 550;
+}
+.wb-row-sev.is-low {
+  color: #64748b;
+}
+.wb-meta-dot {
+  color: #cbd5e1;
+}
+.wb-row-obj {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* Empty State inside Priority Panel */
+.wb-empty-panel {
+  padding: 18px 4px 10px;
+}
+.wb-empty-title {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #152238;
+}
+.wb-empty-desc {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: #64748b;
+  line-height: 1.55;
+}
+.wb-empty-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 5. Focal Spotlight & AI Analysis Panel */
+.wb-ai-panel {
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 14px 18px 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-focus-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
+}
+.wb-focus-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.wb-focus-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: #94a3b8;
+}
+.wb-focus-dot.is-high {
+  background: #c03221;
+}
+.wb-focus-dot.is-medium {
+  background: #c26a11;
+}
+.wb-focus-dot.is-neutral {
+  background: #1b4675;
+}
+.wb-focus-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #5c6b80;
+  flex: none;
+}
+.wb-focus-text {
+  color: #152238;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-focus-text.is-muted {
+  color: #5c6b80;
+  font-weight: 450;
+}
+.wb-focus-text strong.is-high {
+  color: #c03221;
+  font-weight: 600;
+}
+.wb-focus-text strong.is-medium {
+  color: #c26a11;
+  font-weight: 600;
+}
+.wb-focus-cta {
+  flex: none;
+}
+
+/* Dynamic investigation chips */
+.wb-dyn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wb-dyn-prefix {
+  font-size: 12px;
+  color: #7b8aa0;
+  margin-right: 2px;
+  flex: none;
+}
+.wb-dyn-chip {
+  border: 0;
+  background: #f0f5fc;
+  color: #1b4675;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-dyn-chip:hover {
+  background: #e1ecf9;
+  color: #123152;
+}
+.wb-dyn-chip:active {
+  transform: scale(0.98);
+}
+.wb-dyn-chip:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: 1px;
+}
+
+/* Real composer adapted cleanly to full-width workbench */
+.wb-composer {
+  width: 100%;
+  max-width: none;
+  border-radius: 10px;
+  border: 1px solid #d5dfe9;
+  background: #fafcff;
+  box-shadow: none;
+  padding: 4px 6px 6px;
+  overflow: visible;
+  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+}
+.wb-composer:focus-within {
+  background: #ffffff;
+  border-color: #1b4675;
+  box-shadow: 0 0 0 3px rgba(27, 70, 117, 0.1);
+}
+.wb-composer.is-plan {
+  border-color: rgba(27, 70, 117, 0.45);
+}
+.wb-composer.is-highlighted {
+  background: #ffffff;
+  border-color: #1b4675;
+  box-shadow: 0 0 0 3px rgba(27, 70, 117, 0.16);
+}
+.wb-composer textarea {
+  padding: 10px 12px 6px;
+  min-height: 52px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.wb-composer .composer-bar {
+  padding: 2px 6px 2px 8px;
+  flex-wrap: wrap;
+}
+.wb-composer .popover {
+  z-index: 32;
+}
+.wb-composer .send {
+  width: 34px;
+  height: 34px;
+  background: #163a5f;
+  transition: background-color 120ms var(--ease-out), transform 120ms var(--ease-out), opacity 120ms var(--ease-out);
+}
+.wb-composer .send:hover:not(:disabled) {
+  background: #1e4d7a;
+}
+.wb-composer .send:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* Context attach bar smooth entry (180ms --ease-out) */
+.wb-ctx-slide-enter-active,
+.wb-ctx-slide-leave-active {
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+.wb-ctx-slide-enter-from,
+.wb-ctx-slide-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+.wb-ctx-bar {
+  margin: 4px 6px 2px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: #edf4fb;
+  color: #163a5f;
+  font-size: 12px;
+}
+.wb-ctx-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.wb-ctx-info svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: #1b4675;
+}
+.wb-ctx-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-ctx-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.wb-ctx-apply,
+.wb-ctx-clear {
+  width: auto;
+  height: auto;
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  color: #1b4675;
+  white-space: nowrap;
+  transition: background-color 120ms var(--ease-out);
+}
+.wb-ctx-apply:hover,
+.wb-ctx-clear:hover {
+  background: rgba(22, 58, 95, 0.1);
+}
+
+/* Original Quick Questions Strip (quiet, clean, zero card clutter) */
+.wb-quick-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 2px;
+}
+.wb-quick-item {
+  border: 0;
+  border-radius: 7px;
+  background: #f6f9fc;
+  padding: 8px 10px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  transition: background-color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.wb-quick-item:hover {
+  background: #edf4fb;
+}
+.wb-quick-item:active {
+  transform: scale(0.99);
+}
+.wb-quick-item:focus-visible {
+  outline: 2px solid rgba(27, 70, 117, 0.45);
+  outline-offset: 1px;
+}
+.wb-quick-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: #152238;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-quick-hint {
+  font-size: 11.5px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Skeletons */
+.wb-sk {
+  display: block;
+  border-radius: 5px;
+  background: linear-gradient(90deg, #edf1f6 25%, #f6f9fc 50%, #edf1f6 75%);
+  background-size: 200% 100%;
+  animation: wb-shimmer 1.3s ease-in-out infinite;
+}
+@keyframes wb-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+.wb-sk-label {
+  width: 68px;
+  height: 11px;
+}
+.wb-sk-num {
+  width: 44px;
+  height: 22px;
+  margin-top: 4px;
+}
+.wb-priority-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 6px 0;
+}
+.wb-sk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.wb-sk-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-sk-title {
+  height: 13px;
+}
+.wb-sk-meta {
+  height: 10px;
+}
+.wb-sk-btn {
+  width: 72px;
+  height: 18px;
+  flex: none;
+}
+.wb-sk-chart {
+  height: 158px;
+  border-radius: 8px;
+  background: #f3f6fa;
+}
+
+/* Responsive: 1280px, tablet <=980px, mobile 390px */
+@media (max-width: 1280px) {
+  .home-landing.wb-landing {
+    padding: 12px 18px 20px;
+  }
+  .wb-kpi-cell {
+    padding: 11px 14px;
+  }
+  .wb-quick-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 980px) {
+  .wb-main-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wb-priority-list {
+    max-height: none;
+  }
+  .wb-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wb-kpi-cell:nth-child(3)::before {
+    display: none;
+  }
+  .wb-kpi-cell:nth-child(n + 3) {
+    border-top: 1px solid #e7edf4;
+  }
+}
+
+@media (max-width: 520px) {
+  .home-landing.wb-landing {
+    padding: 10px 12px 24px;
+  }
+  .wb-header {
+    gap: 8px;
+  }
+  .wb-header-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .wb-updated {
+    display: none;
+  }
+  .wb-kpi-cell {
+    padding: 10px 12px;
+    min-height: 52px;
+  }
+  .wb-kpi-value {
+    font-size: 20px;
+  }
+  .wb-priority-panel,
+  .wb-ai-panel {
+    padding: 13px 12px;
+  }
+  .wb-priority-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 9px 2px;
+  }
+  .wb-row-actions {
+    padding-left: 14px;
+  }
+  .wb-focus-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .wb-focus-text {
+    white-space: normal;
+  }
+  .wb-ctx-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .wb-ctx-text {
+    white-space: normal;
+  }
+  .wb-composer .popover {
+    max-width: calc(100vw - 36px);
+  }
+  .wb-quick-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Local reduced-motion support: disable new animations & smooth scrolling, retain static feedback */
+@media (prefers-reduced-motion: reduce) {
+  .home-landing.wb-landing {
+    scroll-behavior: auto !important;
+  }
+  .wb-enter-once,
+  .wb-kpi-cell.is-updated,
+  .wb-refresh-btn.is-busy svg,
+  .wb-sk {
+    animation: none !important;
+  }
+  .wb-scene-thumb,
+  .wb-scene-seg button,
+  .wb-refresh-btn,
+  .wb-action-btn,
+  .wb-kpi-cell,
+  .wb-text-action,
+  .wb-priority-row,
+  .wb-dyn-chip,
+  .wb-composer,
+  .wb-composer .send,
+  .wb-ctx-apply,
+  .wb-ctx-clear,
+  .wb-quick-item,
+  .wb-ctx-slide-enter-active,
+  .wb-ctx-slide-leave-active {
+    transition: none !important;
+  }
+}
+</style>

@@ -394,6 +394,90 @@ export async function listRiskEvents(params: Record<string, unknown> = {}) {
   return data
 }
 
+export interface RiskDashboardSummary {
+  today_new_count: number
+  pending_count: number
+  tracking_count: number
+  open_high_count: number
+  open_count: number
+  closed_count: number
+  total_count: number
+  trend_7d_total: number
+  trend_30d_total: number
+}
+
+export interface RiskTrendPoint {
+  date: string
+  label: string
+  count: number
+}
+
+export interface RiskDashboardEvent {
+  id: string
+  scenario: string
+  scenario_label?: string
+  title: string
+  object?: string
+  object_display?: string
+  kind?: string
+  severity?: 'high' | 'medium' | 'low' | string
+  severity_label?: string
+  status: 'pending' | 'tracking' | 'closed' | string
+  status_label?: string
+  evidence?: string
+  evidence_source?: string
+  check_item?: string
+  rule_label?: string
+  first_seen_at?: string
+  first_seen_at_shanghai?: string | null
+  first_seen_day?: string | null
+  last_seen_at?: string
+  last_seen_at_shanghai?: string | null
+  occurrence_count?: number
+  relation?: string
+  relation_label?: string
+  conversation_id?: string | null
+  analysis_id?: number | null
+  schedule_task_id?: string | null
+  details?: Record<string, any> | null
+}
+
+export interface RiskDashboardData {
+  scenario: 'led' | 'smt' | string
+  scenario_label: string
+  timezone: string
+  today: string
+  generated_at: string
+  generated_at_shanghai: string | null
+  summary: RiskDashboardSummary
+  priority_events: RiskDashboardEvent[]
+  priority_total: number
+  priority_limit: number
+  priority_has_more: boolean
+  daily_trend: RiskTrendPoint[]
+  selected_day: string | null
+  day_events: RiskDashboardEvent[]
+  day_total: number
+  day_limit: number
+  day_has_more: boolean
+}
+
+export async function getRiskDashboard(
+  params: {
+    scenario: 'led' | 'smt'
+    day?: string
+    priority_limit?: number
+    day_limit?: number
+  },
+  signal?: AbortSignal,
+) {
+  const { data } = await api.get<Envelope<RiskDashboardData>>('/risk-events/dashboard', {
+    params,
+    signal,
+  })
+  return data
+}
+
 export async function getRiskOverview() {
   const { data } = await api.get<Envelope<any>>('/risk-events/overview')
   return data

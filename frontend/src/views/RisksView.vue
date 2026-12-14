@@ -226,13 +226,16 @@ function continueInvestigate(row: any) {
     row.evidence ? `已有证据：${row.evidence}` : '',
     row.id ? `（风险编号 ${row.id}）` : '',
   ].filter(Boolean).join('')
+  const obj = row.object_display && row.object_display !== '—'
+    ? row.object_display
+    : (row.object && row.object !== row.title ? row.object : '')
   if (row.conversation_id) {
-    setInvestigationContext({ riskId: row.id, riskTitle: row.title, prompt, conversationId: row.conversation_id })
+    setInvestigationContext({ riskId: row.id, riskTitle: row.title, object: obj, scenario: row.scenario, prompt, conversationId: row.conversation_id })
     router.push({ path: '/', query: { c: row.conversation_id } })
     return
   }
   enterDraft()
-  setInvestigationContext({ riskId: row.id, riskTitle: row.title, prompt })
+  setInvestigationContext({ riskId: row.id, riskTitle: row.title, object: obj, scenario: row.scenario, prompt })
   router.push({ path: '/' })
 }
 

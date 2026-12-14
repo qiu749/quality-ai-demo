@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import re
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 
 from app.api.envelope import fail, ok
-from app.constants import COPILOT_DISCLAIMER
+from app.constants import COPILOT_DISCLAIMER, SCENARIO_LED, SCENARIO_SMT, normalize_scenario
 from app.core.auth import (
     PERM_RISK_READ,
     PERM_RISK_WRITE,
@@ -16,6 +19,10 @@ from app.core.auth import (
 from app.db import copilot as store
 
 router = APIRouter(tags=["risks"])
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DASHBOARD_MIN_DAY = date(1970, 1, 1)
+_DASHBOARD_MAX_DAY = date(2100, 12, 31)
+_DASHBOARD_SCENARIOS = frozenset({SCENARIO_LED, SCENARIO_SMT})
 
 
 class RiskUpdate(BaseModel):
@@ -25,6 +32,40 @@ class RiskUpdate(BaseModel):
 @router.get("/risk-events/overview")
 def risk_overview(_user: AuthUser = Depends(require_perm(PERM_RISK_READ))):
     return ok(store.risk_overview(), disclaimer=COPILOT_DISCLAIMER)
+
+
+@router.get("/risk-events/dashboard")
+def risk_dashboard(
+    scenario: str = Query(default=SCENARIO_LED),
+    day: str | None = Query(default=None),
+    priority_limit: int = Query(default=8, ge=1, le=50),
+    day_limit: int = Query(default=20, ge=1, le=100),
+    user: AuthUser = Depends(require_perm(PERM_RISK_READ)),
+):
+    norm_scenario = normalize_scenario(scenario, default="")
+    if norm_scenario not in _DASHBOARD_SCENARIOS:
+        return fail("scenario 仅支持 led 或 smt", status_code=400)
+    ensure_scenario_access(user, norm_scenario)
+
+    clean_day: str | None = None
+    if day is not None and day.strip():
+        clean_day = day.strip()
+        if not _DAY_RE.match(clean_day):
+            return fail("day 参数格式须为 YYYY-MM-DD", status_code=400)
+        try:
+            parsed_day = date.fromisoformat(clean_day)
+        except ValueError:
+            return fail("day 参数不是有效日期", status_code=400)
+        if parsed_day < _DASHBOARD_MIN_DAY or parsed_day > _DASHBOARD_MAX_DAY:
+            return fail("day 参数超出支持范围（1970-01-01 至 2100-12-31）", status_code=400)
+
+    data = store.risk_dashboard(
+        norm_scenario,
+        day=clean_day,
+        priority_limit=priority_limit,
+        day_limit=day_limit,
+    )
+    return ok(data, disclaimer=COPILOT_DISCLAIMER)
 
 
 @router.get("/risk-events")
